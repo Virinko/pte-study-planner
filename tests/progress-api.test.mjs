@@ -144,3 +144,44 @@ test('timer append preserves cloud data, checks revisions and deduplicates retri
   }
   assert.equal((await (await onRequestGet({ request: request('GET'), env })).json()).syncRevision, 3);
 });
+
+test('mock timer appends separate sessions while preserving the schedule and legacy time logs', async () => {
+  const date = '2026-11-26';
+  const mock = { id: 'mock-one', date, name: '全真模考', completed: false };
+  const phases = [{ id: 'phase-one', mockExams: [mock] }];
+  const legacyLog = {
+    id: 'legacy-one', type: 'task', name: 'RS 练习', durationSeconds: 120, createdAt: '2026-11-26T01:00:00.000Z',
+  };
+  const backup = JSON.stringify({ ...JSON.parse(raw), phases, timeLogs: { [date]: [legacyLog] } });
+  const env = {
+    APP_PASSWORD: password,
+    MIGRATION_SHA256: createHash('sha256').update(backup).digest('hex'),
+    PROGRESS_DB: new TestD1(),
+    PROGRESS_KV: { get: async () => backup },
+  };
+  await onRequestGet({ request: request('GET'), env });
+
+  const first = {
+    id: '66666666-6666-4666-8666-666666666666',
+    date, mockExamId: mock.id, taskName: mock.name, examType: '模考', timeType: 'mock',
+    durationSeconds: 300, source: 'timer', note: '模考计时',
+    startAt: '2026-11-26T16:00:00.000Z', endAt: '2026-11-26T16:05:00.000Z', createdAt: '2026-11-26T16:05:00.000Z',
+  };
+  const second = { ...first, id: '77777777-7777-4777-8777-777777777777', durationSeconds: 180 };
+  const append = (entry, baseRevision) => onRequestPost({
+    request: request('POST', { mutationId: entry.id, baseRevision, timerEntry: entry }), env,
+  });
+  assert.equal((await append({ ...first, mockExamId: '' }, 1)).status, 426);
+  assert.equal((await append(first, 1)).status, 200);
+  assert.equal((await append(second, 1)).status, 409);
+  assert.equal((await append(second, 2)).status, 200);
+  const retried = await append(second, 2);
+  assert.equal(retried.status, 200);
+  const { revision, progress } = await retried.json();
+  assert.equal(revision, 3);
+  assert.deepEqual(progress.phases, phases);
+  assert.equal(progress.studyTimeEntries[0].timeType, 'main');
+  assert.deepEqual(progress.studyTimeEntries.slice(1), [first, second]);
+  assert.deepEqual(progress.timeLogs[date].map((log) => log.type), ['task', 'mock', 'mock']);
+  assert.deepEqual(progress.timeLogs[date].slice(1).map((log) => log.mockExamId), [mock.id, mock.id]);
+});

@@ -127,8 +127,8 @@ export interface ReviewLogEntry {
 }
 export interface ReviewLogs { [date: string]: ReviewLogEntry[]; }
 export interface SkippedReviewRegistrations { [date: string]: string[]; }
-export type TimeLogType = 'task' | 'review';
-export type StudyTimeType = 'main' | 'review';
+export type TimeLogType = 'task' | 'review' | 'mock';
+export type StudyTimeType = 'main' | 'review' | 'mock';
 export type StudyTimeSource = 'manual' | 'timer';
 export interface TimeLogEntry {
   id: string;
@@ -136,6 +136,7 @@ export interface TimeLogEntry {
   type: TimeLogType;
   taskId?: string;
   reviewPlanId?: string;
+  mockExamId?: string;
   name: string;
   durationSeconds: number;
   startAt?: string;
@@ -148,6 +149,7 @@ export interface StudyTimeEntry {
   date: string;
   taskId?: string;
   reviewPlanId?: string;
+  mockExamId?: string;
   taskName: string;
   examType: string;
   durationSeconds: number;

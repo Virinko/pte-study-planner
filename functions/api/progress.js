@@ -21,7 +21,9 @@ function isAuthorized(request, env) {
 
 function isTimerEntry(entry, mutationId) {
   return entry && entry.id === mutationId && entry.source === 'timer'
-    && (entry.timeType === 'main' || entry.timeType === 'review')
+    && (entry.timeType === 'main' || entry.timeType === 'review' || (entry.timeType === 'mock'
+      && typeof entry.mockExamId === 'string' && entry.mockExamId.trim().length > 0
+      && !entry.taskId && !entry.reviewPlanId))
     && typeof entry.taskName === 'string' && typeof entry.examType === 'string'
     && typeof entry.note === 'string'
     && (entry.taskId === undefined || typeof entry.taskId === 'string')
@@ -38,8 +40,9 @@ function appendTimerEntry(progress, entry) {
   const timeLogs = progress.timeLogs || {};
   const entries = progress.studyTimeEntries || Object.entries(timeLogs).flatMap(([date, logs]) => logs.map((log) => ({
     id: log.id, date, taskId: log.taskId || '', reviewPlanId: log.reviewPlanId || '',
-    taskName: log.name, examType: '', durationSeconds: log.durationSeconds,
-    timeType: log.type === 'review' ? 'review' : 'main', source: 'timer', note: '',
+    ...(log.type === 'mock' && log.mockExamId ? { mockExamId: log.mockExamId } : {}),
+    taskName: log.name, examType: log.type === 'mock' ? '模考' : '', durationSeconds: log.durationSeconds,
+    timeType: log.type === 'mock' || log.type === 'review' ? log.type : 'main', source: 'timer', note: '',
     startAt: log.startAt, endAt: log.endAt, createdAt: log.createdAt,
   })));
   return {
@@ -47,8 +50,9 @@ function appendTimerEntry(progress, entry) {
     timeLogs: {
       ...timeLogs,
       [entry.date]: [...(timeLogs[entry.date] || []).filter((item) => item.id !== entry.id), {
-        id: entry.id, date: entry.date, type: entry.timeType === 'review' ? 'review' : 'task',
+        id: entry.id, date: entry.date, type: entry.timeType === 'main' ? 'task' : entry.timeType,
         taskId: entry.taskId || '', reviewPlanId: entry.reviewPlanId || '', name: entry.taskName,
+        ...(entry.timeType === 'mock' ? { mockExamId: entry.mockExamId } : {}),
         durationSeconds: entry.durationSeconds, startAt: entry.startAt, endAt: entry.endAt, createdAt: entry.createdAt,
       }],
     },

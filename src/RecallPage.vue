@@ -743,7 +743,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
             <option value="" disabled>请选择对应任务</option>
             <option v-for="task in matchingTodayTasks" :key="task.id" :value="task.id">{{ taskOptionLabel(task) }}</option>
           </select>
-          <p v-if="matchingTodayTasks.length">保存后，用时会显示在所选任务的“今日已学”下方。</p>
+          <p v-if="matchingTodayTasks.length">保存后，用时会显示在所选任务的计时按钮下方。</p>
           <p v-else>今日任务没有进行中的 {{ current.examType }} 项；用时将只计入题型统计。</p>
         </div>
         <div class="recall-save-grid"><div><span class="recall-field-label">选择熟练度</span><div class="recall-levels" role="radiogroup" aria-label="熟练度"><label v-for="level in levels" :key="level"><input v-model="selectedLevel" type="radio" name="recall-familiarity" :value="level" :disabled="sessionSaved"><span>{{ level }}</span></label></div></div><label v-if="linkOptions.length && !reviewAssignment" class="recall-link"><span>同步完成计划篇目</span><select v-model="selectedLinkedKey" :disabled="sessionSaved"><option value="">选择对应篇目</option><option v-for="option in linkOptions" :key="option.key" :value="option.key">{{ option.label }}</option></select></label></div>

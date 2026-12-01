@@ -4849,6 +4849,13 @@ nav button.active::after {
 .mock-day-panel p { color: #667389; font-size: 13px; }
 .mock-day-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
 
+.mock-day-actions .timer-entry-button {
+  min-height: 44px;
+  padding-inline: 16px;
+  border-radius: 999px;
+  font-size: 14px;
+}
+
 .mock-complete-button {
   min-height: 44px;
   display: inline-flex;
@@ -8987,6 +8994,10 @@ nav button:focus-visible {
   min-width: 0;
   display: grid;
   gap: 2px;
+}
+
+.practice-report-entry-copy:only-child {
+  grid-column: 1 / -1;
 }
 
 .practice-report-entry strong {

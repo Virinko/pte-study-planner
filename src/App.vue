@@ -121,6 +121,7 @@ interface RunningTimer {
   type: TimeLogType;
   taskId?: string;
   reviewPlanId?: string;
+  mockExamId?: string;
   name: string;
   date: string;
   firstStartedAt?: number;
@@ -145,7 +146,9 @@ interface RunningPomodoro {
 }
 
 type ReviewPlanRow = ReviewPlan & { dueDate: string; overdue: boolean };
-type PracticeReportDetail = { kind: '主任务' | '复习'; text: string; dueDate?: string };
+type PracticeReportDetail = { kind: '主任务' | '复习' | ''; text: string; dueDate?: string };
+const timerTypeLabels: Record<TimeLogType, string> = { task: '任务计时', review: '复习计时', mock: '模考计时' };
+const studyTimeTypeLabels: Record<StudyTimeType, string> = { main: '主任务', review: '复习', mock: '模考' };
 const pomodoroDurationOptions = [
   { seconds: 5, value: 5, unit: '秒测试' },
   { seconds: 1500, value: 25, unit: '分钟' },
@@ -552,8 +555,9 @@ function normalizeStudyTimeEntries(source: Partial<StudyTimeEntry>[] | undefined
 }
 
 function normalizeStudyTimeEntry(entry: Partial<StudyTimeEntry> & Partial<TimeLogEntry>, fallbackDate: string): StudyTimeEntry {
-  const timeType: StudyTimeType = entry.timeType === 'review' || entry.type === 'review' ? 'review' : 'main';
-  const taskName = entry.taskName || entry.name || (timeType === 'review' ? '复习计时' : '任务计时');
+  const timeType: StudyTimeType = entry.timeType === 'mock' || entry.type === 'mock' ? 'mock'
+    : entry.timeType === 'review' || entry.type === 'review' ? 'review' : 'main';
+  const taskName = entry.taskName || entry.name || timerTypeLabels[timeType === 'main' ? 'task' : timeType];
   const source: StudyTimeSource = entry.source === 'manual' ? 'manual' : 'timer';
   const createdAt = entry.createdAt || new Date().toISOString();
   const durationSeconds = Math.max(0, Math.floor(Number(entry.durationSeconds || 0)));
@@ -564,8 +568,9 @@ function normalizeStudyTimeEntry(entry: Partial<StudyTimeEntry> & Partial<TimeLo
     date: entry.date || fallbackDate,
     taskId: entry.taskId || '',
     reviewPlanId: entry.reviewPlanId || '',
+    ...(timeType === 'mock' && entry.mockExamId ? { mockExamId: entry.mockExamId } : {}),
     taskName,
-    examType: (entry.examType || examTypeFromName(taskName)).toUpperCase(),
+    examType: timeType === 'mock' ? '模考' : (entry.examType || examTypeFromName(taskName)).toUpperCase(),
     durationSeconds,
     timeType,
     source,
@@ -581,9 +586,10 @@ function entriesToTimeLogs(entries: StudyTimeEntry[]): StudyData['timeLogs'] {
     const log: TimeLogEntry = {
       id: entry.id,
       date: entry.date,
-      type: entry.timeType === 'review' ? 'review' : 'task',
+      type: entry.timeType === 'main' ? 'task' : entry.timeType,
       taskId: entry.taskId || '',
       reviewPlanId: entry.reviewPlanId || '',
+      ...(entry.mockExamId ? { mockExamId: entry.mockExamId } : {}),
       name: entry.taskName,
       durationSeconds: entry.durationSeconds,
       startAt: entry.startAt,
@@ -689,7 +695,7 @@ function loadRunningTimer(): RunningTimer | null {
     const raw = localStorage.getItem(TIMER_KEY);
     if (!raw) return null;
     const timer = JSON.parse(raw) as Partial<RunningTimer> & { mode?: string };
-    if (timer.type !== 'task' && timer.type !== 'review') return null;
+    if (timer.type !== 'task' && timer.type !== 'review' && (timer.type !== 'mock' || !timer.mockExamId)) return null;
     if (timer.mode === 'pomodoro') return null;
     const startedAt = Number(timer.startedAt || Date.now());
     const accumulatedSeconds = Math.max(0, Math.floor(Number(timer.accumulatedSeconds || 0)));
@@ -699,7 +705,8 @@ function loadRunningTimer(): RunningTimer | null {
       type: timer.type,
       taskId: timer.taskId || '',
       reviewPlanId: timer.reviewPlanId || '',
-      name: timer.name || (timer.type === 'review' ? '复习计时' : '任务计时'),
+      ...(timer.type === 'mock' ? { mockExamId: timer.mockExamId } : {}),
+      name: timer.name || timerTypeLabels[timer.type],
       date: timer.date || todayIso(),
       firstStartedAt: firstStartedAt || undefined,
       startedAt,
@@ -926,9 +933,14 @@ const phase = computed(() => currentPhase(schedule.value, currentDate.value));
 const todayMockExams = computed(() => schedule.value.flatMap((scheduledPhase) => {
   const sourcePhase = data.value.phases.find((item) => item.id === scheduledPhase.id);
   return (sourcePhase?.mockExams || [])
-    .filter((exam) => exam.date === todayIso())
+    .filter((exam) => exam.date === currentDate.value)
     .map((exam) => ({ ...exam, phaseId: scheduledPhase.id, phaseName: scheduledPhase.name }));
 }));
+const detachedMockTimer = computed(() => {
+  const timer = runningTimer.value;
+  return timer?.type === 'mock' && timer.mockExamId && (timer.firstStartedAt || timer.pendingEntry)
+    && !todayMockExams.value.some((exam) => exam.id === timer.mockExamId) ? timer : null;
+});
 const todayTasks = computed(() => {
   const active = phase.value;
   if (!active) return [];
@@ -954,7 +966,7 @@ const todayReviewLogs = computed(() => data.value.reviewLogs[currentDate.value] 
 const todayReviewedPlanIds = computed(() => new Set(todayReviewLogs.value.map((log) => log.reviewPlanId)));
 const todayTaskSeconds = computed(() => todayTimeLogs.value.filter((log) => log.timeType === 'main').reduce((sum, log) => sum + log.durationSeconds, 0));
 const todayReviewSeconds = computed(() => todayTimeLogs.value.filter((log) => log.timeType === 'review').reduce((sum, log) => sum + log.durationSeconds, 0));
-const todayStudySeconds = computed(() => todayTaskSeconds.value + todayReviewSeconds.value);
+const todayStudySeconds = computed(() => todayTimeLogs.value.reduce((sum, log) => sum + log.durationSeconds, 0));
 const planAverageStudyDays = computed(() => {
   const today = todayIso();
   const startDate = data.value.settings.startDate;
@@ -1537,8 +1549,8 @@ const todayPracticeItems = computed(() => {
   return [...mainItems, ...reviewItems].sort((a, b) => a.sourceOrder - b.sourceOrder);
 });
 const practiceReportQuickDates = computed(() => [
-  { label: '今天', date: todayIso() },
-  { label: '昨天', date: addDays(todayIso(), -1) },
+  { label: '今天', date: currentDate.value },
+  { label: '昨天', date: addDays(currentDate.value, -1) },
 ]);
 const practiceReportDisplayDate = computed(() => practiceReportDate.value.replaceAll('-', '/'));
 const practiceReportTimeEntries = computed(() => studyTimeEntries.value
@@ -1551,8 +1563,7 @@ const practiceReportRows = computed(() => {
     softColor: string;
     mainCount: number;
     reviewCount: number;
-    mainSeconds: number;
-    reviewSeconds: number;
+    totalSeconds: number;
   }>();
   const ensureRow = (type: string) => {
     const key = (type || 'GEN').toUpperCase();
@@ -1564,8 +1575,7 @@ const practiceReportRows = computed(() => {
         softColor: taskTypeSoftColor(key, index),
         mainCount: 0,
         reviewCount: 0,
-        mainSeconds: 0,
-        reviewSeconds: 0,
+        totalSeconds: 0,
       });
     }
     return rows.get(key)!;
@@ -1596,15 +1606,13 @@ const practiceReportRows = computed(() => {
     const seconds = Math.max(0, Math.floor(log.durationSeconds));
     if (seconds <= 0) return;
     const row = ensureRow(studyTimeExamType(log));
-    if (log.timeType === 'review') row.reviewSeconds += seconds;
-    else row.mainSeconds += seconds;
+    row.totalSeconds += seconds;
   });
 
   return [...rows.values()]
     .map((row) => ({
       ...row,
       totalCount: row.mainCount + row.reviewCount,
-      totalSeconds: row.mainSeconds + row.reviewSeconds,
     }))
     .sort((a, b) => b.totalCount - a.totalCount || b.totalSeconds - a.totalSeconds || a.type.localeCompare(b.type));
 });
@@ -1665,6 +1673,18 @@ const practiceReportDetails = computed(() => {
     ensureGroup(type).reviewDetails.push({ kind: '复习', text: `完成 ${amount} 题`, dueDate });
   });
 
+  const mockSecondsByExam = new Map<string, { name: string; seconds: number }>();
+  practiceReportTimeEntries.value.forEach((log) => {
+    if (log.timeType !== 'mock') return;
+    const id = log.mockExamId || log.id;
+    const saved = mockSecondsByExam.get(id);
+    if (saved) saved.seconds += log.durationSeconds;
+    else mockSecondsByExam.set(id, { name: log.taskName, seconds: log.durationSeconds });
+  });
+  const mockDetails: PracticeReportDetail[] = [...mockSecondsByExam.values()].map(({ name, seconds }) => ({
+    kind: '', text: `${name} · ${formatDurationCompact(seconds)}`,
+  }));
+
   return [...groups.values()].map((group, index) => ({
     type: group.type,
     color: taskTypeColor(group.type, index),
@@ -1674,6 +1694,7 @@ const practiceReportDetails = computed(() => {
       ...(group.mainCount > 0 ? [{ kind: '主任务' as const, text: `完成 ${group.mainCount} 题` }] : []),
       ...group.mainDetails,
       ...group.reviewDetails.sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || '')),
+      ...(group.type === '模考' ? mockDetails : []),
     ],
   }));
 });
@@ -2606,6 +2627,7 @@ function timerIdentity(type: TimeLogType, id: string) {
 
 function runningTimerIdentity(timer: RunningTimer | null) {
   if (!timer) return '';
+  if (timer.type === 'mock') return timerIdentity(timer.type, timer.mockExamId || '');
   return timerIdentity(timer.type, timer.type === 'review' ? timer.reviewPlanId || '' : timer.taskId || '');
 }
 
@@ -2632,16 +2654,21 @@ function isTimerRunning(type: TimeLogType, id: string) {
 }
 
 function isTimerPaused(type: TimeLogType, id: string) {
-  return timerSeconds(type, id) > 0 && Boolean(runningTimer.value?.paused);
+  const timer = runningTimer.value;
+  return Boolean(timer?.firstStartedAt && timer.paused && runningTimerIdentity(timer) === timerIdentity(type, id));
 }
 
 function timerEntryLabel(type: TimeLogType, id: string) {
-  if (runningTimerIdentity(runningTimer.value) !== timerIdentity(type, id) || !runningTimer.value?.firstStartedAt) return '计时';
+  const timer = runningTimer.value;
+  const idleLabel = type === 'mock' ? '模考计时' : '计时';
+  if (!timer || runningTimerIdentity(timer) !== timerIdentity(type, id)) return idleLabel;
+  if (type === 'mock' && timer.pendingEntry) return '模考待保存';
+  if (!timer.firstStartedAt) return idleLabel;
   const seconds = timerSeconds(type, id);
-  return `${runningTimer.value?.paused ? '已暂停' : '计时中'} ${formatDuration(seconds)}`;
+  return `${timer.paused ? '已暂停' : '计时中'} ${formatDuration(seconds)}`;
 }
 
-function savedTimeSeconds(type: TimeLogType, id: string) {
+function savedTimeSeconds(type: 'task' | 'review', id: string) {
   return todayTimeLogs.value
     .filter((log) => log.timeType === (type === 'review' ? 'review' : 'main') && (type === 'review' ? log.reviewPlanId === id : log.taskId === id))
     .reduce((sum, log) => sum + log.durationSeconds, 0);
@@ -2654,6 +2681,7 @@ function totalStudySecondsForTask(task: Task) {
 }
 
 function studyTimeExamType(log: StudyTimeEntry) {
+  if (log.timeType === 'mock') return '模考';
   const linkedTask = data.value.tasks.find((task) => task.id === log.taskId)
     || data.value.tasks.find((task) => task.id === reviewPlanForId(log.reviewPlanId || '')?.taskId);
   return taskInitials(linkedTask?.name || log.examType || log.taskName);
@@ -2666,7 +2694,7 @@ function selectTimePoint(date: string) {
 function timerActionLabel() {
   if (!runningTimer.value) return '开始计时';
   if (!runningTimer.value.paused) return '暂停计时';
-  return currentTimerSeconds() > 0 ? '继续计时' : '开始计时';
+  return runningTimer.value.firstStartedAt ? '继续计时' : '开始计时';
 }
 
 function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '') {
@@ -2678,9 +2706,9 @@ function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '
     timerEditDirty.value = false;
     return;
   }
-  if (runningTimer.value && (currentTimerSeconds() > 0 || runningTimer.value.pendingEntry)) {
+  if (runningTimer.value && (runningTimer.value.firstStartedAt || runningTimer.value.pendingEntry)) {
     showTimerModal.value = true;
-    alert('请先保存或取消当前计时，再开始另一项任务。');
+    alert('请先保存或取消当前计时，再开始另一项计时。');
     return;
   }
   const timestamp = Date.now();
@@ -2690,6 +2718,7 @@ function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '
     type,
     taskId: type === 'task' ? id : linkedTaskId,
     reviewPlanId: type === 'review' ? id : '',
+    ...(type === 'mock' ? { mockExamId: id } : {}),
     name,
     date: todayIso(),
     startedAt: timestamp,
@@ -2703,14 +2732,28 @@ function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '
 }
 
 function toggleActiveTimer() {
-  if (!runningTimer.value || timerSaving.value || runningTimer.value.pendingEntry) return;
+  const timer = runningTimer.value;
+  if (!timer || timerSaving.value || timer.pendingEntry) return;
+  if (timer.type === 'mock' && !timer.firstStartedAt) {
+    const date = todayIso();
+    if (!IS_LOCAL_DEV && (!navigator.onLine || !hasCheckedCloudBaseline.value || cloudLoadedDate !== date
+      || isCloudLoading.value || recoveryDraftAvailable.value)) {
+      timerSaveMessage.value = '请先读取云端最新进度，再开始模考计时。';
+      return;
+    }
+    if (timer.date !== date || !todayMockExams.value.some((exam) => exam.id === timer.mockExamId)) {
+      timerSaveMessage.value = '请在模考安排当天开始计时。';
+      return;
+    }
+    timerSaveMessage.value = '';
+  }
   const timestamp = Date.now();
   nowMs.value = timestamp;
   const seconds = currentTimerSeconds();
-  const nextPaused = !runningTimer.value.paused;
+  const nextPaused = !timer.paused;
   runningTimer.value = {
-    ...runningTimer.value,
-    firstStartedAt: runningTimer.value.firstStartedAt || (nextPaused ? runningTimer.value.startedAt : timestamp),
+    ...timer,
+    firstStartedAt: timer.firstStartedAt || (nextPaused ? timer.startedAt : timestamp),
     accumulatedSeconds: seconds,
     startedAt: timestamp,
     paused: nextPaused,
@@ -2860,6 +2903,10 @@ function finishSavedTimer(message: string, entry?: StudyTimeEntry) {
 async function saveRunningTimer() {
   const timer = runningTimer.value;
   if (!timer || timerSaving.value) return;
+  if (timer.type === 'mock' && !timer.firstStartedAt && !timer.pendingEntry) {
+    timerSaveMessage.value = '请先开始模考计时。';
+    return;
+  }
   const saveTimestamp = Date.now();
   nowMs.value = saveTimestamp;
   const durationSeconds = timer.pendingEntry?.durationSeconds ?? timerEditDurationSeconds();
@@ -2878,17 +2925,19 @@ async function saveRunningTimer() {
   const date = timer.date || todayIso();
   const linkedTaskId = timer.taskId || (timer.type === 'review' ? reviewPlanForId(timer.reviewPlanId || '')?.taskId || '' : '');
   const linkedTask = data.value.tasks.find((task) => task.id === linkedTaskId);
+  const timeType = timer.type === 'task' ? 'main' : timer.type;
   const entry: StudyTimeEntry = timer.pendingEntry || {
     id: crypto.randomUUID(),
     date,
     taskId: linkedTaskId,
     reviewPlanId: timer.reviewPlanId || '',
+    ...(timer.mockExamId ? { mockExamId: timer.mockExamId } : {}),
     taskName: timer.name,
-    examType: linkedTask ? taskInitials(linkedTask.name) : examTypeFromName(timer.name),
+    examType: timeType === 'mock' ? '模考' : linkedTask ? taskInitials(linkedTask.name) : examTypeFromName(timer.name),
     durationSeconds,
-    timeType: timer.type === 'review' ? 'review' : 'main',
+    timeType,
     source: 'timer',
-    note: timer.type === 'review' ? '复习计时' : '主任务计时',
+    note: `${studyTimeTypeLabels[timeType]}计时`,
     startAt,
     endAt,
     createdAt: endAt,
@@ -2909,11 +2958,11 @@ async function saveRunningTimer() {
   try {
     if (!navigator.onLine) throw new Error('网络已断开，本次计时已暂停保留，请联网后重试。');
     await activeCloudSave;
+    if (!hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso()) await loadCloudProgress();
     if (isDirty.value && hasCheckedCloudBaseline.value && !await syncCloudProgress()) {
       throw new Error('请先返回规划器处理未保存的进度，本次计时已保留。');
     }
-    if (!hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso()) await loadCloudProgress();
-    if (!hasCheckedCloudBaseline.value || isCloudLoading.value || recoveryDraftAvailable.value || isDirty.value) {
+    if (!hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso() || isCloudLoading.value || recoveryDraftAvailable.value || isDirty.value) {
       throw new Error('请先返回规划器读取云端并处理未保存的进度，本次计时已保留。');
     }
     const response = await fetch('/api/progress', {
@@ -5722,7 +5771,7 @@ function taskSoftColor(name: string, fallbackIndex = 0) {
 function timeLogDisplayName(log: StudyTimeEntry) {
   const type = studyTimeExamType(log).trim();
   const name = log.taskName.trim();
-  if (!type) return name;
+  if (!type || log.timeType === 'mock') return name;
   return name.replace(new RegExp(`^${type}\\s+`, 'i'), '').trim() || name;
 }
 
@@ -5961,7 +6010,18 @@ function taskLastStudyDate(task: Task) {
 
         <section v-if="todayMockExams.length" class="mock-day-panel">
           <div><span>今日模考安排</span><h3>{{ todayMockExams.map((exam) => exam.name).join('、') }}</h3><p>模考与常规学习可以并行安排，完成状态不会影响今日任务量。</p></div>
-          <div class="mock-day-actions"><button v-for="exam in todayMockExams" :key="exam.id" class="mock-complete-button" :class="{ completed: exam.completed }" type="button" @click="toggleMockExam(exam.phaseId, exam.id)"><Sparkles :size="17" />{{ exam.completed ? '模考已完成' : '标记模考完成' }}</button></div>
+          <div class="mock-day-actions">
+            <template v-for="exam in todayMockExams" :key="exam.id">
+              <button class="timer-entry-button" :class="{ 'is-running': isTimerRunning('mock', exam.id), 'is-paused': isTimerPaused('mock', exam.id) }" type="button" @click="openTimer('mock', exam.id, exam.name)">{{ timerEntryLabel('mock', exam.id) }}</button>
+              <button class="mock-complete-button" :class="{ completed: exam.completed }" type="button" @click="toggleMockExam(exam.phaseId, exam.id)"><Sparkles :size="17" />{{ exam.completed ? '模考已完成' : '标记模考完成' }}</button>
+            </template>
+          </div>
+        </section>
+        <section v-if="detachedMockTimer" class="mock-day-panel">
+          <div><span>未保存的模考计时</span><h3>{{ detachedMockTimer.name }}</h3></div>
+          <div class="mock-day-actions">
+            <button class="timer-entry-button" type="button" @click="showTimerModal = true">查看计时</button>
+          </div>
         </section>
 
         <section v-for="group in todayTaskGroups" :key="group.key" class="today-task-group" :class="`today-task-group-${group.key}`" :aria-labelledby="`today-task-group-${group.key}-title`">
@@ -5992,7 +6052,7 @@ function taskLastStudyDate(task: Task) {
                 </strong>
                 <span class="timer-entry-cell">
                   <button class="timer-entry-button" :class="{ 'is-running': isTimerRunning('task', task.id), 'is-paused': isTimerPaused('task', task.id) }" type="button" @click="openTimer('task', task.id, taskDisplayName(task))">{{ timerEntryLabel('task', task.id) }}</button>
-                  <small v-if="savedTimeSeconds('task', task.id) > 0">今日已学 {{ formatDurationText(savedTimeSeconds('task', task.id)) }}</small>
+                  <small v-if="savedTimeSeconds('task', task.id) > 0">{{ formatDurationText(savedTimeSeconds('task', task.id)) }}</small>
                 </span>
                 <span class="daily-target-cell">
                   {{ task.dailyTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}
@@ -6623,7 +6683,7 @@ function taskLastStudyDate(task: Task) {
                 <strong class="time-log-title">{{ timeLogDisplayName(log) }}</strong>
                 <time class="time-log-range">{{ formatClockRange(log) }}</time>
                 <span class="time-log-duration">{{ formatDurationCompact(log.durationSeconds) }}</span>
-                <small class="time-log-kind">{{ log.timeType === 'review' ? '复习' : '主任务' }}</small>
+                <small class="time-log-kind">{{ studyTimeTypeLabels[log.timeType] }}</small>
                 <button class="trash-button" type="button" title="删除记录" @click="deleteTimeLog(log.date, log.id)">
                   <X :size="17" stroke-width="3" aria-hidden="true" />
                 </button>
@@ -6641,7 +6701,7 @@ function taskLastStudyDate(task: Task) {
               </span>
               <div>
                 <h2>练习日报</h2>
-                <p>按题型查看当天完成的主任务、复习和总用时。</p>
+                <p>查看当天的主任务、复习、模考和总用时。</p>
               </div>
             </div>
             <div class="practice-report-controls">
@@ -6693,7 +6753,7 @@ function taskLastStudyDate(task: Task) {
                 </div>
                 <div v-if="group.details.length" class="practice-report-entries">
                   <div v-for="(detail, index) in group.details" :key="`${group.type}-${index}`" class="practice-report-entry">
-                    <span :class="{ 'is-review': detail.kind === '复习' }">{{ detail.kind }}</span>
+                    <span v-if="detail.kind" :class="{ 'is-review': detail.kind === '复习' }">{{ detail.kind }}</span>
                     <div class="practice-report-entry-copy">
                       <strong>{{ detail.text }}</strong>
                       <small v-if="detail.dueDate">原定完成日期 {{ detail.dueDate }}</small>
@@ -7387,10 +7447,14 @@ function taskLastStudyDate(task: Task) {
           <X :size="30" stroke-width="3" aria-hidden="true" />
         </button>
         <div class="timer-hero">
-          <span class="timer-type"><Clock :size="19" stroke-width="2.6" aria-hidden="true" />{{ runningTimer.type === 'review' ? '复习计时' : '任务计时' }}</span>
+          <span class="timer-type"><Clock :size="19" stroke-width="2.6" aria-hidden="true" />{{ timerTypeLabels[runningTimer.type] }}</span>
           <h3>{{ runningTimer.name }}</h3>
           <strong class="timer-display">{{ formatTimerDisplay(currentTimerSeconds()) }}</strong>
-          <p>{{ runningTimer.pendingEntry ? '计时已结束，用时已保留，等待确认保存。' : !runningTimer.firstStartedAt ? '尚未开始，点击开始后会记录起点。' : runningTimer.paused ? '已暂停，可以继续计时或修改保存时长。' : '计时中，保存后会写入今天的学习时长。' }}</p>
+          <p v-if="runningTimer.pendingEntry">计时已结束，用时已保留，等待确认保存。</p>
+          <p v-else-if="!runningTimer.firstStartedAt">尚未开始，点击开始后会记录起点。</p>
+          <p v-else-if="runningTimer.paused">已暂停，可以继续计时或修改保存时长。</p>
+          <p v-else-if="runningTimer.type === 'mock'">计时中，保存后会写入 {{ runningTimer.date }} 的练习日报。</p>
+          <p v-else>计时中，保存后会写入今天的学习时长。</p>
           <button v-if="floatingTimer?.supported" class="timer-floating-button" type="button" :disabled="!runningTimer.firstStartedAt || floatingTimer.opening" @click="floatingTimer?.open()">
             <Copy :size="14" aria-hidden="true" />{{ floatingTimer.isOpen ? '查看悬浮窗' : '悬浮计时' }}
           </button>
