@@ -1731,6 +1731,34 @@ const practiceReportDetails = computed(() => {
     ],
   }));
 });
+const practiceReportTileGrid = ref<HTMLElement | null>(null);
+const practiceReportTiles = computed(() => practiceReportDetails.value.map((group) => ({
+  ...group,
+  color: group.type === '模考' ? '#248E88' : group.color,
+  softColor: group.type === '模考' ? '#e6f6f4' : group.softColor,
+  wide: group.details.length > 1 || group.details.some((detail) => detail.text.length > 22),
+})));
+const practiceReportTimeSegments = computed(() => practiceReportTiles.value.filter((group) => group.seconds > 0));
+
+watch([practiceReportTileGrid, practiceReportTiles], ([grid], _, onCleanup) => {
+  if (!grid || typeof ResizeObserver === 'undefined') return;
+
+  // Reserve rows for each card's rendered height, including wrapped text.
+  const updateRowSpans = (cards: readonly Element[]) => {
+    const { gridAutoRows, rowGap } = getComputedStyle(grid);
+    const rowHeight = Number.parseFloat(gridAutoRows);
+    const gap = Number.parseFloat(rowGap);
+    const spans = cards.map((card) => Math.ceil((card.getBoundingClientRect().height + gap) / (rowHeight + gap)));
+    cards.forEach((card, index) => (card as HTMLElement).style.setProperty('--report-row-span', String(spans[index])));
+  };
+
+  const cards = Array.from(grid.children);
+  grid.classList.add('is-packed');
+  updateRowSpans(cards);
+  const observer = new ResizeObserver((entries) => updateRowSpans(entries.map((entry) => entry.target)));
+  cards.forEach((card) => observer.observe(card, { box: 'border-box' }));
+  onCleanup(() => observer.disconnect());
+}, { flush: 'post' });
 
 function timeTrendAxisInterval(rowCount: number) {
   if (rowCount <= 8) return 0;
@@ -6942,15 +6970,37 @@ function taskLastStudyDate(task: Task) {
                 <strong>{{ formatDurationCompact(practiceReportTotalSeconds) }}</strong>
               </span>
             </div>
-            <div class="practice-report-type-cards">
-              <section v-for="group in practiceReportDetails" :key="group.type" class="practice-report-detail-group" :style="{ '--type-color': group.color, '--type-soft': group.softColor }">
+            <div v-if="practiceReportTimeSegments.length" class="practice-report-distribution">
+              <div class="practice-report-distribution-bar" aria-hidden="true">
+                <span
+                  v-for="segment in practiceReportTimeSegments"
+                  :key="segment.type"
+                  :style="{ backgroundColor: segment.color, flexGrow: segment.seconds }"
+                />
+              </div>
+              <ul class="practice-report-distribution-legend" aria-label="学习时长分布">
+                <li v-for="segment in practiceReportTimeSegments" :key="segment.type">
+                  <span class="practice-report-distribution-dot" :style="{ backgroundColor: segment.color }" aria-hidden="true" />
+                  <span>{{ segment.type }}</span>
+                  <span class="practice-report-distribution-time">{{ formatDurationCompact(segment.seconds) }}</span>
+                </li>
+              </ul>
+            </div>
+            <div ref="practiceReportTileGrid" class="practice-report-type-cards">
+              <section
+                v-for="group in practiceReportTiles"
+                :key="group.type"
+                class="practice-report-detail-group"
+                :class="{ 'is-wide': group.wide }"
+                :style="{ '--type-color': group.color, '--type-soft': group.softColor }"
+              >
                 <div class="practice-report-group-head">
                   <strong class="practice-report-type-badge">{{ group.type }}</strong>
-                  <span class="practice-report-group-time"><Clock :size="16" aria-hidden="true" />{{ group.seconds > 0 ? formatDurationCompact(group.seconds) : '未记录用时' }}</span>
+                  <span class="practice-report-group-time"><Clock :size="13" aria-hidden="true" />{{ group.seconds > 0 ? formatDurationCompact(group.seconds) : '未记录用时' }}</span>
                 </div>
                 <div v-if="group.details.length" class="practice-report-entries">
                   <div v-for="(detail, index) in group.details" :key="`${group.type}-${index}`" class="practice-report-entry">
-                    <span v-if="detail.kind" :class="{ 'is-review': detail.kind === '复习' }">{{ detail.kind }}</span>
+                    <span v-if="detail.kind">{{ detail.kind }}</span>
                     <div class="practice-report-entry-copy">
                       <strong>{{ detail.text }}</strong>
                       <small v-if="detail.dueDate">原定完成日期 {{ detail.dueDate }}</small>
