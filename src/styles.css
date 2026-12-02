@@ -11762,6 +11762,46 @@ textarea:focus {
   margin-top: 19px;
 }
 
+.rts-import-preview > ol {
+  display: grid;
+  gap: 8px;
+  max-height: 250px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rts-import-preview > ol > li {
+  padding: 9px 11px;
+  border: 1px solid var(--answer-line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.rts-import-preview p {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+
+.rts-import-refs {
+  color: var(--answer-muted);
+}
+
+.rts-import-answer {
+  white-space: pre-wrap;
+}
+
+.rts-import-error {
+  margin: 6px 0 0;
+  color: #a32b4d;
+  font-size: 13px;
+}
+
+.rts-import-preview ul {
+  padding-inline-start: 20px;
+}
+
 @media (max-width: 1120px) {
   .answer-type-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));

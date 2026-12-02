@@ -102,6 +102,41 @@ test('mismatched backup hash keeps D1 empty and read only', async () => {
   assert.equal(env.PROGRESS_DB.db.prepare('SELECT COUNT(*) AS count FROM progress_parts').get().count, 0);
 });
 
+test('RTS batch append checks the cloud revision and keeps existing answers on duplicates and retries', async () => {
+  const oldRts = { id: 'legacy-rts', examType: 'RTS', title: 'Existing answer', platform: '多墨', questionNumber: '#123', sortOrder: -4 };
+  const otherType = { ...oldRts, id: 'old-di', examType: 'DI', questionNumber: '001' };
+  const backup = JSON.stringify({ ...JSON.parse(raw), answerEntries: [oldRts, otherType] });
+  const env = {
+    APP_PASSWORD: password,
+    MIGRATION_SHA256: createHash('sha256').update(backup).digest('hex'),
+    PROGRESS_DB: new TestD1(),
+    PROGRESS_KV: { get: async () => backup },
+  };
+  await onRequestGet({ request: request('GET'), env });
+  const post = (body) => onRequestPost({ request: request('POST', body), env });
+  const first = { id: crypto.randomUUID(), title: 'First answer', answer: 'First line.\n\nSecond line.', platformRefs: [{ platform: '多墨', questionNumber: '001' }] };
+  const second = { id: crypto.randomUUID(), title: 'Second answer', answer: 'Thanks.', platformRefs: [{ platform: '猩际', questionNumber: '001' }] };
+  const batch = { mutationId: crypto.randomUUID(), baseRevision: 1, rtsAnswers: [first, second] };
+
+  for (const rtsAnswers of [[first, { ...second, platformRefs: first.platformRefs }], [{ ...first, platformRefs: [{ platform: '多墨', questionNumber: '123' }] }]]) {
+    assert.equal((await post({ ...batch, rtsAnswers })).status, 409);
+  }
+  assert.equal((await post({ ...batch, changes: { tasks: [] } })).status, 426);
+  const saved = await post(batch);
+  assert.equal(saved.status, 200);
+  const { revision, progress } = await saved.json();
+  assert.equal(revision, 2);
+  assert.deepEqual(progress.answerEntries.map((entry) => entry.id), [first.id, second.id, oldRts.id, otherType.id]);
+  assert.deepEqual(progress.answerEntries.slice(0, 2).map((entry) => entry.sortOrder), [-6, -5]);
+  assert.equal(progress.answerEntries[0].answer, first.answer);
+  assert.deepEqual(progress.tasks, [{ id: 'one', done: 1 }]);
+
+  assert.equal((await post({ ...batch, mutationId: crypto.randomUUID() })).status, 409);
+  const retried = await post(batch);
+  assert.equal(retried.status, 200);
+  assert.deepEqual((await retried.json()).progress, progress);
+});
+
 test('timer append preserves cloud data, checks revisions and deduplicates retries', async () => {
   const env = {
     APP_PASSWORD: password, MIGRATION_SHA256: hash,

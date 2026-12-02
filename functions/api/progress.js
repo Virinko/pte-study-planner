@@ -5,6 +5,8 @@ const PART_NAMES = new Set([
   'reviewLogs', 'skippedReviewRegistrations', 'timeLogs', 'studyTimeEntries',
   'progressRestarts',
 ]);
+const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
+const RTS_PLATFORMS = new Set(['多墨', '萤火虫', '猩际']);
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -57,6 +59,53 @@ function appendTimerEntry(progress, entry) {
       }],
     },
   };
+}
+
+function rtsQuestionNumber(value) {
+  return String(value ?? '').trim().replace(/^(?:#\s*)+/, '');
+}
+
+function isRtsAnswer(entry) {
+  return entry && typeof entry.id === 'string' && UUID_PATTERN.test(entry.id)
+    && typeof entry.title === 'string' && entry.title.trim() && typeof entry.answer === 'string' && entry.answer.trim()
+    && Array.isArray(entry.platformRefs) && entry.platformRefs.length > 0
+    && entry.platformRefs.every((ref) => ref && RTS_PLATFORMS.has(ref.platform)
+      && typeof ref.questionNumber === 'string' && rtsQuestionNumber(ref.questionNumber))
+    && new Set(entry.platformRefs.map((ref) => ref.platform)).size === entry.platformRefs.length;
+}
+
+function appendRtsAnswers(progress, answers, timestamp) {
+  const entries = progress.answerEntries || [];
+  const ids = new Set(entries.map((entry) => entry.id));
+  const referenceKeys = new Set();
+  const referenceKey = (ref) => `${ref?.platform || '多墨'}:${rtsQuestionNumber(ref?.questionNumber)}`;
+  let firstOrder = 0;
+  for (const entry of entries) {
+    if (entry.examType?.trim() !== 'RTS') continue;
+    if (Number.isFinite(entry.sortOrder)) firstOrder = Math.min(firstOrder, Math.floor(entry.sortOrder));
+    const refs = Array.isArray(entry.platformRefs) ? entry.platformRefs : [entry];
+    for (const ref of refs) referenceKeys.add(referenceKey(ref));
+  }
+  for (const entry of answers) {
+    if (ids.has(entry.id)) return null;
+    ids.add(entry.id);
+    for (const ref of entry.platformRefs) {
+      const key = referenceKey(ref);
+      if (referenceKeys.has(key)) return null;
+      referenceKeys.add(key);
+    }
+  }
+  const imported = answers.map((entry, index) => ({
+    id: entry.id,
+    examType: 'RTS',
+    title: entry.title.trim(),
+    answer: entry.answer.trim(),
+    platformRefs: entry.platformRefs.map((ref) => ({ platform: ref.platform, questionNumber: rtsQuestionNumber(ref.questionNumber) })),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+    sortOrder: firstOrder - answers.length + index,
+  }));
+  return { answerEntries: [...imported, ...entries] };
 }
 
 async function ensureSchema(db) {
@@ -123,12 +172,15 @@ export async function onRequestPost({ request, env }) {
   } catch {
     return json({ ok: false, error: 'Invalid JSON' }, 400);
   }
-  const { mutationId, baseRevision, changes, timerEntry } = mutation || {};
+  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers } = mutation || {};
   const validChanges = changes && typeof changes === 'object' && !Array.isArray(changes)
     && Object.keys(changes).length && Object.keys(changes).every((name) => PART_NAMES.has(name));
-  if (typeof mutationId !== 'string' || !/^[0-9a-f-]{36}$/i.test(mutationId)
+  if (typeof mutationId !== 'string' || !UUID_PATTERN.test(mutationId)
     || !Number.isSafeInteger(baseRevision) || baseRevision < 1
-    || (timerEntry !== undefined ? changes !== undefined || !isTimerEntry(timerEntry, mutationId) : !validChanges)) {
+    || [changes, timerEntry, rtsAnswers].filter((operation) => operation !== undefined).length !== 1
+    || (changes !== undefined && !validChanges)
+    || (timerEntry !== undefined && !isTimerEntry(timerEntry, mutationId))
+    || (rtsAnswers !== undefined && (!Array.isArray(rtsAnswers) || !rtsAnswers.length || !rtsAnswers.every(isRtsAnswer)))) {
     return json({ ok: false, error: '此页面版本不支持安全保存，请刷新页面' }, 426);
   }
   try {
@@ -139,8 +191,10 @@ export async function onRequestPost({ request, env }) {
     if (prior) return json({ ok: true, revision: current.revision, progress: current.progress, updatedAt: current.progress.updatedAt });
     if (baseRevision !== current.revision) return json({ ok: false, error: '云端进度已更新，请重新拉取', revision: current.revision }, 409);
 
-    const confirmedChanges = timerEntry ? appendTimerEntry(current.progress, timerEntry) : changes;
     const updatedAt = new Date().toISOString();
+    const confirmedChanges = rtsAnswers ? appendRtsAnswers(current.progress, rtsAnswers, updatedAt)
+      : timerEntry ? appendTimerEntry(current.progress, timerEntry) : changes;
+    if (!confirmedChanges) return json({ ok: false, error: 'RTS 题号或记录已存在，请重新核对预览' }, 409);
     const statements = [
       env.PROGRESS_DB.prepare('UPDATE progress_meta SET revision = revision + 1, updated_at = ?, mutation_id = ? WHERE id = 1 AND revision = ?').bind(updatedAt, mutationId, baseRevision),
       ...Object.entries(confirmedChanges).map(([name, value]) => env.PROGRESS_DB.prepare('INSERT INTO progress_parts (name, value) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM progress_meta WHERE mutation_id = ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value').bind(name, JSON.stringify(value), mutationId)),

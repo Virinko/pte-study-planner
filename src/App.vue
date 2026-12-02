@@ -8,6 +8,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RecallPage from './RecallPage.vue';
 import FloatingTimer from './FloatingTimer.vue';
 import { buildPracticeReportImageDownload } from './practiceReportImage';
+import { previewRtsAnswerImport } from './rtsAnswerImport';
 import { buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, pct, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
 import type { AnswerEntry, DailyLogEntry, DailyNoteEntry, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PlatformQuestionRef, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TimeLogEntry, TimeLogType, TrackingMode } from './types';
 
@@ -804,6 +805,18 @@ const editingAnswerId = ref('');
 const selectedAnswerType = ref('');
 const answerEditorOpen = ref(false);
 const answerTitleInput = ref<HTMLInputElement | null>(null);
+const rtsImportOpen = ref(false);
+const rtsImportText = ref('');
+const rtsImportPreviewed = ref(false);
+const rtsImportError = ref('');
+const rtsImportNotice = ref('');
+const rtsImportSaving = ref(false);
+const rtsImportInput = ref<HTMLTextAreaElement | null>(null);
+const rtsImportButton = ref<HTMLButtonElement | null>(null);
+const rtsImportRows = computed(() => rtsImportPreviewed.value
+  ? previewRtsAnswerImport(rtsImportText.value, answerReferencePlatforms, data.value.answerEntries)
+  : []);
+const validRtsImportRows = computed(() => rtsImportRows.value.filter((row) => !row.errors.length));
 const answerSearch = ref('');
 const answerPlatformFilter = ref<'全部' | PracticePlatform>('全部');
 const answerManualSortMode = ref(false);
@@ -2363,7 +2376,7 @@ function retryUnsavedDraft() {
 }
 
 function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync?: boolean; mutationId?: string } = {}) {
-  if (timerSaving.value) return false;
+  if (timerSaving.value || rtsImportSaving.value) return false;
   if (!IS_LOCAL_DEV && !navigator.onLine) {
     handleWindowOffline();
     return false;
@@ -5178,6 +5191,100 @@ function nextAnswerSortOrder(examType: string) {
   return orders.length ? Math.min(...orders) - 1 : -1;
 }
 
+function openRtsImport() {
+  rtsImportText.value = '';
+  rtsImportPreviewed.value = false;
+  rtsImportError.value = '';
+  rtsImportNotice.value = '';
+  rtsImportOpen.value = true;
+  nextTick(() => rtsImportInput.value?.focus());
+}
+
+function closeRtsImport() {
+  if (rtsImportSaving.value) return;
+  rtsImportOpen.value = false;
+  nextTick(() => rtsImportButton.value?.focus());
+}
+
+function showRtsImportPreview() {
+  rtsImportPreviewed.value = true;
+  rtsImportError.value = rtsImportRows.value.length ? '' : '请输入至少一条 RTS 答案。';
+}
+
+async function saveRtsImport() {
+  if (selectedAnswerType.value !== 'RTS' || !rtsImportOpen.value || rtsImportSaving.value || !validRtsImportRows.value.length) return;
+  rtsImportError.value = '';
+  if (timerSaving.value || (!IS_LOCAL_DEV && (isDirty.value || activeCloudSave))) {
+    rtsImportError.value = '请等当前进度保存完成后再导入。';
+    return;
+  }
+  if (!IS_LOCAL_DEV && (!navigator.onLine || !appPassword.value || !hasCheckedCloudBaseline.value
+    || !cloudBaseline || cloudLoadedDate !== todayIso() || isCloudLoading.value || recoveryDraftAvailable.value)) {
+    if (navigator.onLine && !recoveryDraftAvailable.value) await loadCloudProgress();
+    rtsImportError.value = '请在云端进度读取成功后，核对预览并重新确认。';
+    return;
+  }
+
+  const rows = validRtsImportRows.value;
+  const skipped = rtsImportRows.value.length - rows.length;
+  const answers = rows.map(({ title, answer, platformRefs }) => ({ id: crypto.randomUUID(), title, answer, platformRefs }));
+  if (IS_LOCAL_DEV) {
+    const now = new Date().toISOString();
+    const firstOrder = nextAnswerSortOrder('RTS') - answers.length + 1;
+    const entries = answers.map((answer, index) => ({ ...answer, examType: 'RTS', createdAt: now, updatedAt: now, sortOrder: firstOrder + index }));
+    if (!saveLocal({ ...data.value, answerEntries: [...entries, ...data.value.answerEntries] })) return;
+  } else if (!await saveRtsImportToCloud(answers)) {
+    return;
+  }
+  rtsImportNotice.value = `已导入 ${answers.length} 条 RTS 答案${skipped ? `，跳过 ${skipped} 条` : ''}。`;
+  closeRtsImport();
+}
+
+async function saveRtsImportToCloud(answers: Pick<AnswerEntry, 'id' | 'title' | 'answer' | 'platformRefs'>[]) {
+  rtsImportSaving.value = true;
+  isCloudSaving.value = true;
+  const save = (async () => {
+    try {
+      const response = await fetch('/api/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
+        body: JSON.stringify({ mutationId: crypto.randomUUID(), baseRevision: cloudRevision, rtsAnswers: answers }),
+      });
+      if (response.status === 409) {
+        rtsImportError.value = '云端进度已变化。重新读取后，请核对预览并再次确认。';
+        return false;
+      }
+      if (response.status === 401) handleUnauthorized();
+      if (!response.ok) throw new Error('RTS import was not accepted');
+      const result = await response.json() as { revision: number; progress: StudyData };
+      const savedIds = new Set(result.progress?.answerEntries?.map((entry) => entry.id));
+      if (!Number.isSafeInteger(result.revision) || !answers.every((answer) => savedIds.has(answer.id))) {
+        throw new Error('RTS import receipt was incomplete');
+      }
+      cloudRevision = result.revision;
+      cloudBaseline = normalizeData(result.progress);
+      applyRemoteProgress(result.progress);
+      persistLastCloudSyncState('已保存到云端', '本次 RTS 批量导入已确认保存。');
+      return true;
+    } catch {
+      rtsImportError.value = '尚未收到保存确认。重新读取云端后，请核对预览。';
+      return false;
+    }
+  })();
+  activeCloudSave = save;
+  const saved = await save;
+  activeCloudSave = undefined;
+  if (!saved) hasCheckedCloudBaseline.value = false;
+  isCloudSaving.value = false;
+  rtsImportSaving.value = false;
+  if (saved) return true;
+  if (!navigator.onLine) return false;
+  await loadCloudProgress();
+  if (!hasCheckedCloudBaseline.value || !cloudBaseline) return false;
+  const confirmedIds = new Set(cloudBaseline.answerEntries.map((entry) => entry.id));
+  return answers.every((answer) => confirmedIds.has(answer.id));
+}
+
 function toggleAnswerManualSort() {
   if (answerManualSortMode.value) {
     answerManualSortMode.value = false;
@@ -7301,9 +7408,11 @@ function taskLastStudyDate(task: Task) {
             <div class="answer-detail-actions">
               <button type="button" title="打开打印窗口，选择保存为 PDF" :disabled="!selectedAnswerCount || isExportingAnswersPdf" @click="exportAnswersToPdf"><FileDown :size="16" />{{ isExportingAnswersPdf ? '打开中…' : 'PDF' }}</button>
               <button type="button" :disabled="!selectedAnswerCount" @click="exportAnswersToTxt"><FileDown :size="16" />TXT</button>
+              <button v-if="selectedAnswerType === 'RTS'" ref="rtsImportButton" type="button" @click="openRtsImport"><ClipboardList :size="16" />批量导入</button>
               <button class="answer-primary-button" type="button" @click="openAnswerEditor"><Plus :size="17" />录入答案</button>
             </div>
           </div>
+          <p v-if="selectedAnswerType === 'RTS' && rtsImportNotice" class="answer-mode-hint" role="status">{{ rtsImportNotice }}</p>
 
           <div class="answer-detail-toolbar">
             <input v-model="answerSearch" :disabled="answerManualSortMode" type="search" aria-label="搜索当前题型答案" placeholder="搜索标题、题号或答案">
@@ -7396,6 +7505,43 @@ function taskLastStudyDate(task: Task) {
             <div>
               <button type="button" @click="closeAnswerEditor">取消</button>
               <button class="answer-primary-button" type="submit"><Save :size="16" />{{ editingAnswerId ? '更新答案' : '保存答案' }}</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <div v-if="rtsImportOpen && selectedAnswerType === 'RTS'" class="answer-editor-overlay" :style="answerTypeStyle('RTS')" role="dialog" aria-modal="true" aria-labelledby="rts-import-title" @click.self="closeRtsImport" @keydown.esc.stop="closeRtsImport">
+        <form class="answer-editor-dialog" @submit.prevent="saveRtsImport">
+          <div class="answer-editor-heading">
+            <div>
+              <h2 id="rts-import-title">批量导入 RTS 答案</h2>
+              <p id="rts-import-format">每条依次填写标题、至少一个平台题号和答案。每题之间单独一行写 ---。</p>
+            </div>
+            <button type="button" aria-label="关闭" :disabled="rtsImportSaving" @click="closeRtsImport"><X :size="20" /></button>
+          </div>
+          <label class="answer-editor-field">
+            <span>粘贴答案</span>
+            <textarea ref="rtsImportInput" v-model="rtsImportText" :disabled="rtsImportSaving" aria-describedby="rts-import-format" :placeholder="'标题：向老师申请延期\n多墨：123\n答案：\nHi Professor, could I submit my assignment on Friday?'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
+          </label>
+          <p v-if="rtsImportError" class="rts-import-error" role="alert">{{ rtsImportError }}</p>
+          <section v-if="rtsImportRows.length" class="rts-import-preview" aria-label="导入预览">
+            <p role="status">共 {{ rtsImportRows.length }} 条，可导入 {{ validRtsImportRows.length }} 条，跳过 {{ rtsImportRows.length - validRtsImportRows.length }} 条。</p>
+            <ol>
+              <li v-for="row in rtsImportRows" :key="row.number">
+                <strong>{{ row.number }}. {{ row.title || '未填写标题' }}</strong>
+                <p v-if="row.platformRefs.length" class="rts-import-refs">{{ row.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join(' · ') }}</p>
+                <p v-if="row.answer" class="rts-import-answer">{{ row.answer }}</p>
+                <ul v-if="row.errors.length" class="rts-import-error">
+                  <li v-for="(error, index) in row.errors" :key="index">{{ error }}</li>
+                </ul>
+              </li>
+            </ol>
+          </section>
+          <div class="answer-editor-footer">
+            <button type="button" :disabled="!rtsImportText.trim() || rtsImportSaving" @click="showRtsImportPreview">预览</button>
+            <div>
+              <button type="button" :disabled="rtsImportSaving" @click="closeRtsImport">取消</button>
+              <button class="answer-primary-button" type="submit" :disabled="!validRtsImportRows.length || rtsImportSaving || isCloudLoading"><Save :size="16" />{{ rtsImportSaving ? '保存中…' : isCloudLoading ? '读取云端中…' : '确认导入' }}</button>
             </div>
           </div>
         </form>
