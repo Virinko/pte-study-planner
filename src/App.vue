@@ -7515,13 +7515,13 @@ function taskLastStudyDate(task: Task) {
           <div class="answer-editor-heading">
             <div>
               <h2 id="rts-import-title">批量导入 RTS 答案</h2>
-              <p id="rts-import-format">每条依次填写标题、至少一个平台题号和答案。每题之间单独一行写 ---。</p>
+              <p id="rts-import-format">可直接粘贴以「第 1 题：」或「1.」开头的完整版，系统会提取标题、平台题号和英文答案。简版可用 --- 分隔。</p>
             </div>
             <button type="button" aria-label="关闭" :disabled="rtsImportSaving" @click="closeRtsImport"><X :size="20" /></button>
           </div>
           <label class="answer-editor-field">
             <span>粘贴答案</span>
-            <textarea ref="rtsImportInput" v-model="rtsImportText" :disabled="rtsImportSaving" aria-describedby="rts-import-format" :placeholder="'标题：向老师申请延期\n多墨：123\n答案：\nHi Professor, could I submit my assignment on Friday?'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
+            <textarea ref="rtsImportInput" v-model="rtsImportText" :disabled="rtsImportSaving" aria-describedby="rts-import-format" :placeholder="'第 1 题：Don’t Understand the Assignment Either / 我也不明白作业内容\n多墨：11057\n英文答案：\nMaybe we can talk to the tutor together.'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
           </label>
           <p v-if="rtsImportError" class="rts-import-error" role="alert">{{ rtsImportError }}</p>
           <section v-if="rtsImportRows.length" class="rts-import-preview" aria-label="导入预览">
