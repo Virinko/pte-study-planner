@@ -98,6 +98,7 @@ export interface AnswerEntry {
   title: string;
   question?: string;
   answer: string;
+  imageVersion?: string;
   createdAt: string;
   updatedAt?: string;
   sortOrder?: number;

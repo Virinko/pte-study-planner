@@ -137,6 +137,66 @@ test('RTS batch append checks the cloud revision and keeps existing answers on d
   assert.deepEqual((await retried.json()).progress, progress);
 });
 
+test('DI images use the answer revision, survive text edits, and are removed with their answer', async () => {
+  const env = {
+    APP_PASSWORD: password, MIGRATION_SHA256: hash,
+    PROGRESS_DB: new TestD1(), PROGRESS_KV: { get: async () => raw },
+  };
+  const get = () => onRequestGet({ request: request('GET'), env });
+  const post = (body) => onRequestPost({ request: request('POST', body), env });
+  const getImage = (version, authorized = true) => onRequestGet({
+    request: new Request(`https://test.example/api/progress?diImage=${version}`, {
+      headers: authorized ? { 'x-app-password': password } : {},
+    }), env,
+  });
+  const answer = {
+    id: crypto.randomUUID(), edit: false, title: 'City traffic', answer: 'This chart shows city traffic.',
+    platformRefs: [{ platform: '多墨', questionNumber: '17' }], image: '/9j/2Q==',
+  };
+  const add = { mutationId: crypto.randomUUID(), baseRevision: 1, diAnswer: answer };
+  await get();
+  assert.equal((await post({ ...add, diAnswer: { ...answer, image: 'data:image/svg+xml;base64,abc' } })).status, 426);
+  const [first, retry] = await Promise.all([post(add), post(add)]);
+  assert.equal(first.status, 200);
+  assert.equal(retry.status, 200);
+  const source = await (await get()).json();
+  assert.equal(source.syncRevision, 2);
+  assert.equal(source.answerEntries.length, 1);
+  assert.equal(source.answerEntries[0].imageVersion, add.mutationId);
+  assert.equal(source.answerEntries[0].image, undefined);
+  assert.equal((await getImage(add.mutationId, false)).status, 401);
+  const loaded = await getImage(add.mutationId);
+  assert.equal(loaded.headers.get('Content-Type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await loaded.arrayBuffer()), Buffer.from(answer.image, 'base64'));
+
+  const replace = { mutationId: crypto.randomUUID(), baseRevision: 2, diAnswer: { ...answer, edit: true, image: '/9j/AAD/2Q==' } };
+  assert.equal((await post({ ...replace, baseRevision: 1 })).status, 409);
+  assert.equal((await getImage(replace.mutationId)).status, 404);
+  assert.equal((await getImage(add.mutationId)).status, 200);
+  assert.equal((await post(replace)).status, 200);
+  assert.equal((await getImage(add.mutationId)).status, 404);
+
+  const { imageVersion, ...olderClientEntry } = source.answerEntries[0];
+  const edit = {
+    mutationId: crypto.randomUUID(), baseRevision: 3,
+    changes: { answerEntries: [{ ...olderClientEntry, title: 'New title' }] },
+  };
+  const edited = await (await post(edit)).json();
+  assert.equal(edited.progress.answerEntries[0].title, 'New title');
+  assert.equal(edited.progress.answerEntries[0].imageVersion, replace.mutationId);
+
+  const remove = { mutationId: crypto.randomUUID(), baseRevision: 4, diAnswer: { ...answer, edit: true, image: null } };
+  const removed = await (await post(remove)).json();
+  assert.equal(removed.progress.answerEntries[0].imageVersion, undefined);
+  assert.equal((await getImage(replace.mutationId)).status, 404);
+
+  const reattach = { ...replace, mutationId: crypto.randomUUID(), baseRevision: 5 };
+  assert.equal((await post(reattach)).status, 200);
+  const deleted = await (await post({ mutationId: crypto.randomUUID(), baseRevision: 6, changes: { answerEntries: [] } })).json();
+  assert.deepEqual(deleted.progress.answerEntries, []);
+  assert.equal((await getImage(reattach.mutationId)).status, 404);
+});
+
 test('timer append preserves cloud data, checks revisions and deduplicates retries', async () => {
   const env = {
     APP_PASSWORD: password, MIGRATION_SHA256: hash,

@@ -7,6 +7,8 @@ import { Bold, BookOpen, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronR
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
 import FloatingTimer from './FloatingTimer.vue';
+import DiAnswerImage from './DiAnswerImage.vue';
+import { localDiImageKey, prepareDiAnswerImage } from './diAnswerImage';
 import { buildPracticeReportImageDownload } from './practiceReportImage';
 import { previewRtsAnswerImport } from './rtsAnswerImport';
 import { buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
@@ -147,7 +149,7 @@ interface RunningPomodoro {
 }
 
 type ReviewPlanRow = ReviewPlan & { dueDate: string; overdue: boolean };
-type PracticeReportDetail = { kind: '主任务' | '复习' | ''; text: string; dueDate?: string };
+type PracticeReportDetail = { kind: '主任务' | '复习' | ''; text: string; title?: string; dueDate?: string };
 const timerTypeLabels: Record<TimeLogType, string> = { task: '任务计时', review: '复习计时', mock: '模考计时' };
 const studyTimeTypeLabels: Record<StudyTimeType, string> = { main: '主任务', review: '复习', mock: '模考' };
 const pomodoroDurationOptions = [
@@ -315,6 +317,7 @@ function normalizeAnswerEntries(source: unknown): AnswerEntry[] {
         title: answer.title?.trim() || '未命名答案',
         question: typeof answer.question === 'string' ? answer.question.trim() : undefined,
         answer: answer.answer || '',
+        ...(answer.examType?.trim() === 'DI' && typeof answer.imageVersion === 'string' ? { imageVersion: answer.imageVersion } : {}),
         createdAt,
         updatedAt: answer.updatedAt,
         sortOrder: Number.isFinite(answer.sortOrder) ? Math.floor(answer.sortOrder as number) : undefined,
@@ -803,6 +806,16 @@ const answerTitle = ref('');
 const answerQuestion = ref('');
 const answerContent = ref('');
 const editingAnswerId = ref('');
+const editingDiAnswer = ref<AnswerEntry>();
+const answerImageDraft = ref<string | null>();
+const answerImageVersion = computed(() => answerImageDraft.value === undefined ? editingDiAnswer.value?.imageVersion : undefined);
+const diImageFile = ref<HTMLInputElement | null>(null);
+const answerImageBusy = ref(false);
+const answerImageError = ref('');
+const answerEditorSaving = ref(false);
+const answerEditorError = ref('');
+let answerDraftId = '';
+let answerImageJob = 0;
 const selectedAnswerType = ref('');
 const answerEditorOpen = ref(false);
 const answerTitleInput = ref<HTMLInputElement | null>(null);
@@ -1674,7 +1687,7 @@ const practiceReportDetails = computed(() => {
     const ids = [...new Set(logs.flatMap((log) => log.subItemIds || []))];
     ids.forEach((id) => {
       const title = task.subItems.find((item) => item.id === id)?.title;
-      group.mainDetails.push({ kind: '主任务', text: title ? `《${title}》` : '完成 1 篇（篇目已删除）' });
+      group.mainDetails.push({ kind: '主任务', title, text: title ? `《${title}》` : '完成 1 篇（篇目已删除）' });
     });
     if (count > ids.length) group.mainDetails.push({ kind: '主任务', text: `完成 ${count - ids.length} 篇（旧记录未保存篇名）` });
   });
@@ -1692,9 +1705,9 @@ const practiceReportDetails = computed(() => {
     if (itemized) {
       const onlyItemId = assignment?.plan.subItemIds?.length === 1 ? assignment.plan.subItemIds[0] : undefined;
       const itemId = log.subItemId || onlyItemId;
-      const title = log.subItemTitle || task?.subItems.find((item) => item.id === itemId)?.title;
+      const title = log.amount === 1 ? log.subItemTitle || task?.subItems.find((item) => item.id === itemId)?.title : undefined;
       ensureGroup(type).reviewDetails.push({
-        kind: '复习', text: title && log.amount === 1 ? `《${title}》` : `完成 ${log.amount} 篇（旧记录未保存篇名）`, dueDate,
+        kind: '复习', title, text: title ? `《${title}》` : `完成 ${log.amount} 篇（旧记录未保存篇名）`, dueDate,
       });
       return;
     }
@@ -1736,25 +1749,26 @@ const practiceReportTiles = computed(() => practiceReportDetails.value.map((grou
   ...group,
   color: group.type === '模考' ? '#248E88' : group.color,
   softColor: group.type === '模考' ? '#e6f6f4' : group.softColor,
-  wide: group.details.length > 1 || group.details.some((detail) => detail.text.length > 22),
+  hasTitle: group.details.some((detail) => detail.title),
 })));
 const practiceReportTimeSegments = computed(() => practiceReportTiles.value.filter((group) => group.seconds > 0));
 
 watch([practiceReportTileGrid, practiceReportTiles], ([grid], _, onCleanup) => {
   if (!grid || typeof ResizeObserver === 'undefined') return;
+  const cards = grid.querySelectorAll<HTMLElement>('.is-expanded');
+  if (!cards.length) return;
 
-  // Reserve rows for each card's rendered height, including wrapped text.
+  // A card with multiple entries spans as many rows as its content needs.
   const updateRowSpans = (cards: readonly Element[]) => {
-    const { gridAutoRows, rowGap } = getComputedStyle(grid);
-    const rowHeight = Number.parseFloat(gridAutoRows);
-    const gap = Number.parseFloat(rowGap);
+    const styles = getComputedStyle(grid);
+    if (styles.display !== 'grid') return;
+    const rowHeight = Number.parseFloat(styles.getPropertyValue('--report-row-height'));
+    const gap = Number.parseFloat(styles.rowGap);
     const spans = cards.map((card) => Math.ceil((card.getBoundingClientRect().height + gap) / (rowHeight + gap)));
     cards.forEach((card, index) => (card as HTMLElement).style.setProperty('--report-row-span', String(spans[index])));
   };
 
-  const cards = Array.from(grid.children);
-  grid.classList.add('is-packed');
-  updateRowSpans(cards);
+  updateRowSpans([...cards]);
   const observer = new ResizeObserver((entries) => updateRowSpans(entries.map((entry) => entry.target)));
   cards.forEach((card) => observer.observe(card, { box: 'border-box' }));
   onCleanup(() => observer.disconnect());
@@ -2428,7 +2442,7 @@ function retryUnsavedDraft() {
 }
 
 function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync?: boolean; mutationId?: string } = {}) {
-  if (timerSaving.value || rtsImportSaving.value) return false;
+  if (timerSaving.value || rtsImportSaving.value || answerEditorSaving.value) return false;
   if (!IS_LOCAL_DEV && !navigator.onLine) {
     handleWindowOffline();
     return false;
@@ -5192,6 +5206,13 @@ function resetAnswerDraft(preserveExamType = false) {
   answerQuestion.value = '';
   answerContent.value = '';
   editingAnswerId.value = '';
+  editingDiAnswer.value = undefined;
+  answerDraftId = '';
+  answerImageDraft.value = undefined;
+  answerImageJob += 1;
+  answerImageBusy.value = false;
+  answerImageError.value = '';
+  answerEditorError.value = '';
 }
 
 function answerTypeStyle(type: string) {
@@ -5230,8 +5251,64 @@ function openAnswerEditor() {
 }
 
 function closeAnswerEditor() {
+  if (answerEditorSaving.value) return;
   answerEditorOpen.value = false;
   resetAnswerDraft(true);
+}
+
+function canSaveDiAnswer() {
+  return IS_LOCAL_DEV || (navigator.onLine && appPassword.value && hasCheckedCloudBaseline.value
+    && cloudBaseline && cloudLoadedDate === todayIso() && !isCloudLoading.value && !recoveryDraftAvailable.value);
+}
+
+async function setAnswerImage(file: File) {
+  if (answerEditorSaving.value || !canSaveDiAnswer()) return;
+  const job = ++answerImageJob;
+  answerImageError.value = '';
+  answerImageBusy.value = true;
+  try {
+    const image = await prepareDiAnswerImage(file);
+    if (job === answerImageJob && canSaveDiAnswer()) answerImageDraft.value = image;
+  } catch (error) {
+    if (job === answerImageJob) {
+      answerImageError.value = error instanceof Error && !(error instanceof DOMException)
+        ? error.message : '无法打开这张图片，请换一张图片试试。';
+    }
+  } finally {
+    if (job === answerImageJob) answerImageBusy.value = false;
+  }
+}
+
+function pasteAnswerImage(event: ClipboardEvent) {
+  if (answerExamType.value !== 'DI') return;
+  const files = Array.from(event.clipboardData?.items || [])
+    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'));
+  if (!files.length) {
+    if (event.target instanceof Element && event.target.closest('.di-image-field')) {
+      answerImageError.value = '剪贴板里没有图片。请复制图片、粘贴截图，或选择本地文件。';
+    }
+    return;
+  }
+  event.preventDefault();
+  if (files.length > 1) {
+    answerImageError.value = '一条 DI 答案只能添加一张图片，请复制单张图片。';
+    return;
+  }
+  const file = files[0].getAsFile();
+  if (file) void setAnswerImage(file);
+}
+
+function pickAnswerImage(event: Event) {
+  const input = event.currentTarget as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (file) void setAnswerImage(file);
+}
+
+function removeAnswerImage() {
+  if (answerEditorSaving.value || !canSaveDiAnswer()) return;
+  answerImageDraft.value = null;
+  answerImageError.value = '';
 }
 
 function nextAnswerSortOrder(examType: string) {
@@ -5367,7 +5444,10 @@ function deleteSelectedAnswers() {
   const selected = data.value.answerEntries.filter((entry) => entry.examType === selectedAnswerType.value && ids.has(entry.id));
   if (!selected.length || !confirm('确定删除选中的 ' + selected.length + ' 条答案吗？此操作无法撤销。')) return;
   const selectedIds = new Set(selected.map((entry) => entry.id));
-  saveLocal({ ...data.value, answerEntries: data.value.answerEntries.filter((entry) => !selectedIds.has(entry.id)) });
+  if (!saveLocal({ ...data.value, answerEntries: data.value.answerEntries.filter((entry) => !selectedIds.has(entry.id)) })) return;
+  if (IS_LOCAL_DEV) selected.forEach((entry) => {
+    if (entry.imageVersion) localStorage.removeItem(localDiImageKey(entry.imageVersion));
+  });
   if (selectedIds.has(editingAnswerId.value)) closeAnswerEditor();
   selectedAnswerIds.value = [];
   answerBulkMode.value = false;
@@ -5445,7 +5525,8 @@ function optimizeAnswerText() {
     .trim();
 }
 
-function saveAnswer() {
+async function saveAnswer() {
+  if (answerEditorSaving.value || answerImageBusy.value) return;
   const platformRefs = answerPlatformRefs.value
     .map((ref) => ({ platform: ref.platform, questionNumber: ref.questionNumber.trim() }))
     .filter((ref) => ref.questionNumber);
@@ -5460,7 +5541,7 @@ function saveAnswer() {
   }
   const now = new Date().toISOString();
   const entry: AnswerEntry = {
-    id: editingAnswerId.value || crypto.randomUUID(),
+    id: editingAnswerId.value || (answerDraftId ||= crypto.randomUUID()),
     examType: answerExamType.value.trim() || 'DI',
     platformRefs,
     title,
@@ -5470,21 +5551,112 @@ function saveAnswer() {
     updatedAt: now,
     ...(editingAnswerId.value ? {} : { sortOrder: nextAnswerSortOrder(answerExamType.value.trim() || 'DI') }),
   };
+  if (entry.examType === 'DI' && !IS_LOCAL_DEV) {
+    if (await saveDiAnswerToCloud(entry)) closeAnswerEditor();
+    return;
+  }
+  const previousImage = editingDiAnswer.value?.imageVersion;
+  const newImage = IS_LOCAL_DEV && typeof answerImageDraft.value === 'string' ? answerImageDraft.value : undefined;
+  if (entry.examType === 'DI') {
+    entry.imageVersion = newImage ? crypto.randomUUID() : answerImageDraft.value === null ? undefined : previousImage;
+  }
   const answerEntries = editingAnswerId.value
     ? data.value.answerEntries.map((item) => item.id === editingAnswerId.value ? { ...item, ...entry, createdAt: item.createdAt, updatedAt: now } : item)
     : [entry, ...data.value.answerEntries];
-  saveLocal({ ...data.value, answerEntries });
-  resetAnswerDraft(true);
-  answerEditorOpen.value = false;
+  try {
+    if (newImage && entry.imageVersion) localStorage.setItem(localDiImageKey(entry.imageVersion), newImage);
+  } catch {
+    answerEditorError.value = '浏览器本地空间不足，请选择更小的图片。';
+    return;
+  }
+  if (!saveLocal({ ...data.value, answerEntries })) {
+    if (newImage && entry.imageVersion) localStorage.removeItem(localDiImageKey(entry.imageVersion));
+    return;
+  }
+  if (IS_LOCAL_DEV && previousImage && previousImage !== entry.imageVersion) localStorage.removeItem(localDiImageKey(previousImage));
+  closeAnswerEditor();
+}
+
+function sameDiAnswerContent(a: AnswerEntry | undefined, b: AnswerEntry) {
+  return a?.title === b.title && a.answer === b.answer && a.imageVersion === b.imageVersion
+    && JSON.stringify(a.platformRefs) === JSON.stringify(b.platformRefs);
+}
+
+async function saveDiAnswerToCloud(entry: AnswerEntry) {
+  answerEditorError.value = '';
+  if (timerSaving.value || rtsImportSaving.value || isDirty.value || activeCloudSave) {
+    answerEditorError.value = '请等当前进度保存完成，再保存这条 DI 答案。';
+    return false;
+  }
+  if (!canSaveDiAnswer()) {
+    if (navigator.onLine && appPassword.value && !recoveryDraftAvailable.value) await loadCloudProgress();
+    answerEditorError.value = '请在云端进度读取成功后，再保存这条 DI 答案。';
+    return false;
+  }
+  const original = editingDiAnswer.value;
+  const latest = cloudBaseline?.answerEntries.find((item) => item.id === entry.id);
+  if (original ? !sameDiAnswerContent(latest, original) : latest) {
+    answerEditorError.value = '这条答案已在云端更新。请保留当前录入内容，再打开云端答案核对。';
+    return false;
+  }
+
+  const mutationId = crypto.randomUUID();
+  const draft = answerImageDraft.value;
+  const expected = { ...entry, imageVersion: draft ? mutationId : draft === null ? undefined : original?.imageVersion };
+  const diAnswer = {
+    id: entry.id, title: entry.title, answer: entry.answer, platformRefs: entry.platformRefs,
+    edit: Boolean(original), image: typeof draft === 'string' ? draft.split(',')[1] : draft,
+  };
+  const confirmed = (progress: StudyData | null) => sameDiAnswerContent(progress?.answerEntries.find((item) => item.id === entry.id), expected);
+  answerEditorSaving.value = true;
+  isCloudSaving.value = true;
+  const save = (async () => {
+    try {
+      const response = await fetch('/api/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
+        body: JSON.stringify({ mutationId, baseRevision: cloudRevision, diAnswer }),
+      });
+      if (response.status === 401) handleUnauthorized();
+      if (!response.ok) {
+        answerEditorError.value = response.status === 409
+          ? '云端进度已变化。请在重新读取后核对内容，再点保存。' : '未能确认保存，请重新读取云端后再试。';
+        return false;
+      }
+      const result = await response.json() as { revision: number; progress: StudyData };
+      if (!Number.isSafeInteger(result.revision) || !result.progress || !confirmed(result.progress)) {
+        throw new Error('DI answer receipt was incomplete');
+      }
+      cloudRevision = result.revision;
+      cloudBaseline = normalizeData(result.progress);
+      applyRemoteProgress(result.progress);
+      persistLastCloudSyncState('已保存到云端', '本次 DI 答案已确认保存。');
+      return true;
+    } catch {
+      answerEditorError.value = '未能确认保存，请重新读取云端后再试。';
+      return false;
+    }
+  })();
+  activeCloudSave = save;
+  const saved = await save;
+  activeCloudSave = undefined;
+  isCloudSaving.value = false;
+  answerEditorSaving.value = false;
+  if (saved) return true;
+  hasCheckedCloudBaseline.value = false;
+  if (navigator.onLine && appPassword.value) await loadCloudProgress();
+  return hasCheckedCloudBaseline.value && confirmed(cloudBaseline);
 }
 
 function editAnswer(entry: AnswerEntry) {
+  resetAnswerDraft();
   answerExamType.value = entry.examType;
   answerPlatformRefs.value = fixedAnswerPlatformRefs(entry.platformRefs);
   answerTitle.value = entry.title;
   answerQuestion.value = entry.question || '';
   answerContent.value = entry.answer;
   editingAnswerId.value = entry.id;
+  if (entry.examType === 'DI') editingDiAnswer.value = entry;
   answerEditorOpen.value = true;
   nextTick(() => answerTitleInput.value?.focus());
 }
@@ -5492,7 +5664,8 @@ function editAnswer(entry: AnswerEntry) {
 function deleteAnswer(id: string) {
   const entry = data.value.answerEntries.find((item) => item.id === id);
   if (!entry || !confirm(`确定删除「${entry.title}」吗？`)) return;
-  saveLocal({ ...data.value, answerEntries: data.value.answerEntries.filter((item) => item.id !== id) });
+  if (!saveLocal({ ...data.value, answerEntries: data.value.answerEntries.filter((item) => item.id !== id) })) return;
+  if (IS_LOCAL_DEV && entry.imageVersion) localStorage.removeItem(localDiImageKey(entry.imageVersion));
   selectedAnswerIds.value = selectedAnswerIds.value.filter((selectedId) => selectedId !== id);
   if (editingAnswerId.value === id) closeAnswerEditor();
 }
@@ -6991,7 +7164,7 @@ function taskLastStudyDate(task: Task) {
                 v-for="group in practiceReportTiles"
                 :key="group.type"
                 class="practice-report-detail-group"
-                :class="{ 'is-wide': group.wide }"
+                :class="{ 'is-expanded': group.details.length > 1, 'has-title': group.hasTitle }"
                 :style="{ '--type-color': group.color, '--type-soft': group.softColor }"
               >
                 <div class="practice-report-group-head">
@@ -7002,7 +7175,7 @@ function taskLastStudyDate(task: Task) {
                   <div v-for="(detail, index) in group.details" :key="`${group.type}-${index}`" class="practice-report-entry">
                     <span v-if="detail.kind">{{ detail.kind }}</span>
                     <div class="practice-report-entry-copy">
-                      <strong>{{ detail.text }}</strong>
+                      <strong>{{ detail.title || detail.text }}</strong>
                       <small v-if="detail.dueDate">原定完成日期 {{ detail.dueDate }}</small>
                     </div>
                   </div>
@@ -7607,6 +7780,7 @@ function taskLastStudyDate(task: Task) {
                   <span v-for="ref in entry.platformRefs" :key="ref.platform + '-' + ref.questionNumber" class="answer-row-platform">{{ ref.platform }} #{{ ref.questionNumber }}</span>
                 </div>
                 <p v-if="entry.question" class="answer-row-question">题目：{{ entry.question }}</p>
+                <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :password="appPassword" />
                 <p class="answer-row-preview">{{ entry.answer }}</p>
                 <time v-if="entry.updatedAt">更新于 {{ new Date(entry.updatedAt).toLocaleString('zh-CN', { hour12: false }) }}</time>
               </div>
@@ -7629,37 +7803,53 @@ function taskLastStudyDate(task: Task) {
       </section>
 
       <div v-if="answerEditorOpen" class="answer-editor-overlay" :style="answerTypeStyle(selectedAnswerType)" role="dialog" aria-modal="true" aria-labelledby="answer-editor-title" @click.self="closeAnswerEditor" @keydown.esc="closeAnswerEditor">
-        <form class="answer-editor-dialog" @submit.prevent="saveAnswer">
+        <form class="answer-editor-dialog" @submit.prevent="saveAnswer" @paste="pasteAnswerImage" :aria-busy="answerEditorSaving">
           <div class="answer-editor-heading">
             <div>
               <h2 id="answer-editor-title">{{ editingAnswerId ? '编辑' : '录入' }} {{ selectedAnswerType }} 答案</h2>
               <p>保存后将显示在当前题型的答案列表中。</p>
             </div>
-            <button type="button" aria-label="关闭" @click="closeAnswerEditor"><X :size="20" /></button>
+            <button type="button" aria-label="关闭" :disabled="answerEditorSaving" @click="closeAnswerEditor"><X :size="20" /></button>
           </div>
           <label class="answer-editor-field">
             <span>答案标题</span>
-            <input ref="answerTitleInput" v-model="answerTitle" type="text" required placeholder="例如：城市交通图表">
+            <input ref="answerTitleInput" v-model="answerTitle" type="text" required :disabled="answerEditorSaving" placeholder="例如：城市交通图表">
           </label>
           <div class="answer-editor-ref-grid">
             <label v-for="ref in answerPlatformRefs" :key="ref.platform" class="answer-editor-field">
               <span>{{ ref.platform }}题号</span>
-              <input v-model="ref.questionNumber" type="text" :placeholder="ref.platform + '题号'">
+              <input v-model="ref.questionNumber" type="text" :disabled="answerEditorSaving" :placeholder="ref.platform + '题号'">
             </label>
           </div>
           <label v-if="selectedAnswerType === 'WE'" class="answer-editor-field">
             <span>WE 题目</span>
             <textarea v-model="answerQuestion" required placeholder="输入本篇 WE 的题目"></textarea>
           </label>
+          <section v-if="selectedAnswerType === 'DI'" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
+            <span id="di-image-label">题目图片（可选）</span>
+            <div class="di-image-input" role="group" aria-labelledby="di-image-label" tabindex="0">
+              <div class="di-image-controls">
+                <p>{{ answerImageBusy ? '正在处理图片…' : '复制图片后，回到这里按 ⌘V 或 Ctrl+V。' }}</p>
+                <div>
+                  <button type="button" :disabled="answerEditorSaving || !canSaveDiAnswer()" @click="diImageFile?.click()">{{ answerImageDraft || answerImageVersion ? '替换图片' : '选择图片' }}</button>
+                  <input ref="diImageFile" type="file" accept="image/*" aria-label="选择题目图片" hidden @change="pickAnswerImage">
+                  <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || answerEditorSaving || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
+                </div>
+              </div>
+              <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || undefined" :version="answerImageVersion" :password="appPassword" />
+            </div>
+            <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
+          </section>
           <label class="answer-editor-field">
             <span>答案内容</span>
-            <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
+            <textarea v-model="answerContent" required :disabled="answerEditorSaving" placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
           </label>
+          <p v-if="answerEditorError" class="rts-import-error" role="alert">{{ answerEditorError }}</p>
           <div class="answer-editor-footer">
-            <button type="button" :disabled="!answerContent.trim()" @click="optimizeAnswerText"><Sparkles :size="16" />文本优化</button>
+            <button type="button" :disabled="!answerContent.trim() || answerEditorSaving" @click="optimizeAnswerText"><Sparkles :size="16" />文本优化</button>
             <div>
-              <button type="button" @click="closeAnswerEditor">取消</button>
-              <button class="answer-primary-button" type="submit"><Save :size="16" />{{ editingAnswerId ? '更新答案' : '保存答案' }}</button>
+              <button type="button" :disabled="answerEditorSaving" @click="closeAnswerEditor">取消</button>
+              <button class="answer-primary-button" type="submit" :disabled="answerImageBusy || answerEditorSaving"><Save :size="16" />{{ answerEditorSaving ? '保存中…' : editingAnswerId ? '更新答案' : '保存答案' }}</button>
             </div>
           </div>
         </form>

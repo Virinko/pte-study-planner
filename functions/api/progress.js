@@ -6,7 +6,8 @@ const PART_NAMES = new Set([
   'progressRestarts',
 ]);
 const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
-const RTS_PLATFORMS = new Set(['多墨', '萤火虫', '猩际']);
+const ANSWER_PLATFORMS = new Set(['多墨', '萤火虫', '猩际']);
+const MAX_DI_IMAGE_BASE64_LENGTH = 1024 * 1024;
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -65,13 +66,48 @@ function rtsQuestionNumber(value) {
   return String(value ?? '').trim().replace(/^(?:#\s*)+/, '');
 }
 
-function isRtsAnswer(entry) {
-  return entry && typeof entry.id === 'string' && UUID_PATTERN.test(entry.id)
-    && typeof entry.title === 'string' && entry.title.trim() && typeof entry.answer === 'string' && entry.answer.trim()
+function hasAnswerFields(entry) {
+  return entry && typeof entry.title === 'string' && entry.title.trim() && typeof entry.answer === 'string' && entry.answer.trim()
     && Array.isArray(entry.platformRefs) && entry.platformRefs.length > 0
-    && entry.platformRefs.every((ref) => ref && RTS_PLATFORMS.has(ref.platform)
-      && typeof ref.questionNumber === 'string' && rtsQuestionNumber(ref.questionNumber))
+    && entry.platformRefs.every((ref) => ref && ANSWER_PLATFORMS.has(ref.platform)
+      && typeof ref.questionNumber === 'string' && ref.questionNumber.trim())
     && new Set(entry.platformRefs.map((ref) => ref.platform)).size === entry.platformRefs.length;
+}
+
+function isRtsAnswer(entry) {
+  return hasAnswerFields(entry) && typeof entry.id === 'string' && UUID_PATTERN.test(entry.id)
+    && entry.platformRefs.every((ref) => rtsQuestionNumber(ref.questionNumber));
+}
+
+function isDiEntry(entry) {
+  return entry && (typeof entry.examType === 'string' ? entry.examType.trim() || 'DI' : 'DI') === 'DI';
+}
+
+function isDiAnswerEdit(entry) {
+  if (!hasAnswerFields(entry) || typeof entry.edit !== 'boolean' || typeof entry.id !== 'string'
+    || !entry.id.trim() || (!entry.edit && !UUID_PATTERN.test(entry.id))) return false;
+  const image = entry.image;
+  return image === undefined || image === null || (typeof image === 'string'
+    && image.length <= MAX_DI_IMAGE_BASE64_LENGTH && image.length % 4 === 0
+    && image.startsWith('/9j/') && /^[A-Za-z0-9+/]+={0,2}$/.test(image));
+}
+
+function upsertDiAnswer(progress, input, timestamp) {
+  const entries = progress.answerEntries || [];
+  const existing = entries.find((entry) => entry.id === input.id);
+  if (input.edit ? !isDiEntry(existing) : Boolean(existing)) return null;
+  const fields = {
+    id: input.id,
+    examType: 'DI',
+    title: input.title.trim(),
+    answer: input.answer.trim(),
+    platformRefs: input.platformRefs.map(({ platform, questionNumber }) => ({ platform, questionNumber: questionNumber.trim() })),
+    updatedAt: timestamp,
+  };
+  if (existing) return { answerEntries: entries.map((entry) => entry === existing ? { ...entry, ...fields } : entry) };
+  const firstOrder = entries.reduce((order, entry) => isDiEntry(entry) && Number.isFinite(entry.sortOrder)
+    ? Math.min(order, Math.floor(entry.sortOrder)) : order, 0);
+  return { answerEntries: [{ ...fields, createdAt: timestamp, sortOrder: firstOrder - 1 }, ...entries] };
 }
 
 function appendRtsAnswers(progress, answers, timestamp) {
@@ -113,18 +149,36 @@ async function ensureSchema(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS progress_meta (id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL, updated_at TEXT NOT NULL, mutation_id TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS progress_parts (name TEXT PRIMARY KEY, value TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS progress_mutations (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS di_answer_images (answer_id TEXT PRIMARY KEY, version TEXT NOT NULL UNIQUE, body TEXT NOT NULL)'),
   ]);
 }
 
 async function readProgress(db) {
-  const [metaResult, partsResult] = await db.batch([
+  const [metaResult, partsResult, imagesResult] = await db.batch([
     db.prepare('SELECT revision, updated_at FROM progress_meta WHERE id = 1'),
     db.prepare('SELECT name, value FROM progress_parts'),
+    db.prepare('SELECT answer_id, version FROM di_answer_images'),
   ]);
   const meta = metaResult.results[0];
   if (!meta) return null;
   const progress = Object.fromEntries(partsResult.results.map(({ name, value }) => [name, JSON.parse(value)]));
-  return { revision: meta.revision, progress: { ...progress, updatedAt: meta.updated_at } };
+  const images = new Map(imagesResult.results.map(({ answer_id, version }) => [answer_id, version]));
+  return { revision: meta.revision, progress: { ...progress, updatedAt: meta.updated_at }, images };
+}
+
+function progressWithImages({ progress, images }) {
+  if (!Array.isArray(progress.answerEntries) || !images.size) return progress;
+  return { ...progress, answerEntries: progress.answerEntries.map((entry) => isDiEntry(entry) && images.has(entry.id)
+    ? { ...entry, imageVersion: images.get(entry.id) } : entry) };
+}
+
+async function readDiImage(db, version) {
+  if (!UUID_PATTERN.test(version)) return json({ ok: false, error: '图片不存在' }, 404);
+  const row = await db.prepare('SELECT body FROM di_answer_images WHERE version = ?').bind(version).first();
+  if (!row) return json({ ok: false, error: '图片不存在' }, 404);
+  return new Response(Uint8Array.from(atob(row.body), (character) => character.charCodeAt(0)), {
+    headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
+  });
 }
 
 async function sha256(value) {
@@ -155,9 +209,11 @@ export async function onRequestGet({ request, env }) {
   if (!env.PROGRESS_DB) return json({ ok: false, error: '数据库未绑定' }, 503);
   try {
     await ensureSchema(env.PROGRESS_DB);
+    const image = new URL(request.url).searchParams.get('diImage');
+    if (image !== null) return await readDiImage(env.PROGRESS_DB, image);
     const state = await initializeFromVerifiedBackup(env);
     if (!state) return json({ ok: false, error: '迁移校验尚未通过，进度保持只读' }, 503);
-    return json({ ...state.progress, syncRevision: state.revision });
+    return json({ ...progressWithImages(state), syncRevision: state.revision });
   } catch {
     return json({ ok: false, error: '读取云端进度失败' }, 503);
   }
@@ -172,15 +228,16 @@ export async function onRequestPost({ request, env }) {
   } catch {
     return json({ ok: false, error: 'Invalid JSON' }, 400);
   }
-  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers } = mutation || {};
+  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers, diAnswer } = mutation || {};
   const validChanges = changes && typeof changes === 'object' && !Array.isArray(changes)
     && Object.keys(changes).length && Object.keys(changes).every((name) => PART_NAMES.has(name));
   if (typeof mutationId !== 'string' || !UUID_PATTERN.test(mutationId)
     || !Number.isSafeInteger(baseRevision) || baseRevision < 1
-    || [changes, timerEntry, rtsAnswers].filter((operation) => operation !== undefined).length !== 1
+    || [changes, timerEntry, rtsAnswers, diAnswer].filter((operation) => operation !== undefined).length !== 1
     || (changes !== undefined && !validChanges)
     || (timerEntry !== undefined && !isTimerEntry(timerEntry, mutationId))
-    || (rtsAnswers !== undefined && (!Array.isArray(rtsAnswers) || !rtsAnswers.length || !rtsAnswers.every(isRtsAnswer)))) {
+    || (rtsAnswers !== undefined && (!Array.isArray(rtsAnswers) || !rtsAnswers.length || !rtsAnswers.every(isRtsAnswer)))
+    || (diAnswer !== undefined && !isDiAnswerEdit(diAnswer))) {
     return json({ ok: false, error: '此页面版本不支持安全保存，请刷新页面' }, 426);
   }
   try {
@@ -188,17 +245,48 @@ export async function onRequestPost({ request, env }) {
     const current = await readProgress(env.PROGRESS_DB);
     if (!current) return json({ ok: false, error: '进度尚未迁移' }, 503);
     const prior = await env.PROGRESS_DB.prepare('SELECT revision FROM progress_mutations WHERE id = ?').bind(mutationId).first();
-    if (prior) return json({ ok: true, revision: current.revision, progress: current.progress, updatedAt: current.progress.updatedAt });
+    if (prior) return json({ ok: true, revision: current.revision, progress: progressWithImages(current), updatedAt: current.progress.updatedAt });
     if (baseRevision !== current.revision) return json({ ok: false, error: '云端进度已更新，请重新拉取', revision: current.revision }, 409);
 
     const updatedAt = new Date().toISOString();
-    const confirmedChanges = rtsAnswers ? appendRtsAnswers(current.progress, rtsAnswers, updatedAt)
-      : timerEntry ? appendTimerEntry(current.progress, timerEntry) : changes;
-    if (!confirmedChanges) return json({ ok: false, error: 'RTS 题号或记录已存在，请重新核对预览' }, 409);
+    let confirmedChanges = changes;
+    if (rtsAnswers) {
+      confirmedChanges = appendRtsAnswers(current.progress, rtsAnswers, updatedAt);
+      if (!confirmedChanges) return json({ ok: false, error: 'RTS 题号或记录已存在，请重新核对预览' }, 409);
+    } else if (timerEntry) {
+      confirmedChanges = appendTimerEntry(current.progress, timerEntry);
+    } else if (diAnswer) {
+      confirmedChanges = upsertDiAnswer(current.progress, diAnswer, updatedAt);
+      if (!confirmedChanges) return json({ ok: false, error: 'DI 答案已变化，请重新拉取' }, 409);
+    }
+
+    const applied = 'EXISTS (SELECT 1 FROM progress_meta WHERE mutation_id = ? AND NOT EXISTS (SELECT 1 FROM progress_mutations WHERE id = progress_meta.mutation_id))';
+    const imageStatements = [];
+    if (typeof diAnswer?.image === 'string') {
+      imageStatements.push(env.PROGRESS_DB.prepare(`INSERT INTO di_answer_images (answer_id, version, body) SELECT ?, ?, ? WHERE ${applied} ON CONFLICT(answer_id) DO UPDATE SET version = excluded.version, body = excluded.body`).bind(diAnswer.id, mutationId, diAnswer.image, mutationId));
+    }
+    if (Object.hasOwn(confirmedChanges, 'answerEntries')) {
+      const { answerEntries } = confirmedChanges;
+      const ids = new Set(Array.isArray(answerEntries) ? answerEntries.filter(isDiEntry).map((entry) => entry.id) : []);
+      const removed = [...current.images.keys()].filter((id) => !ids.has(id));
+      if (diAnswer?.image === null) removed.push(diAnswer.id);
+      if (removed.length) {
+        imageStatements.push(env.PROGRESS_DB.prepare(`DELETE FROM di_answer_images WHERE answer_id IN (SELECT value FROM json_each(?)) AND ${applied}`).bind(JSON.stringify(removed), mutationId));
+      }
+      if (Array.isArray(answerEntries)) {
+        // Image references come from the server-owned image table, including after an older client's edit.
+        confirmedChanges.answerEntries = answerEntries.map((entry) => {
+          if (!entry?.imageVersion) return entry;
+          const { imageVersion, ...fields } = entry;
+          return fields;
+        });
+      }
+    }
     const statements = [
-      env.PROGRESS_DB.prepare('UPDATE progress_meta SET revision = revision + 1, updated_at = ?, mutation_id = ? WHERE id = 1 AND revision = ?').bind(updatedAt, mutationId, baseRevision),
-      ...Object.entries(confirmedChanges).map(([name, value]) => env.PROGRESS_DB.prepare('INSERT INTO progress_parts (name, value) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM progress_meta WHERE mutation_id = ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value').bind(name, JSON.stringify(value), mutationId)),
-      env.PROGRESS_DB.prepare('INSERT INTO progress_mutations (id, revision) SELECT ?, revision FROM progress_meta WHERE mutation_id = ?').bind(mutationId, mutationId),
+      env.PROGRESS_DB.prepare('UPDATE progress_meta SET revision = revision + 1, updated_at = ?, mutation_id = ? WHERE id = 1 AND revision = ? AND NOT EXISTS (SELECT 1 FROM progress_mutations WHERE id = ?)').bind(updatedAt, mutationId, baseRevision, mutationId),
+      ...Object.entries(confirmedChanges).map(([name, value]) => env.PROGRESS_DB.prepare(`INSERT INTO progress_parts (name, value) SELECT ?, ? WHERE ${applied} ON CONFLICT(name) DO UPDATE SET value = excluded.value`).bind(name, JSON.stringify(value), mutationId)),
+      ...imageStatements,
+      env.PROGRESS_DB.prepare(`INSERT INTO progress_mutations (id, revision) SELECT ?, revision FROM progress_meta WHERE ${applied}`).bind(mutationId, mutationId),
     ];
     const result = await env.PROGRESS_DB.batch(statements);
     if (result[0].meta.changes !== 1) {
@@ -206,7 +294,7 @@ export async function onRequestPost({ request, env }) {
       if (!duplicate) return json({ ok: false, error: '云端进度已更新，请重新拉取' }, 409);
     }
     const saved = await readProgress(env.PROGRESS_DB);
-    return json({ ok: true, revision: saved.revision, progress: saved.progress, updatedAt: saved.progress.updatedAt });
+    return json({ ok: true, revision: saved.revision, progress: progressWithImages(saved), updatedAt: saved.progress.updatedAt });
   } catch {
     return json({ ok: false, error: '保存云端进度失败' }, 503);
   }
