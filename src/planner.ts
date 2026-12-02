@@ -248,4 +248,34 @@ export function taskSuggestion(task: Task, phase?: PhaseSchedule, date = todayIs
     : plannedStageEnd > effectiveEnd ? effectiveEnd : plannedStageEnd;
   return Math.ceil(remaining / Math.max(1, daysBetweenInclusive(effectiveStart, stageEnd)));
 }
+
+export function manualTaskDailyTarget(task: Task, dailyAmount: number, completedToday: number) {
+  return Math.min(dailyAmount, taskRemaining(task) + completedToday);
+}
+
+export function taskCompletionForecast(task: Task, phase: PhaseSchedule, dailyAmount: number, today: string, completedToday: number) {
+  const remaining = taskRemaining(task);
+  if (remaining <= 0 || dailyAmount <= 0) return;
+
+  const plannedStart = task.startDate || phase.startDate;
+  const startDate = plannedStart > today ? plannedStart : today;
+  const firstDayCapacity = startDate === today ? Math.max(0, dailyAmount - completedToday) : dailyAmount;
+  const laterWork = Math.max(0, remaining - firstDayCapacity);
+  const laterDays = Math.ceil(laterWork / dailyAmount);
+  const finishDate = addDays(startDate, laterDays);
+  const taskDeadline = task.endDate || phase.endDate;
+  const deadline = task.roundModeEnabled
+    ? taskRoundDeadlines(task, phase).find((entry) => entry.current)?.date || taskDeadline
+    : taskDeadline;
+  const daysLate = Math.max(0, Math.round((Date.parse(finishDate) - Date.parse(deadline)) / 86400000));
+
+  return {
+    remaining,
+    finishDate,
+    studyDays: laterDays + Number(firstDayCapacity > 0),
+    finishDayAmount: laterDays > 0 ? laterWork - (laterDays - 1) * dailyAmount : remaining,
+    daysLate,
+  };
+}
+
 export const pct = (done: number, target: number) => target <= 0 ? 0 : clamp(Math.round((done / target) * 100), 0, 100);

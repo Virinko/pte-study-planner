@@ -9,7 +9,7 @@ import RecallPage from './RecallPage.vue';
 import FloatingTimer from './FloatingTimer.vue';
 import { buildPracticeReportImageDownload } from './practiceReportImage';
 import { previewRtsAnswerImport } from './rtsAnswerImport';
-import { buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, pct, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
+import { buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
 import type { AnswerEntry, DailyLogEntry, DailyNoteEntry, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PlatformQuestionRef, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TimeLogEntry, TimeLogType, TrackingMode } from './types';
 
 use([BarChart, GaugeChart, LineChart, PieChart, GridComponent, LegendComponent, TitleComponent, TooltipComponent, CanvasRenderer]);
@@ -379,6 +379,7 @@ function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Task {
     name,
     startDate: task.startDate || undefined,
     endDate: task.endDate || undefined,
+    manualDailyAmount: parseDailyAmount(task.manualDailyAmount),
     platform: isPracticePlatform(task.platform) ? task.platform : '多墨',
     frequencyType: isFrequencyType(task.frequencyType) ? task.frequencyType : inferFrequencyType(name),
     trackingMode,
@@ -826,6 +827,11 @@ const draggingAnswerId = ref('');
 const isExportingAnswersPdf = ref(false);
 const importTaskId = ref('');
 const importText = ref('');
+const dailyAmountDialog = ref<HTMLDialogElement | null>(null);
+const dailyAmountTaskId = ref('');
+const dailyAmountMode = ref<'auto' | 'manual'>('auto');
+const dailyAmountInput = ref<number | string>('');
+const dailyAmountError = ref('');
 const correctionTaskId = ref('');
 const correctionAmountInput = ref('');
 const correctionError = ref('');
@@ -1150,6 +1156,7 @@ const todayTargetSnapshotKeys = computed(() => JSON.stringify([
   ...Object.keys(data.value.dailyTargets?.[currentDate.value] || {}),
 ]));
 const todayTargetDiffRows = computed<TodayTargetDiffRow[]>(() => todayTasks.value
+  .filter((task) => task.manualDailyAmount === undefined)
   .map((task) => ({
     task,
     current: todayFrozenTargetByTask.value[task.id] ?? 0,
@@ -1181,8 +1188,8 @@ function todayTargetRefreshSummaryForPhase(phaseId: string) {
 }
 
 const todayTaskRows = computed(() => todayTasks.value.map((task, index) => {
-  const todayCompleted = todayLogByTask.value[task.id] || 0;
-  const dailyTarget = todayFrozenTargetByTask.value[task.id] ?? todayDynamicTargetByTask.value[task.id] ?? 0;
+  const todayCompleted = currentTaskCompletedToday(task);
+  const dailyTarget = currentTaskDailyTarget(task);
   const todayCompletionUndoAmount = todayTargetCompletionUndoAmount(task);
   const remainingToday = Math.max(0, dailyTarget - todayCompleted);
   const progressCompleted = taskProgressCompleted(task);
@@ -1348,6 +1355,19 @@ const taskGroups = computed(() => phaseProgress.value.map((phase) => ({
   phase,
   tasks: activePlanTasks.value.filter((task) => task.phaseId === phase.id && (!isTaskCompletedOverall(task) || task.completionArchived === false)),
 })));
+const savedDailyAmountForecasts = computed(() => Object.fromEntries(taskGroups.value.flatMap((group) => group.tasks
+  .filter((task) => task.manualDailyAmount !== undefined)
+  .map((task) => [task.id, taskCompletionForecast(task, group.phase, task.manualDailyAmount!, currentDate.value, manualTaskCompletedToday(task))]))));
+const dailyAmountTask = computed(() => data.value.tasks.find((task) => task.id === dailyAmountTaskId.value && task.planStatus === 'active'));
+const dailyAmountPhase = computed(() => schedule.value.find((item) => item.id === dailyAmountTask.value?.phaseId));
+const parsedDailyAmount = computed(() => parseDailyAmount(dailyAmountInput.value));
+const dailyAmountPreview = computed(() => {
+  const task = dailyAmountTask.value;
+  const targetPhase = dailyAmountPhase.value;
+  const amount = parsedDailyAmount.value;
+  if (!task || !targetPhase || amount === undefined || dailyAmountMode.value !== 'manual') return;
+  return taskCompletionForecast(task, targetPhase, amount, currentDate.value, manualTaskCompletedToday(task));
+});
 const completedSettingsTasks = computed(() => activePlanTasks.value
   .filter((task) => isTaskCompletedOverall(task) && task.completionArchived !== false)
   .map((task) => ({
@@ -2280,6 +2300,10 @@ watch([phaseProgress, phase], () => {
 watch([todayTargetSnapshotKeys, () => hasCheckedCloudBaseline.value && !isCloudLoading.value], () => {
   if (hasCheckedCloudBaseline.value && !isCloudLoading.value) ensureTodayTargetSnapshot();
 }, { immediate: true });
+
+watch(dailyAmountTask, (task) => {
+  if (!task) dailyAmountDialog.value?.close();
+});
 
 function persistProgressBackup(next: StudyData) {
   if (!IS_LOCAL_DEV) return;
@@ -4323,9 +4347,7 @@ function applyManualAmount(task: Task, direction: 1 | -1) {
 }
 
 function completeTodayTarget(task: Task) {
-  const dailyTarget = todayFrozenTargetByTask.value[task.id] ?? todayDynamicTargetByTask.value[task.id] ?? 0;
-  const todayCompleted = todayLogByTask.value[task.id] || 0;
-  addAmount(task, Math.max(0, dailyTarget - todayCompleted), 'complete_today_target');
+  addAmount(task, Math.max(0, currentTaskDailyTarget(task) - currentTaskCompletedToday(task)), 'complete_today_target');
 }
 
 function todayTargetCompletionLogIndex(task: Task) {
@@ -5714,7 +5736,9 @@ function deleteDailyNote(date: string, noteId: string) {
 
 function buildTodayTargetSnapshot() {
   return todayTasks.value.reduce<Record<string, number>>((acc, task) => {
-    acc[task.id] = plannedDailyTarget(task, schedule.value.find((item) => item.id === task.phaseId));
+    acc[task.id] = task.manualDailyAmount === undefined
+      ? plannedDailyTarget(task, schedule.value.find((item) => item.id === task.phaseId))
+      : manualTaskDailyTarget(task, task.manualDailyAmount, manualTaskCompletedToday(task));
     return acc;
   }, {});
 }
@@ -5746,7 +5770,7 @@ function ensureTodayTargetSnapshot() {
   let changed = !currentTargets;
   for (const task of todayTasks.value) {
     const hasSavedTarget = Object.prototype.hasOwnProperty.call(nextTargets, task.id);
-    if (!hasSavedTarget || (todayLogByTask.value[task.id] || 0) <= 0) {
+    if (!hasSavedTarget || currentTaskCompletedToday(task) <= 0) {
       const latestTarget = latestTargets[task.id] || 0;
       if (!hasSavedTarget || nextTargets[task.id] !== latestTarget) {
         nextTargets[task.id] = latestTarget;
@@ -5769,6 +5793,72 @@ function plannedDailyTarget(task: Task, targetPhase?: PhaseSchedule) {
   const taskStart = task.startDate || targetPhase.startDate;
   const startDate = todayIso() > taskStart ? todayIso() : taskStart;
   return taskSuggestion(task, targetPhase, startDate);
+}
+
+function parseDailyAmount(value: unknown) {
+  const amount = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  return Number.isSafeInteger(amount) && amount > 0 ? amount : undefined;
+}
+
+function manualTaskCompletedToday(task: Task) {
+  const completed = todayLogByTask.value[task.id] || 0;
+  if (!task.roundModeEnabled) return completed;
+  const earlierRounds = todayLogs.value.reduce((sum, log) => {
+    if (log.taskId !== task.id || (log.progressCycle || 0) !== (task.progressCycle || 0)
+      || log.roundCycle !== task.roundCycle || isCurrentTaskProgressLog(task, log)) return sum;
+    return sum + (log.count ?? log.amount ?? 0);
+  }, 0);
+  return completed + Math.max(0, earlierRounds);
+}
+
+function currentTaskCompletedToday(task: Task) {
+  return task.manualDailyAmount === undefined ? todayLogByTask.value[task.id] || 0 : manualTaskCompletedToday(task);
+}
+
+function currentTaskDailyTarget(task: Task) {
+  if (task.manualDailyAmount !== undefined) return manualTaskDailyTarget(task, task.manualDailyAmount, manualTaskCompletedToday(task));
+  return todayFrozenTargetByTask.value[task.id] ?? todayDynamicTargetByTask.value[task.id] ?? 0;
+}
+
+function openDailyAmountDialog(task: Task) {
+  dailyAmountTaskId.value = task.id;
+  dailyAmountMode.value = task.manualDailyAmount === undefined ? 'auto' : 'manual';
+  dailyAmountInput.value = task.manualDailyAmount ?? '';
+  dailyAmountError.value = '';
+  void nextTick(() => dailyAmountDialog.value?.showModal());
+}
+
+function saveDailyAmount() {
+  const task = dailyAmountTask.value;
+  const targetPhase = dailyAmountPhase.value;
+  const amount = dailyAmountMode.value === 'manual' ? parsedDailyAmount.value : undefined;
+  if (!task || !targetPhase || (dailyAmountMode.value === 'manual' && amount === undefined)) return;
+  if (amount === task.manualDailyAmount) {
+    dailyAmountDialog.value?.close();
+    return;
+  }
+  const date = todayIso();
+  if (!IS_LOCAL_DEV && cloudLoadedDate !== date) {
+    void loadCloudProgress();
+    dailyAmountError.value = '请等云端进度读取完成，再保存每日题量。';
+    return;
+  }
+  const dailyTargets = { ...data.value.dailyTargets };
+  if (todayTasks.value.some((item) => item.id === task.id)) {
+    const target = amount === undefined
+      ? plannedDailyTarget(task, targetPhase)
+      : manualTaskDailyTarget(task, amount, manualTaskCompletedToday(task));
+    dailyTargets[date] = { ...dailyTargets[date], [task.id]: target };
+  }
+  const tasks = data.value.tasks.map((item) => item.id === task.id ? { ...item, manualDailyAmount: amount } : item);
+  if (saveLocal({ ...data.value, tasks, dailyTargets })) dailyAmountDialog.value?.close();
+  else dailyAmountError.value = '进度暂时无法保存，请查看页面上的同步状态后重试。';
+}
+
+function formatForecastDate(date: string, full = false) {
+  const [year, month, day] = date.split('-');
+  const showYear = full || year !== currentDate.value.slice(0, 4);
+  return `${showYear ? `${year}年` : ''}${Number(month)}月${Number(day)}日`;
 }
 
 function addDays(iso: string, days: number) {
@@ -7000,7 +7090,7 @@ function taskLastStudyDate(task: Task) {
           </div>
           <div class="task-table settings-task-table">
             <div class="task-table-head">
-              <span>任务</span><span>平台</span><span>频率</span><span>记录</span><span>任务日期</span><span>复习</span><span>题库量</span><span>重复</span><span>轮刷</span><span>完成</span><span>建议</span><span>操作</span>
+              <span>任务</span><span>平台</span><span>频率</span><span>记录</span><span>任务日期</span><span>复习</span><span>题库量</span><span>重复</span><span>轮刷</span><span>完成</span><span>每日题量</span><span>操作</span>
             </div>
             <div v-for="task in group.tasks" :key="task.id" class="task-table-row" :class="{ 'is-completed': isTaskCompletedOverall(task) }">
               <label class="select-control table-select task-type-select table-field" data-label="任务">
@@ -7089,7 +7179,22 @@ function taskLastStudyDate(task: Task) {
                 >
                 <span v-else class="round-progress-mini" :class="roundStageClass(task)">{{ task.roundCompleted }} / {{ task.roundTarget }}</span>
               </label>
-              <strong class="suggestion-cell table-field" data-label="建议">{{ plannedDailyTarget(task, group.phase) }}</strong>
+              <div class="daily-amount-cell table-field" data-label="每日题量">
+                <button
+                  class="daily-amount-button"
+                  :class="{ 'is-manual': task.manualDailyAmount !== undefined }"
+                  type="button"
+                  :aria-label="`设置${taskDisplayName(task)}的每日题量`"
+                  aria-haspopup="dialog"
+                  @click="openDailyAmountDialog(task)"
+                >
+                  {{ task.manualDailyAmount === undefined ? '自动' : '手动' }} · {{ task.manualDailyAmount ?? plannedDailyTarget(task, group.phase) }}{{ task.trackingMode === 'itemized' ? '篇' : '题' }}
+                </button>
+                <template v-if="savedDailyAmountForecasts[task.id]">
+                  <small>{{ task.roundModeEnabled ? '本轮' : '预计' }} {{ formatForecastDate(savedDailyAmountForecasts[task.id]!.finishDate) }}</small>
+                  <small v-if="savedDailyAmountForecasts[task.id]!.daysLate" class="daily-amount-late">晚 {{ savedDailyAmountForecasts[task.id]!.daysLate }} 天</small>
+                </template>
+              </div>
               <div class="action-cell table-field" data-label="操作">
                 <button v-if="!isTaskCompletedOverall(task)" class="shelve-task-button" type="button" @click="shelveTask(task)">暂不安排</button>
                 <button class="icon-button" type="button" @click="deleteTask(task.id)">删除</button>
@@ -7813,6 +7918,46 @@ function taskLastStudyDate(task: Task) {
         </div>
       </section>
     </div>
+
+    <dialog ref="dailyAmountDialog" class="modal-box daily-amount-dialog" aria-labelledby="daily-amount-title" @close="dailyAmountTaskId = ''">
+      <form v-if="dailyAmountTask" @submit.prevent="saveDailyAmount">
+        <header>
+          <h3 id="daily-amount-title">设置每日题量</h3>
+          <p>{{ dailyAmountTask.platform }} · {{ taskDisplayName(dailyAmountTask) }}</p>
+        </header>
+        <label class="daily-amount-field">
+          <span>题量模式</span>
+          <select v-model="dailyAmountMode" autofocus>
+            <option value="auto">自动均摊</option>
+            <option value="manual">手动设置</option>
+          </select>
+        </label>
+        <label v-if="dailyAmountMode === 'manual'" class="daily-amount-field">
+          <span>每天做多少{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
+          <input v-model="dailyAmountInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 7" required>
+        </label>
+        <div v-if="dailyAmountMode === 'manual'" class="daily-amount-preview" aria-live="polite">
+          <template v-if="dailyAmountPreview">
+            <span>{{ dailyAmountTask.roundModeEnabled ? '预计本轮完成日期' : '预计完成日期' }}</span>
+            <strong>{{ formatForecastDate(dailyAmountPreview.finishDate, true) }}</strong>
+            <span>还剩 {{ dailyAmountPreview.remaining }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }} · 需 {{ dailyAmountPreview.studyDays }} 个学习日 · 最后一天做 {{ dailyAmountPreview.finishDayAmount }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
+            <span v-if="dailyAmountPreview.daysLate" class="daily-amount-late">比原{{ dailyAmountTask.roundModeEnabled ? '轮次' : '计划' }}截止日晚 {{ dailyAmountPreview.daysLate }} 天</span>
+          </template>
+          <span v-else-if="parsedDailyAmount === undefined">填写正整数后预览日期。</span>
+          <span v-else-if="taskTotalTarget(dailyAmountTask) === 0 && !dailyAmountTask.roundCleared">设置题库量后可估算日期。</span>
+          <span v-else>{{ dailyAmountTask.roundModeEnabled && !dailyAmountTask.roundCleared ? '本轮题量已完成。' : '任务已完成。' }}</span>
+          <small>按每天练习估算，包含周末。{{ dailyAmountTask.roundModeEnabled ? '下轮题量确定后会重新估算。' : '' }}</small>
+        </div>
+        <p v-else class="daily-amount-auto-hint">
+          根据剩余{{ dailyAmountTask.trackingMode === 'itemized' ? '篇目' : '题量' }}和计划截止日计算。当前建议每天 {{ plannedDailyTarget(dailyAmountTask, dailyAmountPhase) }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
+        </p>
+        <p v-if="dailyAmountError" class="correction-error" role="alert">{{ dailyAmountError }}</p>
+        <div class="timer-modal-actions correction-actions">
+          <button class="ghost" type="button" @click="dailyAmountDialog?.close()">取消</button>
+          <button class="primary" type="submit" :disabled="dailyAmountMode === 'manual' && parsedDailyAmount === undefined">保存</button>
+        </div>
+      </form>
+    </dialog>
 
     <div v-if="roundSetupTask" class="modal">
       <form class="modal-box round-flow-modal" @submit.prevent="submitRoundSetup">

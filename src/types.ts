@@ -50,6 +50,7 @@ export interface Task {
   name: string;
   startDate?: string;
   endDate?: string;
+  manualDailyAmount?: number;
   platform: PracticePlatform;
   frequencyType: FrequencyType;
   trackingMode: TrackingMode;
