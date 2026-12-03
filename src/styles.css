@@ -1860,27 +1860,27 @@ input[type="number"]::-webkit-inner-spin-button {
   box-shadow: 0 20px 60px rgba(0, 0, 0, .28);
 }
 
-.daily-amount-dialog {
+:is(.daily-amount-dialog, .round-target-dialog) {
   width: min(420px, calc(100% - 32px));
   max-height: calc(100% - 32px);
   margin: auto;
   border: 1px solid #e3dcef;
 }
 
-.daily-amount-dialog:not([open]) {
+:is(.daily-amount-dialog, .round-target-dialog):not([open]) {
   display: none;
 }
 
-.daily-amount-dialog::backdrop {
+:is(.daily-amount-dialog, .round-target-dialog)::backdrop {
   background: rgba(7, 18, 38, .5);
 }
 
-.daily-amount-dialog form {
+:is(.daily-amount-dialog, .round-target-dialog) form {
   display: grid;
   gap: 14px;
 }
 
-.daily-amount-dialog header p,
+:is(.daily-amount-dialog, .round-target-dialog) header p,
 .daily-amount-auto-hint {
   margin: 4px 0 0;
   color: #536176;
@@ -10691,7 +10691,12 @@ textarea:focus {
   line-height: 1.5;
 }
 
-.round-plan-summary > button,
+.round-plan-actions {
+  display: grid;
+  gap: 6px;
+}
+
+.round-plan-actions > button,
 .today-table .row-actions button.round-complete-button {
   width: auto;
   min-width: 92px;
@@ -10704,6 +10709,12 @@ textarea:focus {
   border-radius: 7px;
   font-size: 12px;
   white-space: nowrap;
+}
+
+.round-plan-actions > .round-plan-edit-button {
+  color: #6548bf;
+  background: #fff;
+  border-color: #d9cdef;
 }
 
 .round-deadlines {
@@ -10889,6 +10900,11 @@ textarea:focus {
 @container (max-width: 860px) {
   .round-plan-summary {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .round-plan-actions {
+    display: flex;
+    flex-wrap: wrap;
   }
 
   .round-plan-summary > .round-deadlines {

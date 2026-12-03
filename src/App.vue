@@ -854,6 +854,10 @@ const roundSetupStage = ref<TaskRoundStage>(1);
 const roundSetupTargetInput = ref('');
 const roundSetupCurrentTargetInput = ref('');
 const roundSetupError = ref('');
+const roundTargetDialog = ref<HTMLDialogElement | null>(null);
+const roundTargetDraftTask = ref<Task>();
+const roundTargetInput = ref<number | string>('');
+const roundTargetError = ref('');
 const roundAdvanceTaskId = ref('');
 const roundRemainingInput = ref('');
 const roundAdvanceError = ref('');
@@ -1395,6 +1399,11 @@ const completedSettingsTasks = computed(() => activePlanTasks.value
   .sort((a, b) => (b.completedDate || '').localeCompare(a.completedDate || '')));
 const correctionTask = computed(() => data.value.tasks.find((task) => task.id === correctionTaskId.value));
 const roundSetupTask = computed(() => data.value.tasks.find((task) => task.id === roundSetupTaskId.value));
+const parsedRoundTarget = computed(() => {
+  const task = roundTargetDraftTask.value;
+  const target = parseDailyAmount(roundTargetInput.value);
+  if (task && target !== undefined && target >= task.roundCompleted && target <= task.target) return target;
+});
 const roundAdvanceTask = computed(() => data.value.tasks.find((task) => task.id === roundAdvanceTaskId.value));
 const platformSwitchTask = computed(() => data.value.tasks.find((task) => task.id === platformSwitchTaskId.value));
 const platformSwitchExistingTask = computed(() => {
@@ -3913,6 +3922,43 @@ function submitRoundSetup() {
     : normalizedNextTask;
   saveLocal({ ...data.value, tasks: data.value.tasks.map((item) => item.id === task.id ? nextTask : item) });
   closeRoundSetup();
+}
+
+function openRoundTargetDialog(task: Task) {
+  roundTargetDraftTask.value = task;
+  roundTargetInput.value = task.roundTarget;
+  roundTargetError.value = '';
+  void nextTick(() => roundTargetDialog.value?.showModal());
+}
+
+function saveRoundTarget() {
+  const draft = roundTargetDraftTask.value;
+  if (!draft) return;
+  const target = parsedRoundTarget.value;
+  if (target === undefined) {
+    roundTargetError.value = `请输入 ${Math.max(1, draft.roundCompleted)} 到 ${draft.target} 之间的整数。`;
+    return;
+  }
+  if (target === draft.roundTarget) {
+    roundTargetDialog.value?.close();
+    return;
+  }
+  if (!IS_LOCAL_DEV && cloudLoadedDate !== todayIso()) {
+    void loadCloudProgress();
+    roundTargetError.value = '请等云端最新进度读取完成，再保存本轮题量。';
+    return;
+  }
+  const task = data.value.tasks.find((item) => item.id === draft.id);
+  if (!task || task.planStatus !== 'active' || !task.roundModeEnabled || task.roundCleared
+    || task.progressCycle !== draft.progressCycle || task.roundCycle !== draft.roundCycle
+    || task.roundStage !== draft.roundStage || task.roundPass !== draft.roundPass
+    || task.target !== draft.target || task.roundTarget !== draft.roundTarget || task.roundCompleted !== draft.roundCompleted) {
+    roundTargetError.value = '任务或轮次进度已变化，请关闭后重新打开。';
+    return;
+  }
+  const tasks = data.value.tasks.map((item) => item.id === task.id ? { ...item, roundTarget: target } : item);
+  if (saveLocal({ ...data.value, tasks })) roundTargetDialog.value?.close();
+  else roundTargetError.value = '进度暂时无法保存，请查看页面上的同步状态后重试。';
 }
 
 function openRoundAdvance(task: Task) {
@@ -7432,7 +7478,10 @@ function taskLastStudyDate(task: Task) {
                     <time :datetime="deadline.date">{{ deadline.date }}</time>
                   </div>
                 </div>
-                <button v-if="task.roundCompleted >= task.roundTarget" type="button" @click="openRoundAdvance(task)">{{ task.roundStage === 3 ? '进入第 4 轮' : '完成本轮' }}</button>
+                <div v-if="!task.roundCleared && (task.roundStage > 1 || task.roundCompleted >= task.roundTarget)" class="round-plan-actions">
+                  <button v-if="task.roundStage > 1" class="round-plan-edit-button" type="button" @click="openRoundTargetDialog(task)">修改本轮题量</button>
+                  <button v-if="task.roundCompleted >= task.roundTarget" type="button" @click="openRoundAdvance(task)">{{ task.roundStage === 3 ? '进入第 4 轮' : '完成本轮' }}</button>
+                </div>
               </div>
               <details v-if="task.roundHistory.length" class="round-history-list">
                 <summary>查看轮刷历史（{{ task.roundHistory.length }}）</summary>
@@ -8234,6 +8283,29 @@ function taskLastStudyDate(task: Task) {
         </div>
       </form>
     </div>
+
+    <dialog ref="roundTargetDialog" class="modal-box round-target-dialog" aria-labelledby="round-target-title" @close="roundTargetDraftTask = undefined">
+      <form v-if="roundTargetDraftTask" novalidate @submit.prevent="saveRoundTarget">
+        <header>
+          <h3 id="round-target-title">修改本轮题量</h3>
+          <p>{{ roundTargetDraftTask.platform }} · {{ taskDisplayName(roundTargetDraftTask) }}</p>
+          <p>{{ roundStageLabel(roundTargetDraftTask) }}</p>
+        </header>
+        <label class="daily-amount-field">
+          <span>本轮总题量（含已完成）</span>
+          <input v-model="roundTargetInput" type="number" :min="Math.max(1, roundTargetDraftTask.roundCompleted)" :max="roundTargetDraftTask.target" step="1" inputmode="numeric" required autofocus @input="roundTargetError = ''">
+        </label>
+        <div class="daily-amount-preview" aria-live="polite">
+          <span>本轮进度</span>
+          <strong>{{ roundTargetDraftTask.roundCompleted }} / {{ roundTargetDraftTask.roundTarget }}<template v-if="parsedRoundTarget !== undefined && parsedRoundTarget !== roundTargetDraftTask.roundTarget"> → {{ roundTargetDraftTask.roundCompleted }} / {{ parsedRoundTarget }}</template></strong>
+        </div>
+        <p v-if="roundTargetError" class="correction-error" role="alert">{{ roundTargetError }}</p>
+        <div class="timer-modal-actions correction-actions">
+          <button class="ghost" type="button" @click="roundTargetDialog?.close()">取消</button>
+          <button class="primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
 
     <div v-if="roundAdvanceTask" class="modal">
       <form class="modal-box round-flow-modal" @submit.prevent="submitRoundAdvance">
