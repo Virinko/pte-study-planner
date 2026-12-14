@@ -11,7 +11,7 @@ import DiAnswerImage from './DiAnswerImage.vue';
 import { localDiImageKey, prepareDiAnswerImage } from './diAnswerImage';
 import { buildPracticeReportImageDownload } from './practiceReportImage';
 import { previewRtsAnswerImport } from './rtsAnswerImport';
-import { buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
+import { passProgress, resizePasses, withPassProgress, buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
 import type { AnswerEntry, DailyLogEntry, DailyNoteEntry, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PlatformQuestionRef, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TimeLogEntry, TimeLogType, TrackingMode } from './types';
 
 use([BarChart, GaugeChart, LineChart, PieChart, GridComponent, LegendComponent, TitleComponent, TooltipComponent, CanvasRenderer]);
@@ -354,8 +354,13 @@ function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Task {
   const repeatCount = trackingMode === 'count_only' && !roundModeEnabled
     ? Math.max(1, Math.floor(Number(task.repeatCount ?? 1) || 1))
     : 1;
-  const totalTarget = Math.max(0, target * repeatCount);
+  const passTargets = repeatCount > 1 ? Array.from({ length: repeatCount }, (_, i) => {
+    const size = task.passTargets?.[i];
+    return size !== undefined && Number.isSafeInteger(size) && size > 0 ? size : target;
+  }) : undefined;
+  const totalTarget = passTargets?.reduce((sum, size) => sum + size, 0) ?? target;
   const completed = trackingMode === 'itemized' && subItems.length > 0 ? doneCount : Number(task.completed ?? 0);
+  const pass = passTargets && passProgress({ passTargets, completed, target, repeatCount, awaitingNextPass: task.awaitingNextPass });
   const roundStage = isTaskRoundStage(task.roundStage) ? task.roundStage : 1;
   const roundPass = Math.max(1, Math.floor(Number(task.roundPass ?? 1)));
   const roundHistory = normalizeTaskRoundHistory(task.roundHistory);
@@ -388,7 +393,9 @@ function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Task {
     trackingMode,
     reviewEnabled: Boolean(task.reviewEnabled),
     subItems,
-    target,
+    target: pass?.size ?? target,
+    passTargets,
+    awaitingNextPass: pass?.pending,
     repeatCount,
     completed: Math.max(0, completed),
     progressCycle: Math.max(0, Math.floor(Number(task.progressCycle || 0))),
@@ -858,6 +865,24 @@ const roundTargetDialog = ref<HTMLDialogElement | null>(null);
 const roundTargetDraftTask = ref<Task>();
 const roundTargetInput = ref<number | string>('');
 const roundTargetError = ref('');
+const passDialogId = ref('');
+const nextBankSize = ref(0);
+const pendingPassTask = computed(() => data.value.tasks.find(task => task.id === passDialogId.value && task.awaitingNextPass));
+
+function openPassDialog(task: Task) {
+  nextBankSize.value = task.passTargets?.[taskCurrentRound(task)] ?? task.target;
+  passDialogId.value = task.id;
+}
+
+function startNextPass() {
+  const task = pendingPassTask.value;
+  if (!task || !Number.isSafeInteger(nextBankSize.value) || nextBankSize.value < 1) return;
+  const next = resizePasses(task, nextBankSize.value);
+  if (saveLocal({ ...data.value, tasks: data.value.tasks.map(item => item.id === task.id ? next : item) })) {
+    passDialogId.value = '';
+  }
+}
+
 const roundAdvanceTaskId = ref('');
 const roundRemainingInput = ref('');
 const roundAdvanceError = ref('');
@@ -1037,7 +1062,7 @@ const pomodoroRemainingSeconds = computed(() => Math.max(0, pomodoroPlannedSecon
 const pomodoroTask = computed(() => data.value.tasks.find((task) => task.id === runningPomodoro.value?.taskId));
 const pomodoroProgressPercent = computed(() => {
   const task = pomodoroTask.value;
-  return task ? pct(taskQuestionProgress(task), taskTotalTarget(task)) : 0;
+  return task ? pct(taskQuestionProgress(task), taskSummaryTarget(task)) : 0;
 });
 const pomodoroProgressPreview = computed(() => {
   const task = pomodoroTask.value;
@@ -1045,7 +1070,7 @@ const pomodoroProgressPreview = computed(() => {
   if (!task || task.trackingMode !== 'count_only' || !raw) return '';
   const endpoint = Number(raw);
   const current = taskQuestionProgress(task);
-  if (!Number.isInteger(endpoint) || endpoint <= current || endpoint > taskTotalTarget(task)) return '';
+  if (!Number.isInteger(endpoint) || endpoint <= current || endpoint > taskSummaryTarget(task)) return '';
   const delta = endpoint - current;
   return `将新增 ${delta} 题：今日进度 +${delta}，${task.roundModeEnabled ? '本轮' : '总'}进度更新为 ${taskProgressCompleted(task) + delta} / ${taskTotalTarget(task)}`;
 });
@@ -1611,6 +1636,25 @@ const practiceReportDisplayDate = computed(() => practiceReportDate.value.replac
 const practiceReportTimeEntries = computed(() => studyTimeEntries.value
   .filter((log) => log.date === practiceReportDate.value)
   .sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+// Only recover missing labels when records for the same ID agree.
+const historicalTaskTypes = computed(() => {
+  const types = new Map<string, string>();
+  const named = new Set<string>();
+  function remember(id?: string, name?: string) {
+    if (!id || !name || named.has(id) || name === '复习任务' || name === 'GEN') return;
+    const type = taskInitials(name);
+    types.set(id, types.has(id) && types.get(id) !== type ? 'GEN' : type);
+  }
+  // A name saved directly on a practice log takes precedence over indirect evidence.
+  for (const log of data.value.dailyLogs[practiceReportDate.value] || []) remember(log.taskId, log.taskName);
+  for (const id of types.keys()) named.add(id);
+  for (const logs of Object.values(data.value.reviewLogs)) for (const log of logs) remember(log.taskId, log.taskName);
+  for (const plans of Object.values(data.value.reviewPlans)) for (const plan of plans) remember(plan.taskId, plan.taskName);
+  for (const log of data.value.studyTimeEntries || []) remember(log.taskId, log.examType || log.taskName);
+  for (const restart of data.value.progressRestarts || []) for (const task of restart.tasks) remember(task.id, task.name);
+  return types;
+});
+
 const practiceReportRows = computed(() => {
   const rows = new Map<string, {
     type: string;
@@ -1645,7 +1689,7 @@ const practiceReportRows = computed(() => {
     const count = Math.max(0, Math.floor(amount));
     if (count <= 0) return;
     const task = taskById.get(taskId);
-    const row = ensureRow(task ? taskInitials(task.name) : 'GEN');
+    const row = ensureRow(task ? taskInitials(task.name) : historicalTaskTypes.value.get(taskId) || 'GEN');
     row.mainCount += count;
   });
 
@@ -1687,7 +1731,7 @@ const practiceReportDetails = computed(() => {
   });
   mainLogsByTask.forEach((logs, taskId) => {
     const task = tasks.get(taskId);
-    const group = ensureGroup(task ? taskInitials(task.name) : 'GEN');
+    const group = ensureGroup(task ? taskInitials(task.name) : historicalTaskTypes.value.get(taskId) || 'GEN');
     const count = Math.max(0, logs.reduce((sum, log) => sum + (log.count ?? log.amount ?? 0), 0));
     if (task?.trackingMode !== 'itemized') {
       group.mainCount += count;
@@ -2464,7 +2508,10 @@ function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync
     updatedAt: normalized.updatedAt || data.value.updatedAt || '',
   };
   if (markDirty) storeUnsavedDraft(stamped, mutationId);
+  const pending = markDirty && stamped.tasks.find(task => task.awaitingNextPass &&
+    !data.value.tasks.find(previous => previous.id === task.id)?.awaitingNextPass);
   data.value = stamped;
+  if (pending) openPassDialog(pending);
   persistProgressBackup(stamped);
   cloudLoadError.value = false;
   if (markDirty) {
@@ -2900,7 +2947,8 @@ function taskQuestionProgress(task: Task) {
 
 function taskWithProgressDelta(task: Task, delta: number): Task {
   if (!task.roundModeEnabled) {
-    return { ...task, completed: Math.max(0, Math.min(taskTotalTarget(task), task.completed + delta)) };
+    const completed = Math.max(0, Math.min(taskTotalTarget(task), task.completed + delta));
+    return task.passTargets && delta ? withPassProgress(task, completed) : { ...task, completed };
   }
   const nextRoundCompleted = Math.max(0, Math.min(task.roundTarget, task.roundCompleted + delta));
   const actualDelta = nextRoundCompleted - task.roundCompleted;
@@ -2913,6 +2961,7 @@ function taskWithProgressDelta(task: Task, delta: number): Task {
 
 function roundLogMetadata(task: Task) {
   return {
+    taskName: task.name,
     progressCycle: task.progressCycle || 0,
     ...(task.roundModeEnabled ? { roundCycle: task.roundCycle, roundStage: task.roundStage, roundPass: task.roundPass } : {}),
   };
@@ -3429,8 +3478,8 @@ function savePomodoro() {
   if (task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
     const endpoint = Number(pomodoroProgressInput.value);
     const currentQuestion = taskQuestionProgress(task);
-    if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskTotalTarget(task)) {
-      pomodoroProgressError.value = `请输入 ${currentQuestion} 到 ${taskTotalTarget(task)} 之间的整数；如需回退请使用“修正进度”。`;
+    if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskSummaryTarget(task)) {
+      pomodoroProgressError.value = `请输入 ${currentQuestion} 到 ${taskSummaryTarget(task)} 之间的整数；如需回退请使用“修正进度”。`;
       return;
     }
     progressDelta = endpoint - currentQuestion;
@@ -3760,6 +3809,16 @@ function syncPhaseBoundaries(phases: Phase[], settings: StudyData['settings']) {
 function updateTaskTarget(task: Task, event: Event) {
   const input = event.target as HTMLInputElement;
   const target = Math.max(0, Math.floor(Number(input.value) || 0));
+  if (task.passTargets) {
+    if (task.awaitingNextPass || isTaskCompletedOverall(task) || target < Math.max(1, taskRoundCompleted(task))) {
+      input.value = String(task.target);
+      alert('已完成的遍数已锁定，本遍题量不能小于已完成量或 1。');
+      return;
+    }
+    const next = resizePasses(task, target);
+    updateTask(task.id, { target, passTargets: next.passTargets, awaitingNextPass: next.awaitingNextPass });
+    return;
+  }
   if (!task.roundModeEnabled) {
     updateTask(task.id, { target });
     return;
@@ -3779,6 +3838,25 @@ function updateTaskTarget(task: Task, event: Event) {
     ...data.value,
     tasks: data.value.tasks.map((item) => item.id === task.id ? nextTask : item),
   });
+}
+
+function passSummary(task: Task) {
+  const pass = passProgress(task);
+  return task.passTargets?.map((size, index) => {
+    const done = index < pass.index ? size : index === pass.index ? pass.done : 0;
+    return `第 ${index + 1} 遍 ${done}/${size}`;
+  }).join(' · ');
+}
+
+function changeRepeatCount(task: Task, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const repeatCount = Number(input.value);
+  if (!Number.isInteger(repeatCount) || repeatCount < taskCurrentRound(task) || repeatCount > 99) {
+    input.value = String(task.repeatCount);
+    alert('总遍数不能少于当前遍数，最多 99 遍。');
+    return;
+  }
+  updateTask(task.id, { repeatCount, awaitingNextPass: task.awaitingNextPass || isTaskCompletedOverall(task) });
 }
 
 function updateTask(id: string, patch: Partial<Task>) {
@@ -4184,7 +4262,7 @@ function submitRestoreTask() {
 
 function updateTaskCompleted(task: Task, completed: number, patch: Partial<Task> = {}) {
   const nextCompleted = Math.max(0, Math.floor(Number(completed) || 0));
-  const nextTask = normalizeTask({ ...task, ...patch, completed: nextCompleted }, data.value.phases[0]?.id || '');
+  const nextTask = normalizeTask({ ...task, ...patch, completed: nextCompleted, awaitingNextPass: nextCompleted === task.completed ? task.awaitingNextPass : true }, data.value.phases[0]?.id || '');
   if (nextTask.trackingMode === 'itemized' && nextTask.subItems.length > 0) {
     saveLocal({ ...data.value, tasks: data.value.tasks.map((item) => item.id === task.id ? nextTask : item) });
     return;
@@ -4341,7 +4419,11 @@ function sortPhaseTasksByPriority(phaseId: string) {
 }
 
 function deleteTask(id: string) {
-  saveLocal({ ...data.value, tasks: data.value.tasks.filter((task) => task.id !== id) });
+  const task = data.value.tasks.find(item => item.id === id);
+  if (!task) return;
+  const dailyLogs = Object.fromEntries(Object.entries(data.value.dailyLogs).map(([date, logs]) =>
+    [date, logs.map(log => log.taskId === id && !log.taskName ? { ...log, taskName: task.name } : log)]));
+  saveLocal({ ...data.value, dailyLogs, tasks: data.value.tasks.filter(item => item.id !== id) });
 }
 
 function examTypeOptionLabel(type: string) {
@@ -4404,16 +4486,20 @@ function addAmount(task: Task, amount: number, quickAction?: DailyLogEntry['quic
   const log = data.value.dailyLogs[date] || [];
   const todayCompleted = log.filter((entry) => isCurrentTaskProgressLog(task, entry)).reduce((sum, entry) => sum + (entry.count ?? entry.amount ?? 0), 0);
   const progressCompleted = taskProgressCompleted(task);
+  if (amount > 0 && task.awaitingNextPass) return openPassDialog(task);
+  const available = task.passTargets ? taskSummaryRemaining(task) : taskRemaining(task);
+  if (task.passTargets && amount > available && available < taskRemaining(task)
+    && !confirm(`本遍还剩 ${available} 题。先记录这 ${available} 题，确认下一遍题量后再登记其余题目？`)) return;
   const delta = amount < 0
     ? -Math.min(Math.abs(amount), progressCompleted, Math.max(0, todayCompleted))
-    : Math.min(Math.max(0, amount), taskRemaining(task));
+    : Math.min(Math.max(0, amount), available);
   if (delta === 0) return;
   saveLocal({
     ...data.value,
     tasks: data.value.tasks.map((item) => item.id === task.id ? taskWithProgressDelta(item, delta) : item),
     dailyLogs: {
       ...data.value.dailyLogs,
-      [date]: [...log, { taskId: task.id, count: delta, ...(quickAction ? { quickAction } : {}), ...roundLogMetadata(task) }],
+      [date]: [...log, { taskId: task.id, count: delta, ...(quickAction && delta === amount ? { quickAction } : {}), ...roundLogMetadata(task) }],
     },
   });
 }
@@ -6522,6 +6608,12 @@ function taskLastStudyDate(task: Task) {
                   <button v-if="task.trackingMode === 'itemized'" class="itemized-open" type="button" @click="toggleItemizedDetails(task.id)">
                     {{ isItemizedExpanded(task.id) ? '收起详情' : '查看详情' }}
                   </button>
+                  <span v-else-if="task.awaitingNextPass" class="manual-action-group">
+                    <button type="button" class="round-complete-button" @click="openPassDialog(task)">开始第 {{ task.currentRound + 1 }} 遍</button>
+                    <button v-if="task.canUndoTodayCompletion" type="button" title="撤销一键完成" @click="undoTodayTargetCompletion(task)">
+                      <RotateCcw :size="15" aria-hidden="true" />
+                    </button>
+                  </span>
                   <span v-else class="manual-action-group">
                     <span class="manual-stepper">
                       <button type="button" @click="applyManualAmount(task, -1)">
@@ -7417,7 +7509,8 @@ function taskLastStudyDate(task: Task) {
                   type="number"
                   min="0"
                   :value="task.target || ''"
-                  :title="task.roundModeEnabled ? task.roundStage === 1 ? '修改完整题库总数，并同步更新第一轮题量' : '修改完整题库总数；当前错题轮题量保持不变' : '修改题库总数'"
+                  :disabled="task.awaitingNextPass || (task.repeatCount > 1 && isTaskCompletedOverall(task))"
+                  :title="task.roundModeEnabled ? task.roundStage === 1 ? '修改完整题库总数，并同步更新第一轮题量' : '修改完整题库总数；当前错题轮题量保持不变' : task.passTargets ? '修改本遍及后续题量，已完成遍数保持不变' : '修改题库总数'"
                   @change="updateTaskTarget(task, $event)"
                 >
               </label>
@@ -7429,7 +7522,7 @@ function taskLastStudyDate(task: Task) {
                   max="99"
                   :value="task.repeatCount"
                   title="全题库重复遍数，不进行错题筛选"
-                  @input="updateTask(task.id, { repeatCount: Number(($event.target as HTMLInputElement).value) })"
+                  @change="changeRepeatCount(task, $event)"
                 >
                 <span v-else class="round-mode-unavailable">—</span>
               </label>
@@ -7444,7 +7537,7 @@ function taskLastStudyDate(task: Task) {
                   type="number"
                   :value="task.completed"
                   :disabled="task.trackingMode === 'itemized' && task.subItems.length > 0"
-                  @input="updateTask(task.id, { completed: Number(($event.target as HTMLInputElement).value) })"
+                  @change="updateTask(task.id, { completed: Number(($event.target as HTMLInputElement).value) })"
                 >
                 <span v-else class="round-progress-mini" :class="roundStageClass(task)">{{ task.roundCompleted }} / {{ task.roundTarget }}</span>
               </label>
@@ -7469,6 +7562,21 @@ function taskLastStudyDate(task: Task) {
                 <button class="icon-button" type="button" @click="deleteTask(task.id)">删除</button>
               </div>
             </div>
+            <section v-for="task in group.tasks.filter(item => item.passTargets)" :key="`${task.id}-passes`" class="round-plan-detail">
+              <div class="round-plan-summary">
+                <div class="round-plan-copy">
+                  <strong>{{ taskDisplayName(task) }} · 第 {{ taskCurrentRound(task) }} / {{ task.repeatCount }} 遍</strong>
+                  <span>累计 {{ task.completed }} / {{ taskTotalTarget(task) }} 题</span>
+                </div>
+                <div class="round-plan-copy">
+                  <span>{{ passSummary(task) }}</span>
+                  <p>{{ task.awaitingNextPass ? '本遍已完成，开始下一遍时可更新题量。' : '修改题库量只影响本遍和后续遍数。' }}</p>
+                </div>
+                <div v-if="task.awaitingNextPass" class="round-plan-actions">
+                  <button type="button" @click="openPassDialog(task)">开始第 {{ taskCurrentRound(task) + 1 }} 遍</button>
+                </div>
+              </div>
+            </section>
             <section v-for="task in group.tasks.filter((item) => item.roundModeEnabled)" :key="`${task.id}-rounds`" class="round-plan-detail" :class="roundStageClass(task)">
               <div class="round-plan-summary">
                 <div class="round-plan-copy"><strong>{{ task.name }} · {{ roundStageLabel(task) }}</strong><span>本轮 {{ task.roundCompleted }} / {{ task.roundTarget }} 题 · 累计练习 {{ task.roundPracticeTotal }} 题<template v-if="task.roundStageEndDate"> · 计划 {{ task.roundStageEndDate }} 前完成</template></span><p>{{ roundInstruction(task) }}</p></div>
@@ -7533,6 +7641,7 @@ function taskLastStudyDate(task: Task) {
             <article v-for="task in completedSettingsTasks" :key="task.id" class="shelved-task-row completed-settings-row">
               <div class="shelved-task-name">
                 <strong>{{ task.name }}</strong>
+                <span v-if="task.passTargets">各遍题量 {{ task.passTargets.join(' / ') }} · 累计 {{ task.completed }} 题</span>
                 <span>{{ task.platform }} · {{ task.frequencyType }}<template v-if="task.roundModeEnabled"> · <b class="completed-round-label" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b></template></span>
               </div>
               <div class="shelved-task-progress">
@@ -8145,7 +8254,7 @@ function taskLastStudyDate(task: Task) {
                 <div class="pomodoro-progress-input-row">
                   <div>
                     <span>当前这一遍</span>
-                    <strong>{{ taskQuestionProgress(pomodoroTask) }} / {{ taskTotalTarget(pomodoroTask) }}</strong>
+                    <strong>{{ taskQuestionProgress(pomodoroTask) }} / {{ taskSummaryTarget(pomodoroTask) }}</strong>
                   </div>
                   <label>
                     <span>学到第</span>
@@ -8153,7 +8262,7 @@ function taskLastStudyDate(task: Task) {
                       type="number"
                       inputmode="numeric"
                       :min="taskQuestionProgress(pomodoroTask)"
-                      :max="taskTotalTarget(pomodoroTask)"
+                      :max="taskSummaryTarget(pomodoroTask)"
                       :placeholder="String(taskQuestionProgress(pomodoroTask))"
                       :value="pomodoroProgressInput"
                       @input="updatePomodoroProgressInput(($event.target as HTMLInputElement).value)"
@@ -8168,7 +8277,7 @@ function taskLastStudyDate(task: Task) {
               <div class="pomodoro-progress-overview" :style="{ '--pomodoro-progress-angle': `${pomodoroProgressPercent * 3.6}deg` }">
                 <span>今日进度</span>
                 <strong>{{ pomodoroProgressPercent }}%</strong>
-                <small>{{ pomodoroTask.roundModeEnabled ? '当前轮' : '全题库' }} {{ taskQuestionProgress(pomodoroTask) }}/{{ taskTotalTarget(pomodoroTask) }}</small>
+                <small>{{ pomodoroTask.roundModeEnabled ? '当前轮' : '当前遍' }} {{ taskQuestionProgress(pomodoroTask) }}/{{ taskSummaryTarget(pomodoroTask) }}</small>
               </div>
             </div>
           </section>
@@ -8306,6 +8415,26 @@ function taskLastStudyDate(task: Task) {
         </div>
       </form>
     </dialog>
+
+    <div v-if="pendingPassTask" class="modal">
+      <form class="modal-box round-flow-modal" @submit.prevent="startNextPass" @keydown.esc="passDialogId = ''">
+        <button type="button" class="modal-close-button" title="稍后开始" @click="passDialogId = ''">×</button>
+        <span class="timer-type">第 {{ taskCurrentRound(pendingPassTask) }} 遍已完成</span>
+        <div class="modal-title">
+          <h3>{{ pendingPassTask.platform }} · {{ taskDisplayName(pendingPassTask) }}</h3>
+          <p v-for="(size, index) in pendingPassTask.passTargets?.slice(0, taskCurrentRound(pendingPassTask))" :key="index">第 {{ index + 1 }} 遍　{{ size }} / {{ size }} 题</p>
+        </div>
+        <label class="round-flow-field">
+          <span>下一遍题库总数</span>
+          <input v-model.number="nextBankSize" type="number" required min="1" step="1" inputmode="numeric">
+        </label>
+        <p class="round-flow-note">题库有变化时可直接修改。下一遍从 0 开始，今天已刷的题仍计入今日进度。</p>
+        <div class="timer-modal-actions correction-actions">
+          <button type="button" class="ghost" @click="passDialogId = ''">稍后开始</button>
+          <button type="submit" class="primary">开始第 {{ taskCurrentRound(pendingPassTask) + 1 }} 遍</button>
+        </div>
+      </form>
+    </div>
 
     <div v-if="roundAdvanceTask" class="modal">
       <form class="modal-box round-flow-modal" @submit.prevent="submitRoundAdvance">

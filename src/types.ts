@@ -58,6 +58,8 @@ export interface Task {
   subItems: SubItem[];
   target: number;
   repeatCount: number;
+  passTargets?: number[];
+  awaitingNextPass?: boolean;
   completed: number;
   progressCycle?: number;
   completionArchived?: boolean;
@@ -73,7 +75,7 @@ export interface Task {
   roundHistory: TaskRoundHistoryEntry[];
 }
 
-export interface DailyLogEntry { taskId: string; amount?: number; count?: number; subItemIds?: string[]; note?: string; quickAction?: 'complete_today_target'; progressCycle?: number; roundCycle?: number; roundStage?: TaskRoundStage; roundPass?: number; }
+export interface DailyLogEntry { taskId: string; taskName?: string; amount?: number; count?: number; subItemIds?: string[]; note?: string; quickAction?: 'complete_today_target'; progressCycle?: number; roundCycle?: number; roundStage?: TaskRoundStage; roundPass?: number; }
 export interface DailyLogs { [date: string]: DailyLogEntry[]; }
 export interface DailyTargets { [date: string]: Record<string, number>; }
 export interface DailyNoteEntry {

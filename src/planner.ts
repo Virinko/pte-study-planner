@@ -43,25 +43,52 @@ export const taskCoverageCompleted = (task: Task) => Math.min(taskProgressComple
 export const taskCoverageRemaining = (task: Task) => Math.max(0, taskCoverageTarget(task) - taskCoverageCompleted(task));
 export const taskTotalTarget = (task: Task) => task.roundModeEnabled
   ? task.roundCleared ? Math.max(0, Number(task.target || 0)) : Math.max(0, Number(task.roundTarget || 0))
-  : Math.max(0, Number(task.target || 0) * taskRepeatCount(task));
+  : task.passTargets?.reduce((sum, size) => sum + size, 0) ?? Math.max(0, Number(task.target || 0) * taskRepeatCount(task));
 export const taskRemaining = (task: Task) => Math.max(0, taskTotalTarget(task) - taskProgressCompleted(task));
 export const isCurrentTaskProgressLog = (task: Task, log: DailyLogEntry) => log.taskId === task.id
   && (log.progressCycle || 0) === (task.progressCycle || 0)
   && (!task.roundModeEnabled || (log.roundCycle === task.roundCycle && log.roundStage === task.roundStage && log.roundPass === task.roundPass));
-export const taskCurrentRound = (task: Task) => {
-  if (task.roundModeEnabled) return task.roundStage;
-  const target = Math.max(1, Number(task.target || 0));
-  const repeatCount = taskRepeatCount(task);
-  if (taskTotalTarget(task) <= 0) return 1;
-  return clamp(Math.floor(Math.max(0, task.completed) / target) + 1, 1, repeatCount);
-};
-export const taskRoundCompleted = (task: Task) => {
-  if (task.roundModeEnabled) return taskProgressCompleted(task);
-  const target = Math.max(0, Number(task.target || 0));
-  if (target <= 0) return 0;
-  if (Math.max(0, task.completed) >= taskTotalTarget(task)) return target;
-  return Math.max(0, task.completed) % target;
-};
+// Legacy tasks used one bank size for every pass. Keep their exact-boundary
+// behavior until a new completion explicitly requests confirmation.
+export function passProgress(task: Pick<Task, 'passTargets' | 'completed' | 'awaitingNextPass' | 'target' | 'repeatCount'>) {
+  const sizes = task.passTargets;
+  const completed = Math.max(0, task.completed);
+  if (!sizes?.length) {
+    const size = Math.max(0, task.target);
+    const index = size ? Math.min(Math.floor(completed / size), (task.repeatCount || 1) - 1) : 0;
+    return { index, size, done: Math.min(size, completed - index * size), pending: false };
+  }
+  let remaining = completed;
+  for (let index = 0; index < sizes.length; index++) {
+    const size = sizes[index];
+    const pending = Boolean(task.awaitingNextPass && size && remaining === size && index < sizes.length - 1);
+    if (remaining < size || !size || pending || index === sizes.length - 1) {
+      return { index, size, done: Math.min(size, remaining), pending };
+    }
+    remaining -= size;
+  }
+  throw new Error('Invalid pass targets');
+}
+
+export function withPassProgress(task: Task, completed: number): Task {
+  const next = { ...task, completed, awaitingNextPass: true };
+  const pass = passProgress(next);
+  return { ...next, target: pass.size, awaitingNextPass: pass.pending };
+}
+
+export function resizePasses(task: Task, size: number): Task {
+  const pass = passProgress(task);
+  const start = pass.index + Number(pass.pending);
+  if (!Number.isSafeInteger(size) || size <= 0 || (!pass.pending && size < pass.done)) {
+    throw new RangeError('Invalid bank size');
+  }
+  const passTargets = Array.from({ length: task.repeatCount }, (_, i) =>
+    i < start ? task.passTargets?.[i] ?? task.target : size);
+  return { ...task, passTargets, target: size, awaitingNextPass: !pass.pending && pass.done === size && start < task.repeatCount - 1 };
+}
+
+export const taskCurrentRound = (task: Task) => task.roundModeEnabled ? task.roundStage : passProgress(task).index + 1;
+export const taskRoundCompleted = (task: Task) => task.roundModeEnabled ? taskProgressCompleted(task) : passProgress(task).done;
 
 const taskWork = (t: Task) => t.planStatus === 'shelved' ? 0 : taskRemaining(t);
 
@@ -166,6 +193,8 @@ export function restartTaskProgress(data: StudyData, restartedAt = new Date().to
       ...task,
       progressCycle: (task.progressCycle || 0) + 1,
       completed: 0,
+      passTargets: undefined,
+      awaitingNextPass: undefined,
       completionArchived: true,
       subItems: task.subItems.map((item) => ({ ...item, status: 'not_started', completedDate: '', round: 0 })),
       roundCycle: task.roundModeEnabled ? 1 : task.roundCycle,
