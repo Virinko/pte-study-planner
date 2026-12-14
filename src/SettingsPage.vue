@@ -1,0 +1,872 @@
+<script setup lang="ts">
+import { CalendarDays, Check, ChevronDown, ClipboardList, Flag, Hourglass, Pause, Trash2, TrendingUp } from '@lucide/vue';
+import { computed, ref } from 'vue';
+import { examTypeOptions, frequencyTypes, normalizeSubItem, normalizeTask, practicePlatforms, taskInitials, taskPriorityOptions } from './normalize';
+import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, pct, taskCompletionForecast, taskCurrentRound, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskTotalTarget, todayIso } from './planner';
+import type { FrequencyType, Phase, PhaseSchedule, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
+
+type TodayTargetDiffRow = { task: Task; current: number; latest: number };
+
+const props = defineProps<{
+  active: boolean;
+  data: Readonly<StudyData>;
+  currentDate: string;
+  phase?: PhaseSchedule;
+  schedule: readonly PhaseSchedule[];
+  phaseProgress: readonly PhaseSchedule[];
+  activePlanTasks: readonly Task[];
+  todayTasks: readonly Task[];
+  todayFrozenTargetByTask: Readonly<Record<string, number>>;
+  todayDynamicTargetByTask: Readonly<Record<string, number>>;
+  todayLogByTask: Readonly<Record<string, number>>;
+  saveLocal: (next: StudyData) => boolean;
+  toggleMockExam: (phaseId: string, examId: string) => void;
+  refreshTodayTargets: () => void;
+  restartSingleTask: (task: Task) => void;
+  restartStudyPlan: () => void;
+  restartRoundCycle: (task: Task) => void;
+  openRoundSetup: (task: Task) => void;
+  openRoundAdvance: (task: Task) => void;
+  openRoundTargetDialog: (task: Task) => void;
+  openDailyAmountDialog: (task: Task) => void;
+  openPassDialog: (task: Task) => void;
+  openPlatformSwitchModal: (task: Task, platform: PracticePlatform) => void;
+  openRestoreTaskModal: (task: Task) => void;
+  openImportModal: (taskId: string) => void;
+  updateTaskSubItems: (taskId: string, updater: (items: SubItem[]) => SubItem[]) => void;
+  isTaskCompletedOverall: (task: Task) => boolean;
+  taskCompletionDate: (task: Task) => string;
+  taskSummaryTarget: (task: Task) => number;
+  taskSummaryCompleted: (task: Task) => number;
+  taskDisplayName: (task: Task) => string;
+  taskPriorityScore: (name: string) => number;
+  taskPriorityRank: (name: string) => number;
+  roundStageClass: (task: Task) => string;
+  roundStageLabel: (task: Task) => string;
+  manualTaskCompletedToday: (task: Task) => number;
+  plannedDailyTarget: (task: Task, phase: PhaseSchedule) => number;
+  formatForecastDate: (date: string) => string;
+}>();
+
+const trackingModes: { value: TrackingMode; label: string }[] = [
+  { value: 'count_only', label: '只记数量' },
+  { value: 'itemized', label: '记录篇目' },
+];
+const mockExamDateDrafts = ref<Record<string, string>>({});
+const mockExamNameDrafts = ref<Record<string, string>>({});
+
+const activeRoundTaskCount = computed(() => props.activePlanTasks.filter((task) => task.roundModeEnabled && !task.roundCleared).length);
+const shelvedTasks = computed(() => props.data.tasks
+  .filter((task) => task.planStatus === 'shelved')
+  .sort((a, b) => (b.shelvedAt || '').localeCompare(a.shelvedAt || '')));
+
+const planTotalDays = computed(() => daysBetweenInclusive(props.data.settings.startDate, props.data.settings.deadline));
+const planRemainingDays = computed(() => {
+  const today = todayIso();
+  if (today < props.data.settings.startDate) return planTotalDays.value;
+  if (today > props.data.settings.deadline) return 0;
+  return daysBetweenInclusive(today, props.data.settings.deadline);
+});
+const planElapsedDays = computed(() => Math.max(0, planTotalDays.value - planRemainingDays.value));
+const planTimePercent = computed(() => pct(planElapsedDays.value, planTotalDays.value));
+
+const todayTargetDiffRows = computed<TodayTargetDiffRow[]>(() => props.todayTasks
+  .filter((task) => task.manualDailyAmount === undefined)
+  .map((task) => ({
+    task,
+    current: props.todayFrozenTargetByTask[task.id] ?? 0,
+    latest: props.todayDynamicTargetByTask[task.id] ?? 0,
+  }))
+  .filter((row) => (props.todayLogByTask[row.task.id] || 0) > 0 && row.current !== row.latest));
+const todayTargetDiffRowsByPhase = computed(() => todayTargetDiffRows.value.reduce<Record<string, TodayTargetDiffRow[]>>((acc, row) => {
+  const rows = acc[row.task.phaseId] || [];
+  rows.push(row);
+  acc[row.task.phaseId] = rows;
+  return acc;
+}, {}));
+const hasTodayTargetSnapshot = computed(() => Boolean(props.data.dailyTargets?.[props.currentDate]));
+const shouldShowTodayTargetRefresh = computed(() => hasTodayTargetSnapshot.value && todayTargetDiffRows.value.length > 0);
+
+function formatTodayTargetRefreshSummary(rows: TodayTargetDiffRow[]) {
+  const changed = rows.length;
+  const currentTotal = rows.reduce((sum, row) => sum + row.current, 0);
+  const latestTotal = rows.reduce((sum, row) => sum + row.latest, 0);
+  return `${changed} 个任务的最新建议已变化：当前合计 ${currentTotal}，最新建议 ${latestTotal}`;
+}
+
+function shouldShowTodayTargetRefreshForPhase(phaseId: string) {
+  return shouldShowTodayTargetRefresh.value && Boolean(todayTargetDiffRowsByPhase.value[phaseId]?.length);
+}
+
+function todayTargetRefreshSummaryForPhase(phaseId: string) {
+  return formatTodayTargetRefreshSummary(todayTargetDiffRowsByPhase.value[phaseId] || []);
+}
+
+const taskGroups = computed(() => props.phaseProgress.map((phase) => ({
+  phase,
+  tasks: props.activePlanTasks.filter((task) => task.phaseId === phase.id && (!props.isTaskCompletedOverall(task) || task.completionArchived === false)),
+})));
+const savedDailyAmountForecasts = computed(() => Object.fromEntries(taskGroups.value.flatMap((group) => group.tasks
+  .filter((task) => task.manualDailyAmount !== undefined)
+  .map((task) => [task.id, taskCompletionForecast(task, group.phase, task.manualDailyAmount!, props.currentDate, props.manualTaskCompletedToday(task))]))));
+
+const completedSettingsTasks = computed(() => props.activePlanTasks
+  .filter((task) => props.isTaskCompletedOverall(task) && task.completionArchived !== false)
+  .map((task) => ({
+    ...task,
+    phaseName: props.phaseProgress.find((phase) => phase.id === task.phaseId)?.name || '未分配阶段',
+    totalTarget: taskTotalTarget(task),
+    progressCompleted: taskProgressCompleted(task),
+    summaryTarget: props.taskSummaryTarget(task),
+    summaryCompleted: props.taskSummaryCompleted(task),
+    completedDate: props.taskCompletionDate(task),
+  }))
+  .sort((a, b) => (b.completedDate || '').localeCompare(a.completedDate || '')));
+
+function updateSettings(patch: Partial<StudyData['settings']>) {
+  const settings = { ...props.data.settings, ...patch };
+  const phases = syncPhaseBoundaries(props.data.phases, settings);
+  props.saveLocal({ ...props.data, settings, phases });
+}
+
+function updatePhase(id: string, patch: Partial<Phase>) {
+  const sorted = [...props.data.phases].sort((a, b) => a.order - b.order);
+  const firstId = sorted[0]?.id;
+  const lastId = sorted[sorted.length - 1]?.id;
+  const settings = {
+    ...props.data.settings,
+    ...(id === firstId && patch.startDate ? { startDate: patch.startDate } : {}),
+    ...(id === lastId && patch.endDate ? { deadline: patch.endDate } : {}),
+  };
+  const phases = syncPhaseBoundaries(
+    props.data.phases.map((item) => item.id === id ? { ...item, ...patch } : item),
+    settings,
+  );
+  props.saveLocal({ ...props.data, settings, phases });
+}
+
+function addMockExam(phase: PhaseSchedule) {
+  const date = mockExamDateDrafts.value[phase.id] || '';
+  if (!date || date < phase.startDate) {
+    alert(`请选择不早于 ${phase.startDate} 的模考日期。`);
+    return;
+  }
+  const source = props.data.phases.find((item) => item.id === phase.id);
+  if (!source || source.mockExams?.some((exam) => exam.date === date)) {
+    alert('总计划在该日期已经安排了模考。');
+    return;
+  }
+  const name = mockExamNameDrafts.value[phase.id]?.trim() || '模考日';
+  const mockExams = [...(source.mockExams || []), { id: crypto.randomUUID(), date, name, completed: false }];
+  mockExamDateDrafts.value = { ...mockExamDateDrafts.value, [phase.id]: '' };
+  mockExamNameDrafts.value = { ...mockExamNameDrafts.value, [phase.id]: '' };
+  props.saveLocal({ ...props.data, phases: props.data.phases.map((item) => item.id === phase.id ? { ...item, mockExams } : item) });
+}
+
+function deleteMockExam(phaseId: string, examId: string) {
+  props.saveLocal({ ...props.data, phases: props.data.phases.map((phase) => phase.id === phaseId
+    ? { ...phase, mockExams: (phase.mockExams || []).filter((exam) => exam.id !== examId) }
+    : phase) });
+}
+
+function deletePhase(id: string) {
+  const phases = syncPhaseBoundaries(props.data.phases.filter((item) => item.id !== id), props.data.settings);
+  props.saveLocal({
+    ...props.data,
+    phases,
+    tasks: props.data.tasks.filter((task) => task.phaseId !== id || task.planStatus === 'shelved'),
+  });
+}
+
+function addPhase() {
+  const last = props.schedule[props.schedule.length - 1];
+  const startDate = last ? addDays(last.endDate, 1) : props.data.settings.startDate;
+  const endDate = startDate > props.data.settings.deadline ? startDate : props.data.settings.deadline;
+  props.saveLocal({
+    ...props.data,
+    phases: syncPhaseBoundaries([...props.data.phases, { id: crypto.randomUUID(), name: '新阶段', order: props.data.phases.length + 1, startDate, endDate }], props.data.settings),
+  });
+}
+
+function syncPhaseBoundaries(phases: Phase[], settings: StudyData['settings']) {
+  const sorted = [...phases].sort((a, b) => a.order - b.order);
+  if (sorted.length === 0) return sorted;
+  const firstId = sorted[0].id;
+  const lastId = sorted[sorted.length - 1].id;
+  return phases.map((phase) => {
+    if (phase.id === firstId && phase.id === lastId) return { ...phase, startDate: settings.startDate, endDate: settings.deadline };
+    if (phase.id === firstId) return { ...phase, startDate: settings.startDate };
+    if (phase.id === lastId) return { ...phase, endDate: settings.deadline };
+    return phase;
+  });
+}
+
+function updateTaskTarget(task: Task, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const target = Math.max(0, Math.floor(Number(input.value) || 0));
+  if (task.passTargets) {
+    if (task.awaitingNextPass || props.isTaskCompletedOverall(task) || target < Math.max(1, taskRoundCompleted(task))) {
+      input.value = String(task.target);
+      alert('已完成的遍数已锁定，本遍题量不能小于已完成量或 1。');
+      return;
+    }
+    const next = resizePasses(task, target);
+    updateTask(task.id, { target, passTargets: next.passTargets, awaitingNextPass: next.awaitingNextPass });
+    return;
+  }
+  if (!task.roundModeEnabled) {
+    updateTask(task.id, { target });
+    return;
+  }
+  const minimumTarget = task.roundStage === 1 ? task.roundCompleted : task.roundTarget;
+  if (target < minimumTarget) {
+    alert(`题库总数不能小于${task.roundStage === 1 ? '本轮已完成量' : '当前轮题量'} ${minimumTarget}。`);
+    input.value = String(task.target);
+    return;
+  }
+  const nextTask = normalizeTask({
+    ...task,
+    target,
+    ...(task.roundStage === 1 ? { roundTarget: target } : {}),
+  }, props.data.phases[0]?.id || '');
+  props.saveLocal({
+    ...props.data,
+    tasks: props.data.tasks.map((item) => item.id === task.id ? nextTask : item),
+  });
+}
+
+function passSummary(task: Task) {
+  const pass = passProgress(task);
+  return task.passTargets?.map((size, index) => {
+    const done = index < pass.index ? size : index === pass.index ? pass.done : 0;
+    return `第 ${index + 1} 遍 ${done}/${size}`;
+  }).join(' · ');
+}
+
+function changeRepeatCount(task: Task, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const repeatCount = Number(input.value);
+  if (!Number.isInteger(repeatCount) || repeatCount < taskCurrentRound(task) || repeatCount > 99) {
+    input.value = String(task.repeatCount);
+    alert('总遍数不能少于当前遍数，最多 99 遍。');
+    return;
+  }
+  updateTask(task.id, { repeatCount, awaitingNextPass: task.awaitingNextPass || props.isTaskCompletedOverall(task) });
+}
+
+function updateTask(id: string, patch: Partial<Task>) {
+  const task = props.data.tasks.find((item) => item.id === id);
+  if (task && Object.prototype.hasOwnProperty.call(patch, 'completed')) {
+    updateTaskCompleted(task, Number(patch.completed ?? 0), patch);
+    return;
+  }
+  const shouldRecalculateRoundPlan = Boolean(task?.roundModeEnabled && !task.roundCleared)
+    && (Object.prototype.hasOwnProperty.call(patch, 'startDate') || Object.prototype.hasOwnProperty.call(patch, 'endDate'));
+  const targetPhase = shouldRecalculateRoundPlan
+    ? props.schedule.find((item) => item.id === task?.phaseId) || props.schedule[0]
+    : undefined;
+  const tasks = props.data.tasks.map((item) => {
+    if (item.id !== id) return item;
+    const nextTask = normalizeTask({ ...item, ...patch }, props.data.phases[0]?.id || '');
+    return shouldRecalculateRoundPlan && targetPhase
+      ? { ...nextTask, roundStageEndDate: taskRoundPlanEndDate(nextTask, targetPhase, nextTask.startDate || targetPhase.startDate) }
+      : nextTask;
+  });
+  props.saveLocal({
+    ...props.data,
+    tasks,
+  });
+}
+
+function recalculateRoundPlanDates() {
+  const targetSchedule = buildSchedule(props.data);
+  const tasks = props.data.tasks.map((task) => {
+    if (!task.roundModeEnabled || task.roundCleared) return task;
+    const targetPhase = targetSchedule.find((item) => item.id === task.phaseId) || targetSchedule[0];
+    return targetPhase
+      ? { ...task, roundStageEndDate: taskRoundPlanEndDate(task, targetPhase, task.startDate || targetPhase.startDate) }
+      : task;
+  });
+  props.saveLocal({ ...props.data, tasks });
+}
+
+function roundHistoryLabel(entry: TaskRoundHistoryEntry) {
+  const stage = entry.stage === 4 && entry.pass > 1 ? `错题缓冲第 ${entry.pass - 1} 遍` : `第 ${entry.stage} 轮`;
+  return `大轮次 ${entry.cycle} · ${stage}`;
+}
+
+function roundInstruction(task: Task) {
+  if (task.roundStage === 1) return '刷全量；完成后填写平台剩余标记数。';
+  if (task.roundStage === 2) return '只刷第一轮留下的标记题；完成后填写新的剩余标记数。';
+  if (task.roundStage === 3) return '刷第二轮留下的标记题；完成后直接进入题量相同的第四轮。';
+  if (task.roundPass === 1) return '按计划完成第四轮；仍有错题时会进入后 20% 的错题缓冲期。';
+  return '错题缓冲期：每天至少建议刷剩余题量的一半；若剩余天数不足，会提高推荐量，直到清零。';
+}
+
+function disableRoundMode(task: Task) {
+  if (!task.roundModeEnabled) return;
+  if (!window.confirm('关闭轮刷后，将以当前轮完成量作为普通累计进度；轮刷历史仍会保留。确定关闭吗？')) return;
+  const nextTask = normalizeTask({
+    ...task,
+    roundModeEnabled: false,
+    completed: Math.min(task.target, task.roundCompleted),
+    repeatCount: 1,
+    completionArchived: true,
+  }, props.data.phases[0]?.id || '');
+  props.saveLocal({ ...props.data, tasks: props.data.tasks.map((item) => item.id === task.id ? nextTask : item) });
+}
+
+function handleTaskPlatformChange(task: Task, event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const nextPlatform = select.value as PracticePlatform;
+  if (nextPlatform === task.platform) return;
+  if (taskProgressCompleted(task) <= 0 && (!task.roundModeEnabled || task.roundPracticeTotal <= 0)) {
+    updateTask(task.id, { platform: nextPlatform });
+    return;
+  }
+  select.value = task.platform;
+  props.openPlatformSwitchModal(task, nextPlatform);
+}
+
+function shelveTask(task: Task) {
+  if (!window.confirm(`将“${task.platform} ${props.taskDisplayName(task)}”移入暂不安排吗？已有进度会完整保留。`)) return;
+  const shelvedAt = new Date().toISOString();
+  props.saveLocal({
+    ...props.data,
+    tasks: props.data.tasks.map((item) => item.id === task.id ? { ...item, planStatus: 'shelved', shelvedAt } : item),
+  });
+}
+
+function updateTaskCompleted(task: Task, completed: number, patch: Partial<Task> = {}) {
+  const nextCompleted = Math.max(0, Math.floor(Number(completed) || 0));
+  const nextTask = normalizeTask({ ...task, ...patch, completed: nextCompleted, awaitingNextPass: nextCompleted === task.completed ? task.awaitingNextPass : true }, props.data.phases[0]?.id || '');
+  if (nextTask.trackingMode === 'itemized' && nextTask.subItems.length > 0) {
+    props.saveLocal({ ...props.data, tasks: props.data.tasks.map((item) => item.id === task.id ? nextTask : item) });
+    return;
+  }
+  props.saveLocal({ ...props.data, tasks: props.data.tasks.map((item) => item.id === task.id ? nextTask : item) });
+}
+
+function addTask(phaseId?: string, name = '') {
+  const targetPhase = props.schedule.find((item) => item.id === phaseId) || props.phase || props.schedule[0];
+  props.saveLocal({
+    ...props.data,
+    tasks: [
+      ...props.data.tasks,
+      {
+        id: crypto.randomUUID(),
+        phaseId: phaseId || targetPhase?.id || props.data.phases[0]?.id || '',
+        planStatus: 'active',
+        shelvedAt: undefined,
+        name,
+        platform: '多墨',
+        frequencyType: '全题库',
+        trackingMode: 'count_only',
+        reviewEnabled: false,
+        startDate: undefined,
+        endDate: undefined,
+        subItems: [],
+        target: 0,
+        repeatCount: 1,
+        completed: 0,
+        roundModeEnabled: false,
+        roundCycle: 1,
+        roundStage: 1,
+        roundPass: 1,
+        roundTarget: 0,
+        roundCompleted: 0,
+        roundPracticeTotal: 0,
+        roundCleared: false,
+        roundHistory: [],
+      },
+    ],
+  });
+}
+
+function sortPhaseTasksByPriority(phaseId: string) {
+  const phaseTasks = props.data.tasks
+    .filter((task) => task.phaseId === phaseId && task.planStatus === 'active')
+    .map((task, index) => ({ task, index }))
+    .sort((a, b) => props.taskPriorityScore(b.task.name) - props.taskPriorityScore(a.task.name) || props.taskPriorityRank(a.task.name) - props.taskPriorityRank(b.task.name) || a.index - b.index)
+    .map((entry) => entry.task);
+  let cursor = 0;
+  props.saveLocal({
+    ...props.data,
+    tasks: props.data.tasks.map((task) => task.phaseId === phaseId && task.planStatus === 'active' ? phaseTasks[cursor++] : task),
+  });
+}
+
+function deleteTask(id: string) {
+  const task = props.data.tasks.find(item => item.id === id);
+  if (!task) return;
+  const dailyLogs = Object.fromEntries(Object.entries(props.data.dailyLogs).map(([date, logs]) =>
+    [date, logs.map(log => log.taskId === id && !log.taskName ? { ...log, taskName: task.name } : log)]));
+  props.saveLocal({ ...props.data, dailyLogs, tasks: props.data.tasks.filter(item => item.id !== id) });
+}
+
+function examTypeOptionLabel(type: string) {
+  const priority = taskPriorityOptions.find((item) => item.name === type);
+  return priority ? `${type} ${priority.score}%` : type;
+}
+
+function taskPrioritySourceText(sources: { skill: string; percent: number }[]) {
+  return sources.map((source) => `${source.skill} ${source.percent}%`).join(' + ');
+}
+
+function addSubItem(taskId: string) {
+  props.updateTaskSubItems(taskId, (items) => [
+    ...items,
+    normalizeSubItem({ title: `新篇目 ${items.length + 1}`, status: 'not_started', familiarity: '生', round: 0, note: '' }),
+  ]);
+}
+
+function updateSubItem(taskId: string, subItemId: string, patch: Partial<SubItem>) {
+  props.updateTaskSubItems(taskId, (items) => items.map((item) => item.id === subItemId ? { ...item, ...patch } : item));
+}
+
+function deleteSubItem(taskId: string, subItemId: string) {
+  props.updateTaskSubItems(taskId, (items) => items.filter((item) => item.id !== subItemId));
+}
+
+function generateSubItems(task: Task) {
+  const prefix = taskInitials(task.name).slice(0, 3) || 'WE';
+  const count = Math.max(1, task.target || 40);
+  props.updateTaskSubItems(task.id, () => Array.from({ length: count }, (_, index) => normalizeSubItem({
+    title: `${prefix}${String(index + 1).padStart(2, '0')}`,
+    status: 'not_started',
+    familiarity: '生',
+    round: 0,
+    note: '',
+  })));
+}
+
+function restoreCompletedTask(task: Task) {
+  updateTask(task.id, { completionArchived: false });
+}
+
+async function copySubItems(task: Task) {
+  const text = task.subItems.map((item) => item.title.trim()).filter(Boolean).join('\n');
+  if (!text) {
+    alert('当前任务还没有可复制的子项目。');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    document.execCommand('copy');
+    document.body.removeChild(textarea);
+  }
+  alert(`已复制 ${task.subItems.length} 个子项目，可直接粘贴到批量导入。`);
+}
+
+function deleteAllSubItems(task: Task) {
+  if (task.subItems.length === 0) return;
+  if (!confirm(`确定删除「${task.name || '当前任务'}」的全部子项目吗？`)) return;
+  props.updateTaskSubItems(task.id, () => []);
+}
+
+function taskLastStudyDate(task: Task) {
+  const dates = [
+    ...Object.entries(props.data.dailyLogs)
+      .filter(([, logs]) => logs.some((log) => log.taskId === task.id && (log.count ?? log.amount ?? 0) > 0))
+      .map(([date]) => date),
+    ...task.subItems.map((item) => item.completedDate || '').filter(Boolean),
+    ...props.data.studyTimeEntries.filter((entry) => entry.taskId === task.id).map((entry) => entry.date),
+  ].sort((a, b) => b.localeCompare(a));
+  return dates[0] || '';
+}
+</script>
+
+<template>
+  <section v-if="active" class="page settings-page">
+    <section class="settings-planner-panel">
+      <div class="settings-hero">
+        <span class="settings-hero-icon"><CalendarDays :size="30" stroke-width="2.3" aria-hidden="true" /></span>
+        <div>
+          <h2>备考计划设置</h2>
+          <p>用一个总计划管理备考周期、模考安排和各题型的独立进度。</p>
+        </div>
+      </div>
+
+      <div class="settings-subheading">
+        <CalendarDays :size="18" stroke-width="2.4" aria-hidden="true" />
+        <h3>计划周期</h3>
+      </div>
+      <div class="settings-cycle-card">
+        <label class="settings-date-field">开始日期
+          <span class="settings-input-shell">
+            <CalendarDays :size="16" stroke-width="2.4" aria-hidden="true" />
+            <input type="date" :value="data.settings.startDate" @input="updateSettings({ startDate: ($event.target as HTMLInputElement).value })">
+          </span>
+        </label>
+        <label class="settings-date-field">结束日期
+          <span class="settings-input-shell">
+            <CalendarDays :size="16" stroke-width="2.4" aria-hidden="true" />
+            <input type="date" :value="data.settings.deadline" @input="updateSettings({ deadline: ($event.target as HTMLInputElement).value })">
+          </span>
+        </label>
+        <div class="settings-stat-card">
+          <span class="settings-stat-icon purple"><CalendarDays :size="23" stroke-width="2.4" aria-hidden="true" /></span>
+          <div>
+            <span>计划总天数</span>
+            <strong>{{ planTotalDays }} <small>天</small></strong>
+          </div>
+        </div>
+        <div class="settings-stat-card">
+          <span class="settings-stat-icon teal"><Hourglass :size="24" stroke-width="2.4" aria-hidden="true" /></span>
+          <div>
+            <span>剩余天数</span>
+            <strong>{{ planRemainingDays }} <small>天</small></strong>
+          </div>
+        </div>
+        <div class="settings-progress-stat">
+          <div>
+            <span>完成进度</span>
+            <strong>{{ planTimePercent }}%</strong>
+          </div>
+          <span class="settings-progress-track"><i :style="{ width: `${planTimePercent}%` }" /></span>
+          <p><span>已学习 {{ planElapsedDays }} 天</span><span>剩余 {{ planRemainingDays }} 天</span></p>
+        </div>
+      </div>
+      <div v-if="activeRoundTaskCount" class="today-target-refresh round-plan-recalculate">
+        <div>
+          <strong>轮刷日期需要手动重算</strong>
+          <p>按 30% / 20% / 15% / 15% 重新安排前四轮，并把最后 20% 留给错题缓冲；修改计划周期后可重新计算日期。</p>
+        </div>
+        <button type="button" @click="recalculateRoundPlanDates">重新计算轮刷日期</button>
+      </div>
+
+      <div class="section-heading settings-phase-heading">
+        <div class="settings-subheading">
+          <Flag :size="18" stroke-width="2.4" aria-hidden="true" />
+          <h3>模考安排</h3>
+        </div>
+      </div>
+      <div v-for="item in phaseProgress" :key="item.id" class="phase-mock-exams">
+        <div class="phase-mock-exam-form">
+          <input v-model="mockExamDateDrafts[item.id]" type="date" :min="item.startDate" aria-label="模考日期">
+          <input v-model="mockExamNameDrafts[item.id]" type="text" placeholder="模考名称（可选）" aria-label="模考名称">
+          <button type="button" @click="addMockExam(item)">+ 添加</button>
+          <span class="mock-exam-count">已安排 {{ item.mockExams?.length || 0 }} 次</span>
+        </div>
+        <div v-if="item.mockExams?.length" class="phase-mock-exam-list">
+          <article v-for="exam in item.mockExams" :key="exam.id" :class="{ completed: exam.completed }">
+            <button class="mock-exam-check" type="button" :title="exam.completed ? '标记未完成' : '标记完成'" @click="toggleMockExam(item.id, exam.id)">{{ exam.completed ? '✓' : '' }}</button>
+            <time>{{ exam.date }}</time><strong>{{ exam.name }}</strong>
+            <button class="mock-exam-delete" type="button" title="删除模考安排" @click="deleteMockExam(item.id, exam.id)"><Trash2 :size="14" /></button>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel settings-task-panel">
+      <div class="settings-task-title">
+        <span class="settings-task-title-icon"><ClipboardList :size="24" stroke-width="2.4" aria-hidden="true" /></span>
+        <h2>任务</h2>
+      </div>
+      <div class="task-priority-panel">
+        <div class="task-priority-heading">
+          <div>
+            <h3>题型优先级</h3>
+            <p>按跨科目贡分合并排序，新增任务时会按这个列表选择。</p>
+          </div>
+          <span><TrendingUp :size="16" stroke-width="2.4" aria-hidden="true" /> 交叉贡分</span>
+        </div>
+        <div class="task-priority-list">
+          <article v-for="(item, index) in taskPriorityOptions" :key="item.name">
+            <b>{{ index + 1 }}</b>
+            <strong>{{ item.name }}</strong>
+            <em>{{ item.score }}%</em>
+            <small>{{ taskPrioritySourceText(item.sources) }}</small>
+          </article>
+        </div>
+      </div>
+      <div v-for="group in taskGroups" :key="group.phase.id" class="phase-task-block">
+        <div class="section-heading phase-task-heading">
+          <div>
+            <h3>题型任务</h3>
+            <p>{{ group.phase.startDate }} ~ {{ group.phase.endDate }}，所有题型独立推进</p>
+          </div>
+          <div class="phase-task-actions">
+            <button class="ghost strong weight-sort-button" type="button" :disabled="group.tasks.length < 2" @click="sortPhaseTasksByPriority(group.phase.id)">按权重排序</button>
+            <button class="ghost strong purple-soft-button" type="button" @click="addTask(group.phase.id)">+ 新增任务</button>
+          </div>
+        </div>
+        <div v-if="shouldShowTodayTargetRefreshForPhase(group.phase.id)" class="today-target-refresh settings-target-refresh">
+          <div>
+            <strong>今日目标有新的建议</strong>
+            <p>{{ todayTargetRefreshSummaryForPhase(group.phase.id) }}。已有今日进度的任务目标保持不变，需要时可按最新计划手动刷新。</p>
+          </div>
+          <button type="button" @click="refreshTodayTargets()">刷新今日目标</button>
+        </div>
+        <div class="task-table settings-task-table">
+          <div class="task-table-head">
+            <span>任务</span><span>平台</span><span>频率</span><span>记录</span><span>任务日期</span><span>复习</span><span>题库量</span><span>重复</span><span>轮刷</span><span>完成</span><span>每日题量</span><span>操作</span>
+          </div>
+          <div v-for="task in group.tasks" :key="task.id" class="task-table-row" :class="{ 'is-completed': isTaskCompletedOverall(task) }">
+            <label class="select-control table-select task-type-select table-field" data-label="任务">
+              <select :value="task.name" @change="updateTask(task.id, { name: ($event.target as HTMLSelectElement).value })">
+                <option v-if="!examTypeOptions.includes(task.name)" :value="task.name">{{ task.name }}</option>
+                <option v-for="type in examTypeOptions" :key="type" :value="type">{{ examTypeOptionLabel(type) }}</option>
+              </select>
+              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+            </label>
+            <label class="select-control table-select table-field" data-label="平台">
+              <select
+                :value="task.platform"
+                :disabled="isTaskCompletedOverall(task)"
+                :title="isTaskCompletedOverall(task) ? '已完成任务不能直接切换平台，请新增任务' : '有进度时切换平台会保留原任务并创建新任务'"
+                @change="handleTaskPlatformChange(task, $event)"
+              >
+                <option v-for="platform in practicePlatforms" :key="platform" :value="platform">{{ platform }}</option>
+              </select>
+              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+            </label>
+            <label class="select-control table-select table-field" data-label="频率">
+              <select :value="task.frequencyType" @change="updateTask(task.id, { frequencyType: ($event.target as HTMLSelectElement).value as FrequencyType })">
+                <option v-for="frequencyType in frequencyTypes" :key="frequencyType" :value="frequencyType">{{ frequencyType }}</option>
+              </select>
+              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+            </label>
+            <label class="select-control table-select table-field" data-label="记录">
+              <select :value="task.trackingMode" :disabled="task.roundModeEnabled" @change="updateTask(task.id, { trackingMode: ($event.target as HTMLSelectElement).value as TrackingMode })">
+                <option v-for="mode in trackingModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
+              </select>
+              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+            </label>
+            <div class="task-date-control table-field" data-label="任务日期" :class="{ expanded: task.startDate || task.endDate }">
+              <label class="task-date-toggle">
+                <input
+                  type="checkbox"
+                  :checked="Boolean(task.startDate || task.endDate)"
+                  @change="($event.target as HTMLInputElement).checked ? updateTask(task.id, { startDate: task.startDate || group.phase.startDate, endDate: task.endDate || group.phase.endDate }) : updateTask(task.id, { startDate: undefined, endDate: undefined })"
+                >
+                设日期
+              </label>
+              <div v-if="task.startDate || task.endDate" class="task-date-pair">
+                <input type="date" :value="task.startDate || group.phase.startDate" @input="updateTask(task.id, { startDate: ($event.target as HTMLInputElement).value || undefined })">
+                <input type="date" :value="task.endDate || group.phase.endDate" @input="updateTask(task.id, { endDate: ($event.target as HTMLInputElement).value || undefined })">
+              </div>
+              <span v-else>跟随总计划</span>
+            </div>
+            <label v-if="task.trackingMode !== 'itemized'" class="review-toggle table-field" data-label="复习">
+              <input type="checkbox" :checked="task.reviewEnabled" @change="updateTask(task.id, { reviewEnabled: ($event.target as HTMLInputElement).checked })">
+              开启
+            </label>
+            <span v-else class="review-toggle table-field" data-label="复习">按篇目安排</span>
+            <label class="table-field number-field" data-label="题库量">
+              <input
+                type="number"
+                min="0"
+                :value="task.target || ''"
+                :disabled="task.awaitingNextPass || (task.repeatCount > 1 && isTaskCompletedOverall(task))"
+                :title="task.roundModeEnabled ? task.roundStage === 1 ? '修改完整题库总数，并同步更新第一轮题量' : '修改完整题库总数；当前错题轮题量保持不变' : task.passTargets ? '修改本遍及后续题量，已完成遍数保持不变' : '修改题库总数'"
+                @change="updateTaskTarget(task, $event)"
+              >
+            </label>
+            <label class="table-field number-field" data-label="重复">
+              <input
+                v-if="task.trackingMode === 'count_only' && !task.roundModeEnabled"
+                type="number"
+                min="1"
+                max="99"
+                :value="task.repeatCount"
+                title="全题库重复遍数，不进行错题筛选"
+                @change="changeRepeatCount(task, $event)"
+              >
+              <span v-else class="round-mode-unavailable">—</span>
+            </label>
+            <div class="table-field round-mode-control" data-label="轮刷">
+              <span v-if="task.trackingMode === 'itemized'" class="round-mode-unavailable">背诵不适用</span>
+              <button v-else-if="!task.roundModeEnabled" class="round-mode-enable" type="button" @click="openRoundSetup(task)">手动开启</button>
+              <span v-else class="round-mode-active" :class="roundStageClass(task)"><b>第 {{ task.roundStage }} 轮</b><button type="button" @click="disableRoundMode(task)">关闭</button></span>
+            </div>
+            <label class="table-field number-field" data-label="完成">
+              <input
+                v-if="!task.roundModeEnabled"
+                type="number"
+                :value="task.completed"
+                :disabled="task.trackingMode === 'itemized' && task.subItems.length > 0"
+                @change="updateTask(task.id, { completed: Number(($event.target as HTMLInputElement).value) })"
+              >
+              <span v-else class="round-progress-mini" :class="roundStageClass(task)">{{ task.roundCompleted }} / {{ task.roundTarget }}</span>
+            </label>
+            <div class="daily-amount-cell table-field" data-label="每日题量">
+              <button
+                class="daily-amount-button"
+                :class="{ 'is-manual': task.manualDailyAmount !== undefined }"
+                type="button"
+                :aria-label="`设置${taskDisplayName(task)}的每日题量`"
+                aria-haspopup="dialog"
+                @click="openDailyAmountDialog(task)"
+              >
+                {{ task.manualDailyAmount === undefined ? '自动' : '手动' }} · {{ task.manualDailyAmount ?? plannedDailyTarget(task, group.phase) }}{{ task.trackingMode === 'itemized' ? '篇' : '题' }}
+              </button>
+              <template v-if="savedDailyAmountForecasts[task.id]">
+                <small>{{ task.roundModeEnabled ? '本轮' : '预计' }} {{ formatForecastDate(savedDailyAmountForecasts[task.id]!.finishDate) }}</small>
+                <small v-if="savedDailyAmountForecasts[task.id]!.daysLate" class="daily-amount-late">晚 {{ savedDailyAmountForecasts[task.id]!.daysLate }} 天</small>
+              </template>
+            </div>
+            <div class="action-cell table-field" data-label="操作">
+              <button class="restart-task-button" type="button" :aria-label="`重新开始${taskDisplayName(task)}`" @click="restartSingleTask(task)">重新开始</button>
+              <button v-if="!isTaskCompletedOverall(task)" class="shelve-task-button" type="button" @click="shelveTask(task)">暂不安排</button>
+              <button class="icon-button" type="button" @click="deleteTask(task.id)">删除</button>
+            </div>
+          </div>
+          <section v-for="task in group.tasks.filter(item => item.passTargets)" :key="`${task.id}-passes`" class="round-plan-detail">
+            <div class="round-plan-summary">
+              <div class="round-plan-copy">
+                <strong>{{ taskDisplayName(task) }} · 第 {{ taskCurrentRound(task) }} / {{ task.repeatCount }} 遍</strong>
+                <span>累计 {{ task.completed }} / {{ taskTotalTarget(task) }} 题</span>
+              </div>
+              <div class="round-plan-copy">
+                <span>{{ passSummary(task) }}</span>
+                <p>{{ task.awaitingNextPass ? '本遍已完成，开始下一遍时可更新题量。' : '修改题库量只影响本遍和后续遍数。' }}</p>
+              </div>
+              <div v-if="task.awaitingNextPass" class="round-plan-actions">
+                <button type="button" @click="openPassDialog(task)">开始第 {{ taskCurrentRound(task) + 1 }} 遍</button>
+              </div>
+            </div>
+          </section>
+          <section v-for="task in group.tasks.filter((item) => item.roundModeEnabled)" :key="`${task.id}-rounds`" class="round-plan-detail" :class="roundStageClass(task)">
+            <div class="round-plan-summary">
+              <div class="round-plan-copy"><strong>{{ task.name }} · {{ roundStageLabel(task) }}</strong><span>本轮 {{ task.roundCompleted }} / {{ task.roundTarget }} 题 · 累计练习 {{ task.roundPracticeTotal }} 题<template v-if="task.roundStageEndDate"> · 计划 {{ task.roundStageEndDate }} 前完成</template></span><p>{{ roundInstruction(task) }}</p></div>
+              <div class="round-deadlines" aria-label="各轮截止日期">
+                <div v-for="deadline in taskRoundDeadlines(task, group.phase)" :key="deadline.label" class="round-deadline" :class="{ current: deadline.current }">
+                  <span>{{ deadline.label }}<b v-if="deadline.current">当前</b></span>
+                  <time :datetime="deadline.date">{{ deadline.date }}</time>
+                </div>
+              </div>
+              <div v-if="!task.roundCleared && (task.roundStage > 1 || task.roundCompleted >= task.roundTarget)" class="round-plan-actions">
+                <button v-if="task.roundStage > 1" class="round-plan-edit-button" type="button" @click="openRoundTargetDialog(task)">修改本轮题量</button>
+                <button v-if="task.roundCompleted >= task.roundTarget" type="button" @click="openRoundAdvance(task)">{{ task.roundStage === 3 ? '进入第 4 轮' : '完成本轮' }}</button>
+              </div>
+            </div>
+            <details v-if="task.roundHistory.length" class="round-history-list">
+              <summary>查看轮刷历史（{{ task.roundHistory.length }}）</summary>
+              <div v-for="entry in [...task.roundHistory].reverse()" :key="entry.id">
+                <span class="round-history-stage" :class="`round-stage-${entry.stage}`">{{ roundHistoryLabel(entry) }}</span>
+                <strong>{{ entry.completed }} / {{ entry.target }}</strong>
+                <b>{{ entry.remainingMarked === undefined ? '题量保持' : `剩余标记 ${entry.remainingMarked}` }}</b>
+                <time>{{ entry.completedAt.slice(0, 10) }}</time>
+              </div>
+            </details>
+          </section>
+          <details v-for="task in group.tasks.filter((item) => item.trackingMode === 'itemized')" :key="`${task.id}-items`" class="subitem-manager">
+            <summary class="subitem-manager-summary">
+              <span class="subitem-summary-title">
+                <strong>{{ task.name }} 子项目</strong>
+                <small>{{ task.subItems.length }} 个子项目</small>
+              </span>
+              <span class="subitem-summary-action">
+                编辑子项目
+                <ChevronDown :size="18" stroke-width="2.5" aria-hidden="true" />
+              </span>
+            </summary>
+            <div class="subitem-manager-content">
+              <div class="subitem-toolbar">
+                <button class="purple-soft-button" type="button" @click="addSubItem(task.id)">+ 新增子项目</button>
+                <button type="button" @click="openImportModal(task.id)">批量导入</button>
+                <button type="button" @click="copySubItems(task)">复制全部</button>
+                <button class="danger-light" type="button" @click="deleteAllSubItems(task)">批量删除</button>
+              </div>
+              <div class="subitem-grid">
+                <div v-for="item in task.subItems" :key="item.id" class="subitem-row">
+                  <input :value="item.title" @input="updateSubItem(task.id, item.id, { title: ($event.target as HTMLInputElement).value })">
+                  <button type="button" @click="deleteSubItem(task.id, item.id)">删除</button>
+                </div>
+              </div>
+              <p v-if="task.subItems.length === 0" class="muted">还没有子项目，可以新增或批量生成。</p>
+            </div>
+          </details>
+          <p v-if="group.tasks.length === 0" class="muted">总计划暂无进行中的任务。新增任务后会只记录每日完成进度，不保存题库内容。</p>
+        </div>
+      </div>
+      <details v-if="completedSettingsTasks.length" class="shelved-task-section completed-settings-section">
+        <summary>
+          <span><Check :size="18" stroke-width="2.7" aria-hidden="true" />已完成</span>
+          <b>{{ completedSettingsTasks.length }}</b>
+          <small>普通任务完成或轮刷清零后会收纳在这里</small>
+        </summary>
+        <div class="shelved-task-list completed-settings-list">
+          <article v-for="task in completedSettingsTasks" :key="task.id" class="shelved-task-row completed-settings-row">
+            <div class="shelved-task-name">
+              <strong>{{ task.name }}</strong>
+              <span v-if="task.passTargets">各遍题量 {{ task.passTargets.join(' / ') }} · 累计 {{ task.completed }} 题</span>
+              <span>{{ task.platform }} · {{ task.frequencyType }}<template v-if="task.roundModeEnabled"> · <b class="completed-round-label" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b></template></span>
+            </div>
+            <div class="shelved-task-progress">
+              <span>{{ task.roundModeEnabled ? '累计练习' : '总进度' }}</span>
+              <strong>{{ task.roundModeEnabled ? `${task.roundPracticeTotal} 题` : `${task.summaryCompleted} / ${task.summaryTarget}` }}</strong>
+              <span class="progress-track"><i style="width: 100%" /></span>
+            </div>
+            <div class="shelved-task-last-study">
+              <span>完成时间</span>
+              <strong>{{ task.completedDate || '未记录日期' }}</strong>
+            </div>
+            <div class="shelved-task-actions">
+              <button v-if="task.roundModeEnabled" class="completed-settings-restore-button" type="button" @click="restartRoundCycle(task)">重新全量开始</button>
+              <button v-else class="completed-settings-restore-button" type="button" @click="restoreCompletedTask(task)">重新纳入计划</button>
+              <button class="delete-shelved-task-button" type="button" @click="deleteTask(task.id)">删除</button>
+            </div>
+          </article>
+        </div>
+      </details>
+      <details v-if="shelvedTasks.length" class="shelved-task-section">
+        <summary>
+          <span><Pause :size="18" stroke-width="2.5" aria-hidden="true" />暂不安排</span>
+          <b>{{ shelvedTasks.length }}</b>
+          <small>不参与每日任务、动态均摊和默认进度统计</small>
+        </summary>
+        <div class="shelved-task-list">
+          <article v-for="task in shelvedTasks" :key="task.id" class="shelved-task-row">
+            <div class="shelved-task-name">
+              <strong>{{ task.name }}</strong>
+              <span>{{ task.platform }} · {{ task.frequencyType }}</span>
+            </div>
+            <div class="shelved-task-progress">
+              <span>已完成</span>
+              <strong>{{ taskSummaryCompleted(task) }} / {{ taskSummaryTarget(task) }}</strong>
+              <span class="progress-track"><i :style="{ width: `${pct(taskSummaryCompleted(task), taskSummaryTarget(task))}%` }" /></span>
+            </div>
+            <div class="shelved-task-last-study">
+              <span>最近学习</span>
+              <strong>{{ taskLastStudyDate(task) || (taskProgressCompleted(task) > 0 ? '未记录日期' : '尚未学习') }}</strong>
+            </div>
+            <div class="shelved-task-actions">
+              <button class="restore-task-button" type="button" @click="openRestoreTaskModal(task)">重新纳入计划</button>
+              <button class="delete-shelved-task-button" type="button" @click="deleteTask(task.id)">删除</button>
+            </div>
+          </article>
+        </div>
+      </details>
+      <p class="hint">提示：普通任务按全部重复遍数的剩余总量均摊；错题轮刷前四轮分别使用 30%、20%、15%、15% 的计划时间，最后 20% 留给错题缓冲。缓冲期每天建议刷剩余题量的一半；时间不足时会提高推荐量，直到清零。</p>
+    </section>
+
+    <section class="panel restart-panel">
+      <div>
+        <h2>重新开始</h2>
+        <p>将所有题型的当前进度归零，轮刷从第一大轮第 1 轮开始。保留计划、题型配置、历史练习、复习记录、学习时长和备注，归零前的进度会保存到下方历史中。</p>
+        <details v-if="data.progressRestarts?.length" class="restart-history">
+          <summary>查看重新开始前的进度（{{ data.progressRestarts.length }}）</summary>
+          <details v-for="restart in [...data.progressRestarts].reverse()" :key="restart.id">
+            <summary>{{ new Date(restart.restartedAt).toLocaleString('zh-CN') }} · {{ restart.taskId ? restart.tasks[0]?.name : `全部 ${restart.tasks.length} 个题型` }}</summary>
+            <div v-for="task in restart.tasks" :key="task.id">
+              <span>{{ task.name }} · {{ task.platform }} · {{ task.frequencyType }}</span>
+              <strong>{{ taskProgressCompleted(task) }} / {{ taskTotalTarget(task) }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</strong>
+              <small v-if="task.roundModeEnabled">{{ roundStageLabel(task) }}</small>
+            </div>
+          </details>
+        </details>
+      </div>
+      <button class="danger-restart-button" type="button" :disabled="!data.tasks.length" @click="restartStudyPlan">进度归零并重新开始</button>
+    </section>
+  </section>
+</template>
