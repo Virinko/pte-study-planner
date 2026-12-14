@@ -3,16 +3,21 @@ import { BarChart, GaugeChart, LineChart, PieChart } from 'echarts/charts';
 import { GridComponent, LegendComponent, TitleComponent, TooltipComponent } from 'echarts/components';
 import { graphic, init, use, type ECharts, type EChartsCoreOption } from 'echarts/core';
 import { CanvasRenderer } from 'echarts/renderers';
-import { Bold, BookOpen, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, FileDown, Flag, GripVertical, Hourglass, Italic, List, Minus, Pause, PencilLine, Play, Plus, RotateCcw, Save, Sparkles, Trash2, TrendingUp, X } from '@lucide/vue';
+import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, FileDown, Flag, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, TrendingUp, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
 import FloatingTimer from './FloatingTimer.vue';
-import DiAnswerImage from './DiAnswerImage.vue';
-import { localDiImageKey, prepareDiAnswerImage } from './diAnswerImage';
+import NotesPage from './NotesPage.vue';
+import AnswersPage from './AnswersPage.vue';
 import { buildPracticeReportImageDownload } from './practiceReportImage';
-import { previewRtsAnswerImport } from './rtsAnswerImport';
-import { passProgress, resizePasses, withPassProgress, buildSchedule, currentPhase, isCurrentTaskProgressLog, repairRestartedRoundCycles, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
-import type { AnswerEntry, DailyLogEntry, DailyNoteEntry, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PlatformQuestionRef, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TimeLogEntry, TimeLogType, TrackingMode } from './types';
+import {
+  entriesToTimeLogs, examTypeFromName, examTypeOptions, familiarityOptions, frequencyTypes,
+  inferStartAt, isFamiliarity, normalizeData, normalizeStudyTimeEntries,
+  normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, taskInitials,
+  taskPriorityOptions, timerTypeLabels,
+} from './normalize';
+import { passProgress, resizePasses, withPassProgress, buildSchedule, currentPhase, isCurrentTaskProgressLog, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
+import type { AnswerEntry, DailyLogEntry, Familiarity, FrequencyType, Phase, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundHistoryEntry, TaskRoundStage, TimeLogType, TrackingMode } from './types';
 
 use([BarChart, GaugeChart, LineChart, PieChart, GridComponent, LegendComponent, TitleComponent, TooltipComponent, CanvasRenderer]);
 
@@ -28,71 +33,13 @@ const UNSAVED_DRAFT_KEY = 'pte-unsaved-progress-draft';
 const UNSAVED_DRAFT_REVISION_KEY = 'pte-unsaved-progress-base-revision';
 const UNSAVED_DRAFT_MUTATION_KEY = 'pte-unsaved-progress-mutation-id';
 const IS_LOCAL_DEV = import.meta.env.DEV;
-const practicePlatforms: PracticePlatform[] = ['多墨', '猩际', '萤火虫', '影子三千'];
-const answerReferencePlatforms: PracticePlatform[] = ['多墨', '萤火虫', '猩际'];
-const frequencyTypes: FrequencyType[] = ['全题库', '月预测', 'C哥预测', '超高频', '非超高频', '句乐部', '错题复习'];
-const taskScoreRows = [
-  { name: 'SGD', skill: '听力', percent: 20 },
-  { name: 'RS', skill: '听力', percent: 17 },
-  { name: 'RL', skill: '听力', percent: 13 },
-  { name: 'WFD', skill: '听力', percent: 13 },
-  { name: 'SST', skill: '听力', percent: 10 },
-  { name: 'FIB-L', skill: '听力', percent: 8 },
-  { name: 'HIW', skill: '听力', percent: 8 },
-  { name: 'ASQ', skill: '听力', percent: 4 },
-  { name: 'DI', skill: '口语', percent: 31 },
-  { name: 'SGD', skill: '口语', percent: 19 },
-  { name: 'RS', skill: '口语', percent: 16 },
-  { name: 'RL', skill: '口语', percent: 13 },
-  { name: 'RTS', skill: '口语', percent: 13 },
-  { name: 'RA', skill: '口语', percent: 9 },
-  { name: 'FIB-RW', skill: '阅读', percent: 25 },
-  { name: 'SWT', skill: '阅读', percent: 23 },
-  { name: 'FIB-R', skill: '阅读', percent: 20 },
-  { name: 'HIW', skill: '阅读', percent: 13 },
-  { name: 'RP', skill: '阅读', percent: 9 },
-  { name: 'WE', skill: '写作', percent: 31 },
-  { name: 'SWT', skill: '写作', percent: 28 },
-  { name: 'WFD', skill: '写作', percent: 23 },
-  { name: 'SST', skill: '写作', percent: 18 },
-] as const;
-const taskPriorityOptions = Object.values(taskScoreRows.reduce<Record<string, { name: string; score: number; sources: { skill: string; percent: number }[] }>>((map, row) => {
-  const item = map[row.name] || { name: row.name, score: 0, sources: [] };
-  item.score += row.percent;
-  item.sources.push({ skill: row.skill, percent: row.percent });
-  map[row.name] = item;
-  return map;
-}, {})).sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
 const taskPriorityByName = new Map(taskPriorityOptions.map((item) => [item.name, item]));
 const taskPriorityRankByName = new Map(taskPriorityOptions.map((item, index) => [item.name, index]));
 const speakingExamTypes = new Set(['RA', 'RS', 'DI', 'RL', 'ASQ', 'SGD', 'RTS']);
-const examTypeOptions = taskPriorityOptions.map((item) => item.name);
-const noteExamTypeOptions = ['综合', ...examTypeOptions];
-const answerTypeGroups = [
-  { name: '口语', color: '#A965C8', types: ['DI', 'RS', 'RA', 'RL', 'SGD', 'RTS', 'ASQ'] },
-  { name: '写作', color: '#D87945', types: ['WE', 'SWT'] },
-  { name: '听力', color: '#38AA86', types: ['SST', 'WFD', 'FIB-L', 'HIW'] },
-  { name: '阅读', color: '#2A93B8', types: ['FIB-R', 'FIB-RW', 'RP'] },
-];
-const answerTypeNames: Record<string, string> = {
-  DI: '描述图片', RS: '复述句子', RA: '朗读文本', RL: '复述讲座', SGD: '小组讨论',
-  RTS: '回应情境', ASQ: '简答题', WE: '议论文写作', SWT: '总结文本',
-  SST: '总结讲座', WFD: '听写句子', 'FIB-L': '听力填空', HIW: '标错词',
-  'FIB-R': '阅读填空', 'FIB-RW': '读写填空', RP: '段落排序',
-};
-const answerTypeEnglishNames: Record<string, string> = {
-  DI: 'Describe Image', RS: 'Repeat Sentence', RA: 'Read Aloud', RL: 'Retell Lecture',
-  SGD: 'Summarize Group Discussion', RTS: 'Respond to a Situation', ASQ: 'Answer Short Question',
-  WE: 'Write Essay', SWT: 'Summarize Written Text', SST: 'Summarize Spoken Text',
-  WFD: 'Write from Dictation', 'FIB-L': 'Listening: Fill in the Blanks',
-  HIW: 'Highlight Incorrect Words', 'FIB-R': 'Reading: Fill in the Blanks',
-  'FIB-RW': 'Reading & Writing: Fill in the Blanks', RP: 'Reorder Paragraph',
-};
 const trackingModes: { value: TrackingMode; label: string }[] = [
   { value: 'count_only', label: '只记数量' },
   { value: 'itemized', label: '记录篇目' },
 ];
-const familiarityOptions: Familiarity[] = ['生', '半熟', '熟', '可默写'];
 const subItemStatusOptions: { value: SubItemStatus; label: string }[] = [
   { value: 'not_started', label: '未开始' },
   { value: 'doing', label: '进行中' },
@@ -150,7 +97,6 @@ interface RunningPomodoro {
 
 type ReviewPlanRow = ReviewPlan & { dueDate: string; overdue: boolean };
 type PracticeReportDetail = { kind: '主任务' | '复习' | ''; text: string; title?: string; dueDate?: string };
-const timerTypeLabels: Record<TimeLogType, string> = { task: '任务计时', review: '复习计时', mock: '模考计时' };
 const studyTimeTypeLabels: Record<StudyTimeType, string> = { main: '主任务', review: '复习', mock: '模考' };
 const pomodoroDurationOptions = [
   { seconds: 5, value: 5, unit: '秒测试' },
@@ -173,248 +119,6 @@ function pomodoroBreakDurationLabel(durationSeconds: PomodoroDurationSeconds) {
   return `${pomodoroBreakSeconds(durationSeconds) / 60} 分钟`;
 }
 
-function normalizeData(source?: Partial<StudyData>): StudyData {
-  const base = defaultData();
-  const settings = normalizeSettings({ ...base.settings, ...source?.settings });
-  const phases = normalizePhases(source?.phases ?? base.phases, settings);
-  const planId = phases[0]?.id || '';
-  const normalizedTasks = ((source?.tasks ?? base.tasks) as Array<Partial<Task>>).map((task) => ({ ...normalizeTask(task, planId), phaseId: planId }));
-  const planPhase: PhaseSchedule = {
-    ...phases[0],
-    startDate: settings.startDate,
-    endDate: settings.deadline,
-    days: daysBetweenInclusive(settings.startDate, settings.deadline),
-    totalWork: 0,
-  };
-  const isLegacyRoundSchedule = Number(source?.version || 0) < 6;
-  const tasks = normalizedTasks.map((task) => {
-    if (!task.roundModeEnabled || task.roundCleared) return task;
-    if (isLegacyRoundSchedule) return { ...task, roundStageEndDate: taskRoundStageEndDate(task, planPhase, todayIso()) };
-    if (!task.roundStageEndDate) return { ...task, roundStageEndDate: taskRoundPlanEndDate(task, planPhase, task.startDate || planPhase.startDate) };
-    return task;
-  });
-  const studyTimeEntries = normalizeStudyTimeEntries(source?.studyTimeEntries, source?.timeLogs ?? base.timeLogs);
-  const reviewPlans = normalizeReviewPlans(source?.reviewPlans ?? base.reviewPlans, tasks);
-  const reviewLogs = normalizeReviewLogs(source?.reviewLogs, reviewPlans, studyTimeEntries);
-  return repairRestartedRoundCycles({
-    ...base,
-    ...source,
-    version: base.version,
-    settings,
-    phases,
-    tasks,
-    dailyLogs: source?.dailyLogs ?? base.dailyLogs,
-    dailyTargets: source?.dailyTargets ?? base.dailyTargets,
-    dailyNotes: normalizeDailyNotes(source?.dailyNotes),
-    answerEntries: normalizeAnswerEntries(source?.answerEntries),
-    recallTemplates: {
-      WE: typeof source?.recallTemplates?.WE === 'string' ? source.recallTemplates.WE : '',
-      SST: typeof source?.recallTemplates?.SST === 'string' ? source.recallTemplates.SST : '',
-    },
-    recallEntryTemplates: Object.entries(source?.recallEntryTemplates && typeof source.recallEntryTemplates === 'object' && !Array.isArray(source.recallEntryTemplates) ? source.recallEntryTemplates : {})
-      .reduce<StudyData['recallEntryTemplates']>((templates, [key, value]) => {
-        if (typeof value === 'string' && value.trim()) templates[key] = value;
-        return templates;
-      }, {}),
-    reviewPlans,
-    reviewLogs,
-    skippedReviewRegistrations: normalizeSkippedReviewRegistrations(source?.skippedReviewRegistrations ?? base.skippedReviewRegistrations, tasks),
-    timeLogs: entriesToTimeLogs(studyTimeEntries),
-    studyTimeEntries,
-  });
-}
-
-function normalizePhases(source: unknown, settings: StudyData['settings']): Phase[] {
-  const raw = Array.isArray(source) ? source as Array<Phase & { kind?: string; mockCompleted?: boolean; isDraft?: boolean }> : [];
-  const studyPhases = raw.filter((phase) => phase.kind !== 'mock' && !phase.isDraft);
-  const primary = [...studyPhases].sort((a, b) => (a.order || 0) - (b.order || 0))[0];
-  const embeddedMocks = studyPhases.flatMap((phase) => normalizeMockExams(phase.mockExams));
-  const legacyMocks = raw
-    .filter((phase) => phase.kind === 'mock' && phase.startDate)
-    .map((mock) => ({ id: mock.id || crypto.randomUUID(), date: mock.startDate!, name: mock.name || '模考日', completed: Boolean(mock.mockCompleted) }));
-  const mockExams = normalizeMockExams([...embeddedMocks, ...legacyMocks]).filter((exam, index, exams) => exams.findIndex((item) => item.id === exam.id) === index);
-  return [{
-    id: primary?.id || crypto.randomUUID(),
-    name: '备考总计划',
-    order: 1,
-    startDate: settings.startDate,
-    endDate: settings.deadline,
-    mockExams,
-  }];
-}
-
-function normalizeMockExams(source: unknown): MockExam[] {
-  if (!Array.isArray(source)) return [];
-  return source
-    .map((exam) => {
-      const item = (exam || {}) as Partial<MockExam>;
-      return { id: item.id || crypto.randomUUID(), date: item.date || '', name: item.name?.trim() || '模考日', completed: Boolean(item.completed) };
-    })
-    .filter((exam) => Boolean(exam.date))
-    .sort((a, b) => a.date.localeCompare(b.date));
-}
-
-function normalizeSettings(settings: StudyData['settings']): StudyData['settings'] {
-  const fallback = defaultData().settings;
-  return {
-    startDate: settings.startDate || fallback.startDate,
-    deadline: settings.deadline || fallback.deadline,
-  };
-}
-
-function normalizeDailyNotes(source: unknown): StudyData['dailyNotes'] {
-  return Object.entries((source || {}) as Record<string, unknown>).reduce<StudyData['dailyNotes']>((acc, [date, value]) => {
-    const entries = Array.isArray(value)
-      ? value.map((entry) => normalizeDailyNoteEntry(entry, date))
-      : typeof value === 'string' && value.trim()
-        ? [normalizeDailyNoteEntry({ content: value, date }, date)]
-        : [];
-    const validEntries = entries.filter((entry) => entry.content.trim());
-    if (validEntries.length) {
-      acc[date] = validEntries.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    }
-    return acc;
-  }, {});
-}
-
-function normalizeDailyNoteEntry(source: unknown, fallbackDate: string): DailyNoteEntry {
-  const note = (source || {}) as Partial<DailyNoteEntry>;
-  const date = note.date || fallbackDate || todayIso();
-  const createdAt = note.createdAt || `${date}T${note.time || '09:00'}:00`;
-  const time = note.time || formatTime(createdAt);
-  const examTypes = normalizeNoteExamTypes(note.examTypes || (note.examType ? [note.examType] : []), Boolean(note.examType));
-  return {
-    id: note.id || crypto.randomUUID(),
-    date,
-    time,
-    examType: examTypes[0] || '综合',
-    examTypes,
-    content: note.content || '',
-    createdAt,
-    updatedAt: note.updatedAt,
-  };
-}
-
-function normalizeAnswerEntries(source: unknown): AnswerEntry[] {
-  if (!Array.isArray(source)) return [];
-  const entries = source
-    .map((entry) => {
-      const answer = (entry || {}) as Partial<AnswerEntry> & { platform?: unknown; questionNumber?: unknown };
-      const createdAt = answer.createdAt || new Date().toISOString();
-      const rawRefs = Array.isArray(answer.platformRefs)
-        ? answer.platformRefs
-        : [{ platform: answer.platform, questionNumber: answer.questionNumber }];
-      const platformRefs = rawRefs
-        .map((ref) => ({
-          platform: isPracticePlatform(ref?.platform) ? ref.platform : '多墨',
-          questionNumber: String(ref?.questionNumber || '').trim(),
-        }))
-        .filter((ref) => ref.questionNumber);
-      return {
-        id: answer.id || crypto.randomUUID(),
-        examType: answer.examType?.trim() || 'DI',
-        platformRefs,
-        title: answer.title?.trim() || '未命名答案',
-        question: typeof answer.question === 'string' ? answer.question.trim() : undefined,
-        answer: answer.answer || '',
-        ...(answer.examType?.trim() === 'DI' && typeof answer.imageVersion === 'string' ? { imageVersion: answer.imageVersion } : {}),
-        createdAt,
-        updatedAt: answer.updatedAt,
-        sortOrder: Number.isFinite(answer.sortOrder) ? Math.floor(answer.sortOrder as number) : undefined,
-      };
-    })
-    .filter((entry) => entry.answer.trim() || entry.platformRefs.length || entry.title !== '未命名答案');
-  const nextOrderByType = new Map<string, number>();
-  entries.forEach((entry) => {
-    if (typeof entry.sortOrder !== 'number') return;
-    nextOrderByType.set(entry.examType, Math.max(nextOrderByType.get(entry.examType) || 0, entry.sortOrder + 1));
-  });
-  return entries.map((entry) => {
-    if (typeof entry.sortOrder === 'number') return entry;
-    const nextOrder = nextOrderByType.get(entry.examType) || 0;
-    nextOrderByType.set(entry.examType, nextOrder + 1);
-    return { ...entry, sortOrder: nextOrder };
-  });
-}
-
-function fixedAnswerPlatformRefs(source: PlatformQuestionRef[] = []): PlatformQuestionRef[] {
-  return answerReferencePlatforms.map((platform) => ({
-    platform,
-    questionNumber: source.find((ref) => ref.platform === platform)?.questionNumber || '',
-  }));
-}
-
-function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Task {
-  const name = task.name ?? 'RS';
-  const trackingMode = isTrackingMode(task.trackingMode) ? task.trackingMode : inferTrackingMode(name);
-  const subItems = (task.subItems || []).map(normalizeSubItem);
-  const doneCount = subItems.filter((item) => item.status === 'done').length;
-  const target = Number(task.target ?? subItems.length ?? 0);
-  const roundModeEnabled = trackingMode === 'count_only' && Boolean(task.roundModeEnabled);
-  const repeatCount = trackingMode === 'count_only' && !roundModeEnabled
-    ? Math.max(1, Math.floor(Number(task.repeatCount ?? 1) || 1))
-    : 1;
-  const passTargets = repeatCount > 1 ? Array.from({ length: repeatCount }, (_, i) => {
-    const size = task.passTargets?.[i];
-    return size !== undefined && Number.isSafeInteger(size) && size > 0 ? size : target;
-  }) : undefined;
-  const totalTarget = passTargets?.reduce((sum, size) => sum + size, 0) ?? target;
-  const completed = trackingMode === 'itemized' && subItems.length > 0 ? doneCount : Number(task.completed ?? 0);
-  const pass = passTargets && passProgress({ passTargets, completed, target, repeatCount, awaitingNextPass: task.awaitingNextPass });
-  const roundStage = isTaskRoundStage(task.roundStage) ? task.roundStage : 1;
-  const roundPass = Math.max(1, Math.floor(Number(task.roundPass ?? 1)));
-  const roundHistory = normalizeTaskRoundHistory(task.roundHistory);
-  const roundTarget = roundModeEnabled ? Math.max(0, Math.floor(Number(task.roundTarget ?? target))) : 0;
-  const storedRoundCompleted = Math.max(0, Math.floor(Number(task.roundCompleted ?? 0)));
-  const previousRoundProgress = target > 0 && completed > 0
-    ? Math.max(0, Math.floor(completed)) % target || target
-    : 0;
-  const shouldRestoreInitialRoundProgress = roundModeEnabled
-    && roundStage === 1
-    && roundPass === 1
-    && roundHistory.length === 0
-    && storedRoundCompleted === 0
-    && previousRoundProgress > 0;
-  const roundCompleted = roundModeEnabled
-    ? Math.min(roundTarget, shouldRestoreInitialRoundProgress ? previousRoundProgress : storedRoundCompleted)
-    : 0;
-  const roundCleared = roundModeEnabled && Boolean(task.roundCleared);
-  return {
-    id: task.id || crypto.randomUUID(),
-    phaseId: task.phaseId || fallbackPhaseId,
-    planStatus: isTaskPlanStatus(task.planStatus) ? task.planStatus : 'active',
-    shelvedAt: task.shelvedAt || undefined,
-    name,
-    startDate: task.startDate || undefined,
-    endDate: task.endDate || undefined,
-    manualDailyAmount: parseDailyAmount(task.manualDailyAmount),
-    platform: isPracticePlatform(task.platform) ? task.platform : '多墨',
-    frequencyType: isFrequencyType(task.frequencyType) ? task.frequencyType : inferFrequencyType(name),
-    trackingMode,
-    reviewEnabled: Boolean(task.reviewEnabled),
-    subItems,
-    target: pass?.size ?? target,
-    passTargets,
-    awaitingNextPass: pass?.pending,
-    repeatCount,
-    completed: Math.max(0, completed),
-    progressCycle: Math.max(0, Math.floor(Number(task.progressCycle || 0))),
-    completionArchived: roundModeEnabled
-      ? roundCleared ? task.completionArchived !== false : true
-      : totalTarget > 0 && completed >= totalTarget ? task.completionArchived !== false : true,
-    roundModeEnabled,
-    roundCycle: Math.max(1, Math.floor(Number(task.roundCycle ?? 1))),
-    roundStage,
-    roundPass,
-    roundTarget,
-    roundCompleted,
-    roundStageEndDate: roundModeEnabled && task.roundStageEndDate ? task.roundStageEndDate : undefined,
-    roundPracticeTotal: Math.max(0, Math.floor(Number(task.roundPracticeTotal ?? (roundModeEnabled ? completed : 0)))),
-    roundCleared,
-    roundHistory,
-  };
-}
-
 function taskSummaryTarget(task: Task) {
   return task.roundModeEnabled ? taskTotalTarget(task) : taskCoverageTarget(task);
 }
@@ -431,204 +135,6 @@ function taskSummaryRemaining(task: Task) {
     : Math.max(0, taskSummaryTarget(task) - taskSummaryCompleted(task));
 }
 
-function normalizeTaskRoundHistory(source: unknown): TaskRoundHistoryEntry[] {
-  if (!Array.isArray(source)) return [];
-  return source.map((entry) => {
-    const item = (entry || {}) as Partial<TaskRoundHistoryEntry>;
-    const target = Math.max(0, Math.floor(Number(item.target || 0)));
-    const remainingMarked = item.remainingMarked === undefined ? undefined : Math.max(0, Math.floor(Number(item.remainingMarked || 0)));
-    return {
-      id: item.id || crypto.randomUUID(),
-      cycle: Math.max(1, Math.floor(Number(item.cycle || 1))),
-      stage: isTaskRoundStage(item.stage) ? item.stage : 1,
-      pass: Math.max(1, Math.floor(Number(item.pass || 1))),
-      target,
-      completed: Math.min(target, Math.max(0, Math.floor(Number(item.completed || 0)))),
-      remainingMarked,
-      completedAt: item.completedAt || new Date().toISOString(),
-    };
-  });
-}
-
-function normalizeReviewPlans(source: Partial<StudyData['reviewPlans']>, tasks: Task[]): StudyData['reviewPlans'] {
-  return Object.entries(source || {}).reduce<StudyData['reviewPlans']>((acc, [date, plans]) => {
-    const normalized = (plans || []).map((plan) => normalizeReviewPlan(plan, tasks)).filter((plan) => plan.target > 0 || plan.completed > 0 || (plan.subItemIds?.length || 0) > 0);
-    if (normalized.length) acc[date] = normalized;
-    return acc;
-  }, {});
-}
-
-function normalizeReviewPlan(plan: Partial<ReviewPlan>, tasks: Task[]): ReviewPlan {
-  const task = tasks.find((item) => item.id === plan.taskId);
-  const validSubItemIds = new Set(task?.subItems.map((item) => item.id) || []);
-  const subItemIds = [...new Set(plan.subItemIds || [])].filter((id) => validSubItemIds.has(id));
-  const completedSubItemIds = [...new Set(plan.completedSubItemIds || [])].filter((id) => subItemIds.includes(id));
-  const target = subItemIds.length > 0 ? subItemIds.length : Math.max(0, Number(plan.target ?? 0));
-  const completed = subItemIds.length > 0 ? completedSubItemIds.length : Math.max(0, Number(plan.completed ?? 0));
-  return {
-    id: plan.id || crypto.randomUUID(),
-    taskId: plan.taskId || task?.id || '',
-    taskName: plan.taskName || task?.name || '复习任务',
-    sourceDate: plan.sourceDate || todayIso(),
-    target,
-    completed,
-    subItemIds,
-    completedSubItemIds,
-  };
-}
-
-function normalizeReviewLogs(source: Partial<StudyData['reviewLogs']> | undefined, reviewPlans: StudyData['reviewPlans'], timeEntries: StudyTimeEntry[]): StudyData['reviewLogs'] {
-  if (source === undefined) return legacyReviewLogs(reviewPlans, timeEntries);
-  return Object.entries(source || {}).reduce<StudyData['reviewLogs']>((acc, [date, logs]) => {
-    const normalized = (logs || []).map((log) => normalizeReviewLog(log, date)).filter((log) => log.amount > 0);
-    if (normalized.length) acc[date] = normalized;
-    return acc;
-  }, {});
-}
-
-function normalizeReviewLog(log: Partial<ReviewLogEntry>, date: string): ReviewLogEntry {
-  return {
-    id: log.id || crypto.randomUUID(),
-    reviewPlanId: log.reviewPlanId || '',
-    taskId: log.taskId || '',
-    taskName: log.taskName || '复习任务',
-    amount: Math.max(0, Math.floor(Number(log.amount || 0))),
-    subItemId: log.subItemId || undefined,
-    subItemTitle: log.subItemTitle || undefined,
-    createdAt: log.createdAt || `${date}T12:00:00`,
-  };
-}
-
-function legacyReviewLogs(reviewPlans: StudyData['reviewPlans'], timeEntries: StudyTimeEntry[]): StudyData['reviewLogs'] {
-  const latestActivityByPlan = timeEntries.reduce<Record<string, StudyTimeEntry>>((acc, entry) => {
-    if (entry.timeType !== 'review' || !entry.reviewPlanId) return acc;
-    const current = acc[entry.reviewPlanId];
-    if (!current || entry.createdAt > current.createdAt) acc[entry.reviewPlanId] = entry;
-    return acc;
-  }, {});
-
-  return Object.entries(reviewPlans).reduce<StudyData['reviewLogs']>((acc, [dueDate, plans]) => {
-    (plans || []).forEach((plan) => {
-      const amount = Math.max(0, Math.floor(plan.completed));
-      if (amount <= 0) return;
-      const activity = latestActivityByPlan[plan.id];
-      const date = activity?.date && activity.date > dueDate ? activity.date : dueDate;
-      acc[date] = [...(acc[date] || []), {
-        id: crypto.randomUUID(),
-        reviewPlanId: plan.id,
-        taskId: plan.taskId,
-        taskName: plan.taskName,
-        amount,
-        createdAt: activity?.createdAt || `${date}T12:00:00`,
-      }];
-    });
-    return acc;
-  }, {});
-}
-
-function normalizeSkippedReviewRegistrations(source: Partial<StudyData['skippedReviewRegistrations']>, tasks: Task[]): StudyData['skippedReviewRegistrations'] {
-  const taskIds = new Set(tasks.map((task) => task.id));
-  return Object.entries(source || {}).reduce<StudyData['skippedReviewRegistrations']>((acc, [date, ids]) => {
-    const uniqueIds = [...new Set(ids || [])].filter((id) => taskIds.has(id));
-    if (uniqueIds.length) acc[date] = uniqueIds;
-    return acc;
-  }, {});
-}
-
-function normalizeTimeLogs(source: Partial<StudyData['timeLogs']>): StudyData['timeLogs'] {
-  return Object.entries(source || {}).reduce<StudyData['timeLogs']>((acc, [date, logs]) => {
-    const normalized = (logs || []).map((log) => normalizeTimeLog(log, date)).filter((log) => log.durationSeconds > 0);
-    if (normalized.length) acc[date] = normalized;
-    return acc;
-  }, {});
-}
-
-function normalizeTimeLog(log: Partial<TimeLogEntry>, fallbackDate: string): TimeLogEntry {
-  const type: TimeLogType = log.type === 'review' ? 'review' : 'task';
-  return {
-    id: log.id || crypto.randomUUID(),
-    date: log.date || fallbackDate,
-    type,
-    taskId: log.taskId || '',
-    reviewPlanId: log.reviewPlanId || '',
-    name: log.name || (type === 'review' ? '复习计时' : '任务计时'),
-    durationSeconds: Math.max(0, Math.floor(Number(log.durationSeconds || 0))),
-    createdAt: log.createdAt || new Date().toISOString(),
-  };
-}
-
-function normalizeStudyTimeEntries(source: Partial<StudyTimeEntry>[] | undefined, legacy: Partial<StudyData['timeLogs']>): StudyTimeEntry[] {
-  const entries = Array.isArray(source) && source.length > 0
-    ? source.map((entry) => normalizeStudyTimeEntry(entry, entry.date || todayIso()))
-    : Object.entries(legacy || {}).flatMap(([date, logs]) => (logs || []).map((log) => normalizeStudyTimeEntry(log, date)));
-  return entries
-    .filter((entry) => entry.durationSeconds > 0)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-}
-
-function normalizeStudyTimeEntry(entry: Partial<StudyTimeEntry> & Partial<TimeLogEntry>, fallbackDate: string): StudyTimeEntry {
-  const timeType: StudyTimeType = entry.timeType === 'mock' || entry.type === 'mock' ? 'mock'
-    : entry.timeType === 'review' || entry.type === 'review' ? 'review' : 'main';
-  const taskName = entry.taskName || entry.name || timerTypeLabels[timeType === 'main' ? 'task' : timeType];
-  const source: StudyTimeSource = entry.source === 'manual' ? 'manual' : 'timer';
-  const createdAt = entry.createdAt || new Date().toISOString();
-  const durationSeconds = Math.max(0, Math.floor(Number(entry.durationSeconds || 0)));
-  const endAt = entry.endAt || createdAt;
-  const startAt = entry.startAt || inferStartAt(endAt, durationSeconds);
-  return {
-    id: entry.id || crypto.randomUUID(),
-    date: entry.date || fallbackDate,
-    taskId: entry.taskId || '',
-    reviewPlanId: entry.reviewPlanId || '',
-    ...(timeType === 'mock' && entry.mockExamId ? { mockExamId: entry.mockExamId } : {}),
-    taskName,
-    examType: timeType === 'mock' ? '模考' : (entry.examType || examTypeFromName(taskName)).toUpperCase(),
-    durationSeconds,
-    timeType,
-    source,
-    note: entry.note || '',
-    startAt,
-    endAt,
-    createdAt,
-  };
-}
-
-function entriesToTimeLogs(entries: StudyTimeEntry[]): StudyData['timeLogs'] {
-  return entries.reduce<StudyData['timeLogs']>((acc, entry) => {
-    const log: TimeLogEntry = {
-      id: entry.id,
-      date: entry.date,
-      type: entry.timeType === 'main' ? 'task' : entry.timeType,
-      taskId: entry.taskId || '',
-      reviewPlanId: entry.reviewPlanId || '',
-      ...(entry.mockExamId ? { mockExamId: entry.mockExamId } : {}),
-      name: entry.taskName,
-      durationSeconds: entry.durationSeconds,
-      startAt: entry.startAt,
-      endAt: entry.endAt,
-      createdAt: entry.createdAt,
-    };
-    acc[entry.date] = [...(acc[entry.date] || []), log];
-    return acc;
-  }, {});
-}
-
-function normalizeSubItem(item: Partial<SubItem>): SubItem {
-  return {
-    id: item.id || crypto.randomUUID(),
-    title: item.title ?? '新篇目',
-    status: isSubItemStatus(item.status) ? item.status : 'not_started',
-    familiarity: isFamiliarity(item.familiarity) ? item.familiarity : '生',
-    round: Number(item.round ?? 0),
-    completedDate: item.completedDate || '',
-    note: item.note || '',
-  };
-}
-
-function isPracticePlatform(value: unknown): value is PracticePlatform {
-  return practicePlatforms.includes(value as PracticePlatform);
-}
-
 function answerPlatformTagClass(platform: PracticePlatform) {
   return {
     '多墨': 'is-duomo',
@@ -636,42 +142,6 @@ function answerPlatformTagClass(platform: PracticePlatform) {
     '萤火虫': 'is-yinghuochong',
     '影子三千': 'is-yingzi',
   }[platform];
-}
-
-function isFrequencyType(value: unknown): value is FrequencyType {
-  return frequencyTypes.includes(value as FrequencyType);
-}
-
-function isTrackingMode(value: unknown): value is TrackingMode {
-  return value === 'count_only' || value === 'itemized';
-}
-
-function isTaskPlanStatus(value: unknown): value is TaskPlanStatus {
-  return value === 'active' || value === 'shelved';
-}
-
-function isTaskRoundStage(value: unknown): value is TaskRoundStage {
-  return value === 1 || value === 2 || value === 3 || value === 4;
-}
-
-function isSubItemStatus(value: unknown): value is SubItemStatus {
-  return value === 'not_started' || value === 'doing' || value === 'done';
-}
-
-function isFamiliarity(value: unknown): value is Familiarity {
-  return familiarityOptions.includes(value as Familiarity);
-}
-
-function inferFrequencyType(name: string): FrequencyType {
-  if (name.includes('句乐部')) return '句乐部';
-  if (name.includes('非超高频')) return '非超高频';
-  if (name.includes('超高频')) return '超高频';
-  return '全题库';
-}
-
-function inferTrackingMode(name: string): TrackingMode {
-  const prefix = taskInitials(name);
-  return prefix === 'WE' || prefix === 'SWT' || prefix === 'SST' || prefix === 'RL' ? 'itemized' : 'count_only';
 }
 
 function readStoredPassword() {
@@ -802,49 +272,8 @@ const practiceReportDate = ref(todayIso());
 const selectedTimePointDate = ref('');
 const showAllTaskProgress = ref(false);
 const showAllTimeEntries = ref(false);
-const selectedNoteDate = ref(todayIso());
-const noteDraft = ref('');
-const selectedNoteExamTypes = ref<string[]>([]);
-const editingNoteId = ref('');
-const noteEditorRef = ref<HTMLDivElement | null>(null);
-const answerExamType = ref('DI');
-const answerPlatformRefs = ref<PlatformQuestionRef[]>(fixedAnswerPlatformRefs());
-const answerTitle = ref('');
-const answerQuestion = ref('');
-const answerContent = ref('');
-const editingAnswerId = ref('');
-const editingDiAnswer = ref<AnswerEntry>();
-const answerImageDraft = ref<string | null>();
-const answerImageVersion = computed(() => answerImageDraft.value === undefined ? editingDiAnswer.value?.imageVersion : undefined);
-const diImageFile = ref<HTMLInputElement | null>(null);
-const answerImageBusy = ref(false);
-const answerImageError = ref('');
 const answerEditorSaving = ref(false);
-const answerEditorError = ref('');
-let answerDraftId = '';
-let answerImageJob = 0;
-const selectedAnswerType = ref('');
-const answerEditorOpen = ref(false);
-const answerTitleInput = ref<HTMLInputElement | null>(null);
-const rtsImportOpen = ref(false);
-const rtsImportText = ref('');
-const rtsImportPreviewed = ref(false);
-const rtsImportError = ref('');
-const rtsImportNotice = ref('');
 const rtsImportSaving = ref(false);
-const rtsImportInput = ref<HTMLTextAreaElement | null>(null);
-const rtsImportButton = ref<HTMLButtonElement | null>(null);
-const rtsImportRows = computed(() => rtsImportPreviewed.value
-  ? previewRtsAnswerImport(rtsImportText.value, answerReferencePlatforms, data.value.answerEntries)
-  : []);
-const validRtsImportRows = computed(() => rtsImportRows.value.filter((row) => !row.errors.length));
-const answerSearch = ref('');
-const answerPlatformFilter = ref<'全部' | PracticePlatform>('全部');
-const answerManualSortMode = ref(false);
-const answerBulkMode = ref(false);
-const selectedAnswerIds = ref<string[]>([]);
-const draggingAnswerId = ref('');
-const isExportingAnswersPdf = ref(false);
 const importTaskId = ref('');
 const importText = ref('');
 const dailyAmountDialog = ref<HTMLDialogElement | null>(null);
@@ -950,7 +379,6 @@ const nowMs = ref(Date.now());
 const currentDate = computed(() => { nowMs.value; return todayIso(); });
 watch(tab, (value) => {
   if (value !== 'recall') recallReviewTarget.value = null;
-  if (value !== 'answers') returnToAnswerTypes();
 });
 const reviewCalendarTask = computed(() => data.value.tasks.find((task) => task.id === reviewCalendarTaskId.value));
 const reviewCalendarDays = computed(() => {
@@ -1154,42 +582,6 @@ const syncStatusDetail = computed(() => {
   if (cloudLoadError.value) return '连接恢复后请重新读取云端数据';
   if (lastCloudSyncMessage.value) return lastCloudSyncMessage.value;
   return lastCloudSyncedAt.value ? new Date(lastCloudSyncedAt.value).toLocaleString('zh-CN', { hour12: false }) : '尚未同步';
-});
-const noteRows = computed(() => Object.entries(data.value.dailyNotes || {})
-  .flatMap(([date, notes]) => (notes || []).map((note) => ({ ...note, date: note.date || date })))
-  .filter((note) => !isNoteContentEmpty(note.content))
-  .sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
-function compareAnswerOrder(a: AnswerEntry, b: AnswerEntry) {
-  const aOrder = a.sortOrder ?? Number.MAX_SAFE_INTEGER;
-  const bOrder = b.sortOrder ?? Number.MAX_SAFE_INTEGER;
-  return aOrder - bOrder || b.createdAt.localeCompare(a.createdAt);
-}
-
-const answerRows = computed(() => {
-  const keyword = answerSearch.value.trim().toLocaleLowerCase();
-  const rows = [...(data.value.answerEntries || [])]
-    .filter((entry) => entry.examType === selectedAnswerType.value)
-    .filter((entry) => answerPlatformFilter.value === '全部' || entry.platformRefs.some((ref) => ref.platform === answerPlatformFilter.value))
-    .filter((entry) => !keyword || [...entry.platformRefs.map((ref) => ref.questionNumber), entry.title, entry.question || '', entry.answer].some((value) => value.toLocaleLowerCase().includes(keyword)));
-  return rows.sort(compareAnswerOrder);
-});
-const answerExamTypeOptions = computed(() => [...new Set(['DI', 'RS', ...examTypeOptions, ...data.value.answerEntries.map((entry) => entry.examType)])]);
-const answerTypeGroupsWithExtras = computed(() => {
-  const grouped = new Set(answerTypeGroups.flatMap((group) => group.types));
-  const extras = answerExamTypeOptions.value.filter((type) => !grouped.has(type));
-  return extras.length ? [...answerTypeGroups, { name: '其他', color: '#7D63C8', types: extras }] : answerTypeGroups;
-});
-const answerCountsByType = computed(() => data.value.answerEntries.reduce<Record<string, number>>((counts, entry) => {
-  counts[entry.examType] = (counts[entry.examType] || 0) + 1;
-  return counts;
-}, {}));
-const selectedAnswerCount = computed(() => answerCountsByType.value[selectedAnswerType.value] || 0);
-const exportAnswerRows = computed(() => {
-  const rows = [...data.value.answerEntries].filter((entry) => entry.examType === selectedAnswerType.value);
-  return rows.sort(compareAnswerOrder);
-});
-watch([answerSearch, answerPlatformFilter], () => {
-  if (answerBulkMode.value) selectedAnswerIds.value = [];
 });
 const todayDynamicTargetByTask = computed(() => buildTodayTargetSnapshot());
 const todayFrozenTargetByTask = computed(() => data.value.dailyTargets?.[currentDate.value] || {});
@@ -3615,12 +3007,6 @@ function deleteTimeLog(date: string, id: string) {
   saveLocal({ ...data.value, studyTimeEntries, timeLogs: entriesToTimeLogs(studyTimeEntries) });
 }
 
-function inferStartAt(endAt: string, durationSeconds: number) {
-  const endMs = new Date(endAt).getTime();
-  if (!Number.isFinite(endMs)) return endAt;
-  return new Date(endMs - Math.max(0, durationSeconds) * 1000).toISOString();
-}
-
 function timerEndAtIso() {
   return new Date(nowMs.value).toISOString();
 }
@@ -5075,451 +4461,26 @@ function historicalDoneGroups(task: Task) {
     .map(([date, items]) => ({ date, items }));
 }
 
-function formatTime(value: string | Date) {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return '09:00';
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-}
-
-function normalizeNoteExamTypes(types: unknown, fallbackToGeneral = false) {
-  const source = Array.isArray(types) ? types : [];
-  const allowed = new Set(noteExamTypeOptions);
-  const normalized = [...new Set(source.map((type) => String(type || '').trim()).filter(Boolean))]
-    .filter((type) => allowed.has(type));
-  return normalized.length ? normalized : fallbackToGeneral ? ['综合'] : [];
-}
-
-function noteExamTypes(note: DailyNoteEntry) {
-  return normalizeNoteExamTypes(note.examTypes || [note.examType], Boolean(note.examType));
-}
-
-function toggleNoteExamType(type: string) {
-  const current = new Set(selectedNoteExamTypes.value);
-  if (current.has(type)) current.delete(type);
-  else current.add(type);
-  selectedNoteExamTypes.value = normalizeNoteExamTypes([...current]);
-}
-
-function noteTypeStyle(type: string) {
-  const index = Math.max(0, noteExamTypeOptions.indexOf(type));
-  const background = type === '综合' ? '#8b6df6' : taskTypeColor(type, index);
-  return { color: '#fff', background, borderColor: background };
-}
-
-function escapeHtml(value: string) {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function renderInlineMarkdown(value: string) {
-  return escapeHtml(value)
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*([^*]+)\*/g, '<em>$1</em>');
-}
-
-function renderNoteMarkdown(value: string) {
-  const lines = value.split(/\r?\n/);
-  const html: string[] = [];
-  let inList = false;
-  for (const line of lines) {
-    const listMatch = line.match(/^\s*[-*]\s+(.+)$/);
-    if (listMatch) {
-      if (!inList) {
-        html.push('<ul>');
-        inList = true;
-      }
-      html.push(`<li>${renderInlineMarkdown(listMatch[1])}</li>`);
-      continue;
-    }
-    if (inList) {
-      html.push('</ul>');
-      inList = false;
-    }
-    html.push(line.trim() ? `<p>${renderInlineMarkdown(line)}</p>` : '<br>');
-  }
-  if (inList) html.push('</ul>');
-  return html.join('');
-}
-
-function isHtmlNote(value: string) {
-  return /<\/?[a-z][\s\S]*>/i.test(value);
-}
-
-function sanitizeNoteHtml(value: string) {
-  if (typeof document === 'undefined') return escapeHtml(value);
-  const template = document.createElement('template');
-  template.innerHTML = value;
-  const allowedTags = new Set(['B', 'STRONG', 'I', 'EM', 'UL', 'OL', 'LI', 'P', 'DIV', 'BR', 'CODE']);
-  const cleanNode = (node: Node) => {
-    [...node.childNodes].forEach((child) => {
-      if (child.nodeType === Node.ELEMENT_NODE) {
-        const element = child as HTMLElement;
-        if (!allowedTags.has(element.tagName)) {
-          if (element.tagName === 'SCRIPT' || element.tagName === 'STYLE') {
-            element.remove();
-            return;
-          }
-          cleanNode(element);
-          element.replaceWith(...Array.from(element.childNodes));
-          return;
-        }
-        [...element.attributes].forEach((attr) => element.removeAttribute(attr.name));
-        cleanNode(element);
-      } else if (child.nodeType !== Node.TEXT_NODE) {
-        child.remove();
-      }
-    });
-  };
-  cleanNode(template.content);
-  return template.innerHTML;
-}
-
-function renderNoteContent(value: string) {
-  return isHtmlNote(value) ? sanitizeNoteHtml(value) : renderNoteMarkdown(value);
-}
-
-function noteTextContent(value: string) {
-  if (typeof document === 'undefined') return value.replace(/<[^>]+>/g, '').trim();
-  const container = document.createElement('div');
-  container.innerHTML = renderNoteContent(value);
-  return (container.textContent || '').replace(/\u00a0/g, ' ').trim();
-}
-
-function isNoteContentEmpty(value: string) {
-  return !noteTextContent(value);
-}
-
-function setNoteEditorHtml(value: string) {
-  const editor = noteEditorRef.value;
-  if (!editor) return;
-  editor.innerHTML = value ? renderNoteContent(value) : '';
-  noteDraft.value = sanitizeNoteHtml(editor.innerHTML).trim();
-}
-
-function syncNoteDraftFromEditor() {
-  const editor = noteEditorRef.value;
-  if (!editor) return;
-  noteDraft.value = sanitizeNoteHtml(editor.innerHTML).trim();
-}
-
-function ensureEditorFocus() {
-  noteEditorRef.value?.focus();
-}
-
-function editorSelectionRange() {
-  const editor = noteEditorRef.value;
-  const selection = window.getSelection();
-  if (!editor || !selection || selection.rangeCount === 0) return null;
-  const range = selection.getRangeAt(0);
-  return editor.contains(range.commonAncestorContainer) ? range : null;
-}
-
-function formatNote(command: 'bold' | 'italic' | 'insertUnorderedList') {
-  ensureEditorFocus();
-  document.execCommand(command, false);
-  syncNoteDraftFromEditor();
-}
-
-function formatInlineCode() {
-  const editor = noteEditorRef.value;
-  if (!editor) return;
-  ensureEditorFocus();
-  const selection = window.getSelection();
-  if (!selection || selection.rangeCount === 0) return;
-  const range = selection.getRangeAt(0);
-  if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return;
-  const selectedText = selection.toString() || '文本';
-  const code = document.createElement('code');
-  code.textContent = selectedText;
-  range.deleteContents();
-  range.insertNode(code);
-  placeCursorAfterElement(code);
-  syncNoteDraftFromEditor();
-}
-
-function closestNoteElement(node: Node | null, tagName: string) {
-  const editor = noteEditorRef.value;
-  let current = node?.nodeType === Node.TEXT_NODE ? node.parentElement : node as Element | null;
-  while (current && current !== editor) {
-    if (current.tagName === tagName) return current;
-    current = current.parentElement;
-  }
-  return null;
-}
-
-function placeCursorAfterElement(element: Element) {
-  const range = document.createRange();
-  const selection = window.getSelection();
-  range.setStartAfter(element);
-  range.collapse(true);
-  selection?.removeAllRanges();
-  selection?.addRange(range);
-}
-
-function clearInlineFormattingAfterBreak() {
-  const range = editorSelectionRange();
-  if (!range) return;
-  if (document.queryCommandState('bold')) document.execCommand('bold', false);
-  if (document.queryCommandState('italic')) document.execCommand('italic', false);
-  const code = closestNoteElement(range.startContainer, 'CODE');
-  if (code) placeCursorAfterElement(code);
-  syncNoteDraftFromEditor();
-}
-
-function handleNoteKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Enter' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
-  window.setTimeout(clearInlineFormattingAfterBreak, 0);
-}
-
-function handleNotePaste(event: ClipboardEvent) {
-  event.preventDefault();
-  const text = event.clipboardData?.getData('text/plain') || '';
-  document.execCommand('insertText', false, text);
-  syncNoteDraftFromEditor();
-}
-
-function selectNoteDate(date: string) {
-  selectedNoteDate.value = date;
-  editingNoteId.value = '';
-}
-
-function saveDailyNote() {
-  syncNoteDraftFromEditor();
-  const content = sanitizeNoteHtml(noteDraft.value).trim();
-  if (isNoteContentEmpty(content)) return;
-  const dailyNotes = { ...(data.value.dailyNotes || {}) };
-  const existingNotes = dailyNotes[selectedNoteDate.value] || [];
-  const now = new Date();
-  if (editingNoteId.value) {
-    let updatedNote: DailyNoteEntry | undefined;
-    for (const [date, notes] of Object.entries(dailyNotes)) {
-      const match = notes.find((note) => note.id === editingNoteId.value);
-      if (!match) continue;
-      updatedNote = {
-        ...match,
-        date: selectedNoteDate.value,
-        examType: selectedNoteExamTypes.value[0] || '综合',
-        examTypes: normalizeNoteExamTypes(selectedNoteExamTypes.value),
-        content,
-        updatedAt: now.toISOString(),
-      };
-      dailyNotes[date] = notes.filter((note) => note.id !== editingNoteId.value);
-      if (!dailyNotes[date].length) delete dailyNotes[date];
-      break;
-    }
-    if (updatedNote) {
-      dailyNotes[selectedNoteDate.value] = [updatedNote, ...(dailyNotes[selectedNoteDate.value] || [])];
-    }
-  } else {
-    const entry: DailyNoteEntry = {
-      id: crypto.randomUUID(),
-      date: selectedNoteDate.value,
-      time: formatTime(now.toISOString()),
-      examType: selectedNoteExamTypes.value[0] || '综合',
-      examTypes: normalizeNoteExamTypes(selectedNoteExamTypes.value),
-      content,
-      createdAt: now.toISOString(),
-    };
-    dailyNotes[selectedNoteDate.value] = [entry, ...existingNotes];
-  }
-  dailyNotes[selectedNoteDate.value] = (dailyNotes[selectedNoteDate.value] || []).filter((note) => !isNoteContentEmpty(note.content));
-  if (!dailyNotes[selectedNoteDate.value].length) delete dailyNotes[selectedNoteDate.value];
-  saveLocal({ ...data.value, dailyNotes });
-  resetNoteDraft();
-}
-
-function editDailyNote(note: DailyNoteEntry) {
-  selectedNoteDate.value = note.date;
-  selectedNoteExamTypes.value = noteExamTypes(note);
-  noteDraft.value = note.content;
-  editingNoteId.value = note.id;
-  nextTick(() => {
-    setNoteEditorHtml(note.content);
-    noteEditorRef.value?.focus();
-  });
-}
-
-function resetNoteDraft() {
-  noteDraft.value = '';
-  selectedNoteExamTypes.value = [];
-  editingNoteId.value = '';
-  nextTick(() => setNoteEditorHtml(''));
-}
-
-function resetAnswerDraft(preserveExamType = false) {
-  if (!preserveExamType) answerExamType.value = 'DI';
-  answerPlatformRefs.value = fixedAnswerPlatformRefs();
-  answerTitle.value = '';
-  answerQuestion.value = '';
-  answerContent.value = '';
-  editingAnswerId.value = '';
-  editingDiAnswer.value = undefined;
-  answerDraftId = '';
-  answerImageDraft.value = undefined;
-  answerImageJob += 1;
-  answerImageBusy.value = false;
-  answerImageError.value = '';
-  answerEditorError.value = '';
-}
-
-function answerTypeStyle(type: string) {
-  return { '--answer-accent': taskTypeColor(type, answerExamTypeOptions.value.indexOf(type)) };
-}
-
-function selectAnswerType(type: string) {
-  selectedAnswerType.value = type;
-  answerExamType.value = type;
-  answerSearch.value = '';
-  answerPlatformFilter.value = '全部';
-  answerManualSortMode.value = false;
-  answerBulkMode.value = false;
-  selectedAnswerIds.value = [];
-  draggingAnswerId.value = '';
-  answerEditorOpen.value = false;
-  resetAnswerDraft(true);
-}
-
-function returnToAnswerTypes() {
-  selectedAnswerType.value = '';
-  answerEditorOpen.value = false;
-  answerManualSortMode.value = false;
-  answerBulkMode.value = false;
-  selectedAnswerIds.value = [];
-  draggingAnswerId.value = '';
-  resetAnswerDraft();
-}
-
-function openAnswerEditor() {
-  if (!selectedAnswerType.value) return;
-  resetAnswerDraft(true);
-  answerExamType.value = selectedAnswerType.value;
-  answerEditorOpen.value = true;
-  nextTick(() => answerTitleInput.value?.focus());
-}
-
-function closeAnswerEditor() {
-  if (answerEditorSaving.value) return;
-  answerEditorOpen.value = false;
-  resetAnswerDraft(true);
-}
-
 function canSaveDiAnswer() {
-  return IS_LOCAL_DEV || (navigator.onLine && appPassword.value && hasCheckedCloudBaseline.value
-    && cloudBaseline && cloudLoadedDate === todayIso() && !isCloudLoading.value && !recoveryDraftAvailable.value);
+  return IS_LOCAL_DEV || (navigator.onLine && Boolean(appPassword.value) && hasCheckedCloudBaseline.value
+    && Boolean(cloudBaseline) && cloudLoadedDate === todayIso() && !isCloudLoading.value && !recoveryDraftAvailable.value);
 }
 
-async function setAnswerImage(file: File) {
-  if (answerEditorSaving.value || !canSaveDiAnswer()) return;
-  const job = ++answerImageJob;
-  answerImageError.value = '';
-  answerImageBusy.value = true;
-  try {
-    const image = await prepareDiAnswerImage(file);
-    if (job === answerImageJob && canSaveDiAnswer()) answerImageDraft.value = image;
-  } catch (error) {
-    if (job === answerImageJob) {
-      answerImageError.value = error instanceof Error && !(error instanceof DOMException)
-        ? error.message : '无法打开这张图片，请换一张图片试试。';
-    }
-  } finally {
-    if (job === answerImageJob) answerImageBusy.value = false;
-  }
+function isRtsImportBusy() {
+  return timerSaving.value || (!IS_LOCAL_DEV && Boolean(isDirty.value || activeCloudSave));
 }
 
-function pasteAnswerImage(event: ClipboardEvent) {
-  if (answerExamType.value !== 'DI') return;
-  const files = Array.from(event.clipboardData?.items || [])
-    .filter((item) => item.kind === 'file' && item.type.startsWith('image/'));
-  if (!files.length) {
-    if (event.target instanceof Element && event.target.closest('.di-image-field')) {
-      answerImageError.value = '剪贴板里没有图片。请复制图片、粘贴截图，或选择本地文件。';
-    }
-    return;
-  }
-  event.preventDefault();
-  if (files.length > 1) {
-    answerImageError.value = '一条 DI 答案只能添加一张图片，请复制单张图片。';
-    return;
-  }
-  const file = files[0].getAsFile();
-  if (file) void setAnswerImage(file);
-}
-
-function pickAnswerImage(event: Event) {
-  const input = event.currentTarget as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = '';
-  if (file) void setAnswerImage(file);
-}
-
-function removeAnswerImage() {
-  if (answerEditorSaving.value || !canSaveDiAnswer()) return;
-  answerImageDraft.value = null;
-  answerImageError.value = '';
-}
-
-function nextAnswerSortOrder(examType: string) {
-  const orders = data.value.answerEntries
-    .filter((entry) => entry.examType === examType && typeof entry.sortOrder === 'number')
-    .map((entry) => entry.sortOrder as number);
-  return orders.length ? Math.min(...orders) - 1 : -1;
-}
-
-function openRtsImport() {
-  rtsImportText.value = '';
-  rtsImportPreviewed.value = false;
-  rtsImportError.value = '';
-  rtsImportNotice.value = '';
-  rtsImportOpen.value = true;
-  nextTick(() => rtsImportInput.value?.focus());
-}
-
-function closeRtsImport() {
-  if (rtsImportSaving.value) return;
-  rtsImportOpen.value = false;
-  nextTick(() => rtsImportButton.value?.focus());
-}
-
-function showRtsImportPreview() {
-  rtsImportPreviewed.value = true;
-  rtsImportError.value = rtsImportRows.value.length ? '' : '请输入至少一条 RTS 答案。';
-}
-
-async function saveRtsImport() {
-  if (selectedAnswerType.value !== 'RTS' || !rtsImportOpen.value || rtsImportSaving.value || !validRtsImportRows.value.length) return;
-  rtsImportError.value = '';
-  if (timerSaving.value || (!IS_LOCAL_DEV && (isDirty.value || activeCloudSave))) {
-    rtsImportError.value = '请等当前进度保存完成后再导入。';
-    return;
-  }
-  if (!IS_LOCAL_DEV && (!navigator.onLine || !appPassword.value || !hasCheckedCloudBaseline.value
-    || !cloudBaseline || cloudLoadedDate !== todayIso() || isCloudLoading.value || recoveryDraftAvailable.value)) {
+async function saveRtsImportToCloud(
+  answers: Pick<AnswerEntry, 'id' | 'title' | 'answer' | 'platformRefs'>[],
+  reportError: (message: string) => void,
+) {
+  if (!navigator.onLine || !appPassword.value || !hasCheckedCloudBaseline.value
+    || !cloudBaseline || cloudLoadedDate !== todayIso() || isCloudLoading.value || recoveryDraftAvailable.value) {
     if (navigator.onLine && !recoveryDraftAvailable.value) await loadCloudProgress();
-    rtsImportError.value = '请在云端进度读取成功后，核对预览并重新确认。';
-    return;
+    reportError('请在云端进度读取成功后，核对预览并重新确认。');
+    return false;
   }
 
-  const rows = validRtsImportRows.value;
-  const skipped = rtsImportRows.value.length - rows.length;
-  const answers = rows.map(({ title, answer, platformRefs }) => ({ id: crypto.randomUUID(), title, answer, platformRefs }));
-  if (IS_LOCAL_DEV) {
-    const now = new Date().toISOString();
-    const firstOrder = nextAnswerSortOrder('RTS') - answers.length + 1;
-    const entries = answers.map((answer, index) => ({ ...answer, examType: 'RTS', createdAt: now, updatedAt: now, sortOrder: firstOrder + index }));
-    if (!saveLocal({ ...data.value, answerEntries: [...entries, ...data.value.answerEntries] })) return;
-  } else if (!await saveRtsImportToCloud(answers)) {
-    return;
-  }
-  rtsImportNotice.value = `已导入 ${answers.length} 条 RTS 答案${skipped ? `，跳过 ${skipped} 条` : ''}。`;
-  closeRtsImport();
-}
-
-async function saveRtsImportToCloud(answers: Pick<AnswerEntry, 'id' | 'title' | 'answer' | 'platformRefs'>[]) {
   rtsImportSaving.value = true;
   isCloudSaving.value = true;
   const save = (async () => {
@@ -5530,7 +4491,7 @@ async function saveRtsImportToCloud(answers: Pick<AnswerEntry, 'id' | 'title' | 
         body: JSON.stringify({ mutationId: crypto.randomUUID(), baseRevision: cloudRevision, rtsAnswers: answers }),
       });
       if (response.status === 409) {
-        rtsImportError.value = '云端进度已变化。重新读取后，请核对预览并再次确认。';
+        reportError('云端进度已变化。重新读取后，请核对预览并再次确认。');
         return false;
       }
       if (response.status === 401) handleUnauthorized();
@@ -5546,7 +4507,7 @@ async function saveRtsImportToCloud(answers: Pick<AnswerEntry, 'id' | 'title' | 
       persistLastCloudSyncState('已保存到云端', '本次 RTS 批量导入已确认保存。');
       return true;
     } catch {
-      rtsImportError.value = '尚未收到保存确认。重新读取云端后，请核对预览。';
+      reportError('尚未收到保存确认。重新读取云端后，请核对预览。');
       return false;
     }
   })();
@@ -5564,196 +4525,34 @@ async function saveRtsImportToCloud(answers: Pick<AnswerEntry, 'id' | 'title' | 
   return answers.every((answer) => confirmedIds.has(answer.id));
 }
 
-function toggleAnswerManualSort() {
-  if (answerManualSortMode.value) {
-    answerManualSortMode.value = false;
-    draggingAnswerId.value = '';
-    return;
-  }
-  if (!selectedAnswerType.value) return;
-  answerSearch.value = '';
-  answerPlatformFilter.value = '全部';
-  answerBulkMode.value = false;
-  selectedAnswerIds.value = [];
-  answerManualSortMode.value = true;
-}
-
-function toggleAnswerBulkMode() {
-  answerBulkMode.value = !answerBulkMode.value;
-  selectedAnswerIds.value = [];
-  answerManualSortMode.value = false;
-  draggingAnswerId.value = '';
-}
-
-function toggleAnswerSelection(id: string) {
-  selectedAnswerIds.value = selectedAnswerIds.value.includes(id)
-    ? selectedAnswerIds.value.filter((selectedId) => selectedId !== id)
-    : [...selectedAnswerIds.value, id];
-}
-
-function deleteSelectedAnswers() {
-  const ids = new Set(selectedAnswerIds.value);
-  const selected = data.value.answerEntries.filter((entry) => entry.examType === selectedAnswerType.value && ids.has(entry.id));
-  if (!selected.length || !confirm('确定删除选中的 ' + selected.length + ' 条答案吗？此操作无法撤销。')) return;
-  const selectedIds = new Set(selected.map((entry) => entry.id));
-  if (!saveLocal({ ...data.value, answerEntries: data.value.answerEntries.filter((entry) => !selectedIds.has(entry.id)) })) return;
-  if (IS_LOCAL_DEV) selected.forEach((entry) => {
-    if (entry.imageVersion) localStorage.removeItem(localDiImageKey(entry.imageVersion));
-  });
-  if (selectedIds.has(editingAnswerId.value)) closeAnswerEditor();
-  selectedAnswerIds.value = [];
-  answerBulkMode.value = false;
-}
-
-function startAnswerDrag(id: string, event: DragEvent) {
-  if (!answerManualSortMode.value) return;
-  event.dataTransfer?.setData('text/plain', id);
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = 'move';
-    const row = (event.currentTarget as HTMLElement).closest('.answer-detail-row');
-    if (row) event.dataTransfer.setDragImage(row, 36, 36);
-  }
-  draggingAnswerId.value = id;
-}
-
-function finishAnswerDrag() {
-  draggingAnswerId.value = '';
-}
-
-function dropAnswerAt(targetId: string) {
-  const sourceId = draggingAnswerId.value;
-  if (!answerManualSortMode.value || !sourceId || sourceId === targetId) return;
-  const ordered = [...answerRows.value];
-  const sourceIndex = ordered.findIndex((entry) => entry.id === sourceId);
-  const targetIndex = ordered.findIndex((entry) => entry.id === targetId);
-  if (sourceIndex < 0 || targetIndex < 0) return;
-
-  const [source] = ordered.splice(sourceIndex, 1);
-  ordered.splice(targetIndex, 0, source);
-  const sortOrderById = new Map(ordered.map((entry, index) => [entry.id, index]));
-  saveLocal({
-    ...data.value,
-    answerEntries: data.value.answerEntries.map((entry) => sortOrderById.has(entry.id)
-      ? { ...entry, sortOrder: sortOrderById.get(entry.id) }
-      : entry),
-  });
-  draggingAnswerId.value = '';
-}
-
-function moveAnswer(id: string, direction: -1 | 1) {
-  if (!answerManualSortMode.value) return;
-  const ordered = [...answerRows.value];
-  const index = ordered.findIndex((entry) => entry.id === id);
-  const targetIndex = index + direction;
-  if (index < 0 || targetIndex < 0 || targetIndex >= ordered.length) return;
-  [ordered[index], ordered[targetIndex]] = [ordered[targetIndex], ordered[index]];
-  const sortOrderById = new Map(ordered.map((entry, order) => [entry.id, order]));
-  saveLocal({
-    ...data.value,
-    answerEntries: data.value.answerEntries.map((entry) => sortOrderById.has(entry.id)
-      ? { ...entry, sortOrder: sortOrderById.get(entry.id) }
-      : entry),
-  });
-}
-
-function optimizeAnswerText() {
-  const normalizeLine = (line: string) => {
-    const text = line.trim().replace(/\s+([,.;:!?])/g, '$1');
-    if (!text) return '';
-    const capitalized = text
-      .replace(/(^|[.!?]\s+)([a-z])/g, (_, prefix: string, letter: string) => `${prefix}${letter.toUpperCase()}`)
-      .replace(/\bi\b/g, 'I');
-    if (/[.!?。！？…:：]$/.test(capitalized)) return capitalized;
-    return `${capitalized}${/[A-Za-z]/.test(capitalized) ? '.' : '。'}`;
-  };
-
-  answerContent.value = answerContent.value
-    .replace(/\r\n?/g, '\n')
-    .replace(/[ \t\u00a0]+/g, ' ')
-    .split('\n')
-    .map(normalizeLine)
-    .filter(Boolean)
-    .join('\n')
-    .trim();
-}
-
-async function saveAnswer() {
-  if (answerEditorSaving.value || answerImageBusy.value) return;
-  const platformRefs = answerPlatformRefs.value
-    .map((ref) => ({ platform: ref.platform, questionNumber: ref.questionNumber.trim() }))
-    .filter((ref) => ref.questionNumber);
-  const title = answerTitle.value.trim();
-  const question = answerQuestion.value.trim();
-  const answer = answerContent.value.trim();
-  if (!platformRefs.length || !title || !answer || (answerExamType.value.trim().toUpperCase() === 'WE' && !question)) {
-    alert(answerExamType.value.trim().toUpperCase() === 'WE'
-      ? '请填写WE题目、至少一个平台题号、答案标题和答案内容。'
-      : '请至少填写一个平台题号、答案标题和答案内容。');
-    return;
-  }
-  const now = new Date().toISOString();
-  const entry: AnswerEntry = {
-    id: editingAnswerId.value || (answerDraftId ||= crypto.randomUUID()),
-    examType: answerExamType.value.trim() || 'DI',
-    platformRefs,
-    title,
-    question: answerExamType.value.trim().toUpperCase() === 'WE' ? question : undefined,
-    answer,
-    createdAt: now,
-    updatedAt: now,
-    ...(editingAnswerId.value ? {} : { sortOrder: nextAnswerSortOrder(answerExamType.value.trim() || 'DI') }),
-  };
-  if (entry.examType === 'DI' && !IS_LOCAL_DEV) {
-    if (await saveDiAnswerToCloud(entry)) closeAnswerEditor();
-    return;
-  }
-  const previousImage = editingDiAnswer.value?.imageVersion;
-  const newImage = IS_LOCAL_DEV && typeof answerImageDraft.value === 'string' ? answerImageDraft.value : undefined;
-  if (entry.examType === 'DI') {
-    entry.imageVersion = newImage ? crypto.randomUUID() : answerImageDraft.value === null ? undefined : previousImage;
-  }
-  const answerEntries = editingAnswerId.value
-    ? data.value.answerEntries.map((item) => item.id === editingAnswerId.value ? { ...item, ...entry, createdAt: item.createdAt, updatedAt: now } : item)
-    : [entry, ...data.value.answerEntries];
-  try {
-    if (newImage && entry.imageVersion) localStorage.setItem(localDiImageKey(entry.imageVersion), newImage);
-  } catch {
-    answerEditorError.value = '浏览器本地空间不足，请选择更小的图片。';
-    return;
-  }
-  if (!saveLocal({ ...data.value, answerEntries })) {
-    if (newImage && entry.imageVersion) localStorage.removeItem(localDiImageKey(entry.imageVersion));
-    return;
-  }
-  if (IS_LOCAL_DEV && previousImage && previousImage !== entry.imageVersion) localStorage.removeItem(localDiImageKey(previousImage));
-  closeAnswerEditor();
-}
-
 function sameDiAnswerContent(a: AnswerEntry | undefined, b: AnswerEntry) {
   return a?.title === b.title && a.answer === b.answer && a.imageVersion === b.imageVersion
     && JSON.stringify(a.platformRefs) === JSON.stringify(b.platformRefs);
 }
 
-async function saveDiAnswerToCloud(entry: AnswerEntry) {
-  answerEditorError.value = '';
+async function saveDiAnswerToCloud(
+  entry: AnswerEntry,
+  original: AnswerEntry | undefined,
+  draft: string | null | undefined,
+  reportError: (message: string) => void,
+) {
+  reportError('');
   if (timerSaving.value || rtsImportSaving.value || isDirty.value || activeCloudSave) {
-    answerEditorError.value = '请等当前进度保存完成，再保存这条 DI 答案。';
+    reportError('请等当前进度保存完成，再保存这条 DI 答案。');
     return false;
   }
   if (!canSaveDiAnswer()) {
     if (navigator.onLine && appPassword.value && !recoveryDraftAvailable.value) await loadCloudProgress();
-    answerEditorError.value = '请在云端进度读取成功后，再保存这条 DI 答案。';
+    reportError('请在云端进度读取成功后，再保存这条 DI 答案。');
     return false;
   }
-  const original = editingDiAnswer.value;
   const latest = cloudBaseline?.answerEntries.find((item) => item.id === entry.id);
   if (original ? !sameDiAnswerContent(latest, original) : latest) {
-    answerEditorError.value = '这条答案已在云端更新。请保留当前录入内容，再打开云端答案核对。';
+    reportError('这条答案已在云端更新。请保留当前录入内容，再打开云端答案核对。');
     return false;
   }
 
   const mutationId = crypto.randomUUID();
-  const draft = answerImageDraft.value;
   const expected = { ...entry, imageVersion: draft ? mutationId : draft === null ? undefined : original?.imageVersion };
   const diAnswer = {
     id: entry.id, title: entry.title, answer: entry.answer, platformRefs: entry.platformRefs,
@@ -5771,8 +4570,8 @@ async function saveDiAnswerToCloud(entry: AnswerEntry) {
       });
       if (response.status === 401) handleUnauthorized();
       if (!response.ok) {
-        answerEditorError.value = response.status === 409
-          ? '云端进度已变化。请在重新读取后核对内容，再点保存。' : '未能确认保存，请重新读取云端后再试。';
+        reportError(response.status === 409
+          ? '云端进度已变化。请在重新读取后核对内容，再点保存。' : '未能确认保存，请重新读取云端后再试。');
         return false;
       }
       const result = await response.json() as { revision: number; progress: StudyData };
@@ -5785,7 +4584,7 @@ async function saveDiAnswerToCloud(entry: AnswerEntry) {
       persistLastCloudSyncState('已保存到云端', '本次 DI 答案已确认保存。');
       return true;
     } catch {
-      answerEditorError.value = '未能确认保存，请重新读取云端后再试。';
+      reportError('未能确认保存，请重新读取云端后再试。');
       return false;
     }
   })();
@@ -5798,166 +4597,6 @@ async function saveDiAnswerToCloud(entry: AnswerEntry) {
   hasCheckedCloudBaseline.value = false;
   if (navigator.onLine && appPassword.value) await loadCloudProgress();
   return hasCheckedCloudBaseline.value && confirmed(cloudBaseline);
-}
-
-function editAnswer(entry: AnswerEntry) {
-  resetAnswerDraft();
-  answerExamType.value = entry.examType;
-  answerPlatformRefs.value = fixedAnswerPlatformRefs(entry.platformRefs);
-  answerTitle.value = entry.title;
-  answerQuestion.value = entry.question || '';
-  answerContent.value = entry.answer;
-  editingAnswerId.value = entry.id;
-  if (entry.examType === 'DI') editingDiAnswer.value = entry;
-  answerEditorOpen.value = true;
-  nextTick(() => answerTitleInput.value?.focus());
-}
-
-function deleteAnswer(id: string) {
-  const entry = data.value.answerEntries.find((item) => item.id === id);
-  if (!entry || !confirm(`确定删除「${entry.title}」吗？`)) return;
-  if (!saveLocal({ ...data.value, answerEntries: data.value.answerEntries.filter((item) => item.id !== id) })) return;
-  if (IS_LOCAL_DEV && entry.imageVersion) localStorage.removeItem(localDiImageKey(entry.imageVersion));
-  selectedAnswerIds.value = selectedAnswerIds.value.filter((selectedId) => selectedId !== id);
-  if (editingAnswerId.value === id) closeAnswerEditor();
-}
-
-function escapePrintHtml(value: string) {
-  return value.replace(/[&<>\"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[character] || character));
-}
-
-function answerPrintHtml(value: string) {
-  const normalized = value
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\t \u00a0]+/g, ' ')
-    .replace(/(\d)\s*[‐‑‒–—−]\s*(\d)/g, '$1-$2')
-    .replace(/\n{3,}/g, '\n\n');
-  return normalized
-    .split('\n')
-    .map((line) => line ? `<p>${escapePrintHtml(line)}</p>` : '<p class="body-gap" aria-hidden="true"></p>')
-    .join('');
-}
-
-function answerExportFilename(title: string) {
-  const safeTitle = title
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
-    .replace(/[. ]+$/g, '')
-    .trim();
-  return `${safeTitle || 'PTE 答案'}.txt`;
-}
-
-function exportAnswersToTxt() {
-  const entries = exportAnswerRows.value;
-  if (!entries.length) {
-    alert(`还没有 ${selectedAnswerType.value} 题型的答案可导出。`);
-    return;
-  }
-
-  const exportTitle = `${selectedAnswerType.value} 答案`;
-  const generatedAt = new Date().toLocaleString('zh-CN', { hour12: false });
-  const content = [
-    `${exportTitle}（共 ${entries.length} 条）`,
-    `导出时间：${generatedAt}`,
-    '',
-    ...entries.flatMap((entry, index) => [
-      `【${index + 1}】${entry.examType}｜${entry.title}`,
-      `平台题号：${entry.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join('；')}`,
-      ...(entry.question ? [`题目：${entry.question.replace(/\r\n?/g, '\n')}`] : []),
-      '答案：',
-      entry.answer.replace(/\r\n?/g, '\n'),
-      '',
-      '----------------------------------------',
-      '',
-    ]),
-  ].join('\n');
-  const blob = new Blob([`\uFEFF${content}`], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = answerExportFilename(exportTitle);
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-async function exportAnswersToPdf() {
-  const entries = exportAnswerRows.value;
-  if (!entries.length) {
-    alert(`还没有 ${selectedAnswerType.value} 题型的答案可导出。`);
-    return;
-  }
-  if (isExportingAnswersPdf.value) return;
-
-  const exportTitle = `${selectedAnswerType.value} 答案`;
-  const generatedAt = new Date().toLocaleString('zh-CN', { hour12: false });
-  const printWindow = window.open('', '_blank');
-  if (!printWindow) {
-    alert('请允许打开新窗口，然后重试 PDF 导出。');
-    return;
-  }
-
-  const content = entries.map((entry, index) => `
-    <article class="answer">
-      <div class="answer-heading">
-        <div class="answer-meta">${escapePrintHtml(entry.examType)}${entry.platformRefs.map((ref) => ` · ${escapePrintHtml(ref.platform)} #${escapePrintHtml(ref.questionNumber)}`).join('')}</div>
-        <span class="number">${String(index + 1).padStart(2, '0')}</span>
-      </div>
-      <h2>${escapePrintHtml(entry.title)}</h2>
-      ${entry.question ? `<div class="prompt"><strong>题目：</strong>${escapePrintHtml(entry.question)}</div>` : ''}
-      <div class="body">${answerPrintHtml(entry.answer)}</div>
-    </article>`).join('');
-
-  isExportingAnswersPdf.value = true;
-  try {
-    printWindow.document.open();
-    printWindow.document.write(`<!doctype html>
-      <html lang="zh-CN"><head><meta charset="utf-8"><title>${escapePrintHtml(exportTitle)}</title>
-      <style>
-        @page { size: A4; margin: 17mm; }
-        * { box-sizing: border-box; }
-        html { font-family: Arial, "PingFang SC", "Microsoft YaHei", sans-serif; color: #222; font-weight: 400; }
-        body { max-width: 176mm; margin: 0 auto; background: #fff; }
-        .print-action { padding: 12px 0; color: #333; font-size: 13px; }
-        .print-action button { margin-right: 10px; padding: 7px 14px; font: inherit; font-weight: 500; cursor: pointer; }
-        .cover { padding: 19px 22px; border: 1px solid #d9e2ff; border-radius: 12px; background: linear-gradient(112deg, #fbfdff, #f0efff); break-inside: avoid; }
-        .cover-brand { color: #4d66bc; font-size: 10pt; font-weight: 600; letter-spacing: .08em; }
-        h1 { margin: 17px 0 15px; color: #192c59; font-size: 26pt; font-weight: 600; line-height: 1.2; }
-        .cover-meta { padding-top: 11px; border-top: 1px solid #dce4f4; color: #4e5f84; font-size: 9pt; line-height: 1.6; }
-        .answers { margin-top: 10mm; }
-        .answer { margin: 0 0 10mm; padding-top: 6mm; border-top: 1px solid #d9dfe9; }
-        .answer:first-child { padding-top: 0; border-top: 0; }
-        .answer-heading { display: flex; justify-content: space-between; gap: 12px; break-after: avoid; }
-        .answer-meta, .number { color: #4564b5; font-size: 9pt; font-weight: 500; }
-        h2 { margin: 7px 0 11px; color: #222; font-size: 15pt; font-weight: 600; line-height: 1.4; break-after: avoid; }
-        .prompt { margin-bottom: 10px; color: #333; font-size: 10.5pt; line-height: 1.6; white-space: pre-wrap; }
-        strong { font-weight: 600; }
-        .body { color: #222; font-size: 11.5pt; font-weight: 400; line-height: 1.7; }
-        .body p { margin: 0; orphans: 2; widows: 2; }
-        .body-gap { min-height: 1.7em; }
-        .document-footer { margin-top: 12mm; color: #666; font-size: 8pt; text-align: center; }
-        @media screen { body { padding: 0 16px 24px; } }
-        @media print { .print-action { display: none; } .cover { print-color-adjust: exact; -webkit-print-color-adjust: exact; } }
-      </style></head><body>
-      <div class="print-action"><button type="button" id="print-button">打印 / 保存为 PDF</button>在打印窗口中选择“保存为 PDF”</div>
-      <header class="cover"><div class="cover-brand">PTE STUDY · ANSWER COLLECTION</div><h1>${escapePrintHtml(exportTitle)}</h1><div class="cover-meta">共 ${entries.length} 条答案　·　导出于 ${generatedAt}　·　按平台题号整理</div></header>
-      <main class="answers">${content}</main>
-      <footer class="document-footer">PTE Study Planner · ${escapePrintHtml(exportTitle)}</footer>
-      </body></html>`);
-    printWindow.document.close();
-    printWindow.document.getElementById('print-button')?.addEventListener('click', () => printWindow.print());
-    await printWindow.document.fonts.ready;
-    await new Promise<void>((resolve) => printWindow.requestAnimationFrame(() => printWindow.requestAnimationFrame(() => resolve())));
-    if (!printWindow.closed) {
-      printWindow.focus();
-      printWindow.print();
-    }
-  } catch (error) {
-    console.error('Failed to open answers print view', error);
-    alert('无法打开打印窗口，请稍后重试。');
-  } finally {
-    isExportingAnswersPdf.value = false;
-  }
 }
 
 function openImportModal(taskId: string) {
@@ -6079,14 +4718,6 @@ function deleteAllSubItems(task: Task) {
   updateTaskSubItems(task.id, () => []);
 }
 
-function deleteDailyNote(date: string, noteId: string) {
-  const dailyNotes = { ...(data.value.dailyNotes || {}) };
-  dailyNotes[date] = (dailyNotes[date] || []).filter((note) => note.id !== noteId);
-  if (!dailyNotes[date]?.length) delete dailyNotes[date];
-  saveLocal({ ...data.value, dailyNotes });
-  if (editingNoteId.value === noteId) resetNoteDraft();
-}
-
 function buildTodayTargetSnapshot() {
   return todayTasks.value.reduce<Record<string, number>>((acc, task) => {
     acc[task.id] = task.manualDailyAmount === undefined
@@ -6146,11 +4777,6 @@ function plannedDailyTarget(task: Task, targetPhase?: PhaseSchedule) {
   const taskStart = task.startDate || targetPhase.startDate;
   const startDate = todayIso() > taskStart ? todayIso() : taskStart;
   return taskSuggestion(task, targetPhase, startDate);
-}
-
-function parseDailyAmount(value: unknown) {
-  const amount = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
-  return Number.isSafeInteger(amount) && amount > 0 ? amount : undefined;
 }
 
 function manualTaskCompletedToday(task: Task) {
@@ -6248,18 +4874,6 @@ function trendLabel(date: string, range: TrendRange) {
 
 function studyTimeEntriesFromData(source: StudyData) {
   return normalizeStudyTimeEntries(source.studyTimeEntries, source.timeLogs);
-}
-
-function taskInitials(name: string) {
-  const normalized = name.trim().toUpperCase();
-  const priorityName = taskPriorityOptions.find((item) => normalized === item.name || normalized.startsWith(`${item.name} `))?.name;
-  if (priorityName) return priorityName;
-  const letters = name.match(/[A-Za-z]+/g)?.join('').slice(0, 3);
-  return (letters || name.slice(0, 2) || 'T').toUpperCase();
-}
-
-function examTypeFromName(name: string) {
-  return taskInitials(name).slice(0, 3) || 'GEN';
 }
 
 function taskTypeColor(type: string, fallbackIndex = 0) {
@@ -7733,344 +6347,21 @@ function taskLastStudyDate(task: Task) {
       </section>
     </section>
 
-    <section v-else-if="tab === 'notes'" class="page notes-page">
-      <section class="panel notes-panel note-compose-panel">
-        <div class="notes-panel-head">
-          <div class="notes-title">
-            <span class="notes-title-icon"><PencilLine :size="30" /></span>
-            <div>
-              <h2>{{ editingNoteId ? '编辑备注' : '每日备注' }}</h2>
-              <p>按日期、题型保存复盘和提醒，支持 Markdown 文本。</p>
-            </div>
-          </div>
-          <div class="note-meta-controls">
-            <label class="note-meta-field">
-              <span>日期</span>
-              <div>
-                <CalendarDays :size="20" />
-                <input type="date" :value="selectedNoteDate" @input="selectNoteDate(($event.target as HTMLInputElement).value)">
-              </div>
-            </label>
-          </div>
-        </div>
-
-        <div class="note-toolbar" aria-label="Markdown 工具栏">
-          <div class="note-toolbar-left">
-            <button type="button" title="加粗" @click="formatNote('bold')"><Bold :size="17" /></button>
-            <button type="button" title="斜体" @click="formatNote('italic')"><Italic :size="17" /></button>
-            <button type="button" title="项目符号" @click="formatNote('insertUnorderedList')"><List :size="18" /></button>
-            <button type="button" title="行内代码" @click="formatInlineCode">`</button>
-          </div>
-          <details class="note-type-picker">
-            <summary>
-              <BookOpen :size="16" />
-              <span>题型</span>
-              <strong>{{ selectedNoteExamTypes.length ? selectedNoteExamTypes.length : '选择' }}</strong>
-              <ChevronDown :size="15" />
-            </summary>
-            <div class="note-type-menu">
-              <button
-                v-for="option in noteExamTypeOptions"
-                :key="option"
-                type="button"
-                :class="{ active: selectedNoteExamTypes.includes(option) }"
-                :style="noteTypeStyle(option)"
-                @click="toggleNoteExamType(option)"
-              >
-                {{ option }}
-              </button>
-            </div>
-          </details>
-        </div>
-
-        <div class="daily-note-editor rich-note-shell">
-          <div
-            ref="noteEditorRef"
-            class="rich-note-editor"
-            contenteditable="true"
-            data-placeholder="cause /kɔːz/&#10;course 英 /kɔːs/ 美 /kɔːrs/&#10;worn: wear（过去分词）：穿着"
-            @input="syncNoteDraftFromEditor"
-            @keydown="handleNoteKeydown"
-            @paste="handleNotePaste"
-          ></div>
-          <div v-if="selectedNoteExamTypes.length" class="note-editor-tags">
-            <span
-              v-for="type in selectedNoteExamTypes"
-              :key="type"
-              class="note-type-badge"
-              :style="noteTypeStyle(type)"
-            >
-              {{ type }}
-            </span>
-          </div>
-        </div>
-
-        <div class="note-compose-foot">
-          <p><Sparkles :size="18" /> 小贴士：可记录单词、语音重点、错题回顾或明日提醒等内容。</p>
-          <div class="panel-actions">
-            <button class="ghost" type="button" @click="resetNoteDraft"><X :size="18" />取消</button>
-            <button type="button" @click="saveDailyNote"><Save :size="18" />{{ editingNoteId ? '更新备注' : '保存备注' }}</button>
-          </div>
-        </div>
-      </section>
-
-      <section class="panel notes-panel note-history-panel">
-        <div class="notes-section-title">
-          <BookOpen :size="22" />
-          <h2>查看备注</h2>
-          <Sparkles :size="18" />
-        </div>
-        <div v-if="noteRows.length" class="note-list">
-          <article v-for="row in noteRows" :key="row.id">
-            <div class="note-list-head">
-              <div class="note-list-meta">
-                <span class="note-date-badge"><CalendarDays :size="18" />{{ row.date }}</span>
-                <time>{{ row.time }}</time>
-                <span
-                  v-for="type in noteExamTypes(row)"
-                  :key="type"
-                  class="note-type-badge"
-                  :style="noteTypeStyle(type)"
-                >
-                  {{ type }}
-                </span>
-              </div>
-              <div class="note-list-actions">
-                <button type="button" title="编辑" @click="editDailyNote(row)"><PencilLine :size="16" />编辑</button>
-                <button type="button" title="删除" @click="deleteDailyNote(row.date, row.id)"><Trash2 :size="16" />删除</button>
-              </div>
-            </div>
-            <div class="note-rendered" v-html="renderNoteContent(row.content)"></div>
-          </article>
-        </div>
-        <p v-else class="muted">还没有每日备注。</p>
-      </section>
-    </section>
-
-    <section v-else-if="tab === 'answers'" class="page answers-page">
-      <header class="answer-page-header">
-        <span class="answer-page-eyebrow">ANSWER LIBRARY</span>
-        <div class="answer-page-heading">
-          <div>
-            <h2>我的答案库</h2>
-            <p>{{ selectedAnswerType ? '当前只显示已选择题型的答案。' : '选一个题型，查看它的答案并继续录入。' }}</p>
-          </div>
-          <span class="answer-total-count">{{ data.answerEntries.length }} 条答案</span>
-        </div>
-      </header>
-
-      <section v-if="!selectedAnswerType" class="answer-picker" aria-label="选择题型">
-        <div class="answer-picker-heading">
-          <h3>选择题型</h3>
-          <span>按口语、写作、听力和阅读整理</span>
-        </div>
-        <div class="answer-type-groups">
-          <section v-for="group in answerTypeGroupsWithExtras" :key="group.name" class="answer-type-group" :style="{ '--answer-group-accent': group.color }">
-            <div class="answer-type-group-heading">
-              <span class="answer-group-dot" aria-hidden="true"></span>
-              <h3>{{ group.name }}</h3>
-              <small>{{ group.types.length }} 个题型</small>
-            </div>
-            <div class="answer-type-grid">
-              <button
-                v-for="type in group.types"
-                :key="type"
-                class="answer-type-card"
-                :style="answerTypeStyle(type)"
-                type="button"
-                :aria-label="'查看 ' + type + ' ' + (answerTypeEnglishNames[type] || type) + ' ' + (answerTypeNames[type] || '题型') + ' 答案'"
-                @click="selectAnswerType(type)"
-              >
-                <span class="answer-type-card-icon" :class="{ 'is-fib-rw': type === 'FIB-RW' }">{{ type }}</span>
-                <span class="answer-type-card-text">
-                  <strong class="answer-type-english" :class="{ 'is-long': (answerTypeEnglishNames[type] || type).length > 28 }" :title="answerTypeEnglishNames[type] || type">{{ answerTypeEnglishNames[type] || type }}</strong>
-                  <span class="answer-type-chinese">{{ answerTypeNames[type] || type }}</span>
-                  <small>{{ answerCountsByType[type] || 0 }} 条答案</small>
-                </span>
-              </button>
-            </div>
-          </section>
-        </div>
-      </section>
-
-      <section v-else class="answer-detail" :style="answerTypeStyle(selectedAnswerType)">
-        <button class="answer-back-button" type="button" @click="returnToAnswerTypes"><ChevronLeft :size="17" />重新选择题型</button>
-        <div class="answer-selected-hero">
-          <div class="answer-selected-heading">
-            <span class="answer-selected-mark">{{ selectedAnswerType }}</span>
-            <div>
-              <h2>{{ selectedAnswerType }} · {{ answerTypeNames[selectedAnswerType] || selectedAnswerType }}</h2>
-              <p>在这里管理当前题型的全部答案</p>
-            </div>
-          </div>
-          <span class="answer-selected-count">{{ selectedAnswerCount }} 条答案</span>
-        </div>
-
-        <section class="answer-detail-panel" aria-label="当前题型答案列表">
-          <div class="answer-detail-panel-head">
-            <div>
-              <h3>答案列表</h3>
-              <p>仅显示 {{ selectedAnswerType }} 题型的内容</p>
-            </div>
-            <div class="answer-detail-actions">
-              <button type="button" title="打开打印窗口，选择保存为 PDF" :disabled="!selectedAnswerCount || isExportingAnswersPdf" @click="exportAnswersToPdf"><FileDown :size="16" />{{ isExportingAnswersPdf ? '打开中…' : 'PDF' }}</button>
-              <button type="button" :disabled="!selectedAnswerCount" @click="exportAnswersToTxt"><FileDown :size="16" />TXT</button>
-              <button v-if="selectedAnswerType === 'RTS'" ref="rtsImportButton" type="button" @click="openRtsImport"><ClipboardList :size="16" />批量导入</button>
-              <button class="answer-primary-button" type="button" @click="openAnswerEditor"><Plus :size="17" />录入答案</button>
-            </div>
-          </div>
-          <p v-if="selectedAnswerType === 'RTS' && rtsImportNotice" class="answer-mode-hint" role="status">{{ rtsImportNotice }}</p>
-
-          <div class="answer-detail-toolbar">
-            <input v-model="answerSearch" :disabled="answerManualSortMode" type="search" aria-label="搜索当前题型答案" placeholder="搜索标题、题号或答案">
-            <select v-model="answerPlatformFilter" :disabled="answerManualSortMode" aria-label="筛选平台">
-              <option value="全部">全部平台</option>
-              <option v-for="option in answerReferencePlatforms" :key="option" :value="option">{{ option }}</option>
-            </select>
-            <button type="button" :class="{ 'is-active': answerManualSortMode }" @click="toggleAnswerManualSort"><GripVertical :size="16" />{{ answerManualSortMode ? '完成排序' : '调整排序' }}</button>
-            <button type="button" :class="{ 'is-active': answerBulkMode }" @click="toggleAnswerBulkMode"><Trash2 :size="15" />{{ answerBulkMode ? '取消批量' : '批量删除' }}</button>
-            <button v-if="answerBulkMode" class="answer-bulk-delete-button" type="button" :disabled="!selectedAnswerIds.length" @click="deleteSelectedAnswers">删除选中 ({{ selectedAnswerIds.length }})</button>
-          </div>
-          <p v-if="answerManualSortMode" class="answer-mode-hint">拖动左侧手柄，或使用上下按钮调整当前题型的顺序。</p>
-          <p v-else-if="answerBulkMode" class="answer-mode-hint">勾选要删除的答案，再点击“删除选中”。</p>
-
-          <div v-if="answerRows.length" class="answer-detail-list">
-            <article
-              v-for="(entry, index) in answerRows"
-              :key="entry.id"
-              class="answer-detail-row"
-              :class="{ 'is-dragging': draggingAnswerId === entry.id, 'is-selected': selectedAnswerIds.includes(entry.id) }"
-              @dragover.prevent
-              @drop="dropAnswerAt(entry.id)"
-            >
-              <input
-                v-if="answerBulkMode"
-                class="answer-row-checkbox"
-                type="checkbox"
-                :checked="selectedAnswerIds.includes(entry.id)"
-                :aria-label="'选择 ' + entry.title"
-                @change="toggleAnswerSelection(entry.id)"
-              >
-              <span v-else-if="answerManualSortMode" class="answer-drag-handle" draggable="true" aria-label="拖动调整顺序" @dragstart="startAnswerDrag(entry.id, $event)" @dragend="finishAnswerDrag"><GripVertical :size="20" /></span>
-              <span v-else class="answer-row-number">{{ String(index + 1).padStart(2, '0') }}</span>
-              <div class="answer-row-content">
-                <div class="answer-row-title-line">
-                  <h3>{{ entry.title }}</h3>
-                  <span v-for="ref in entry.platformRefs" :key="ref.platform + '-' + ref.questionNumber" class="answer-row-platform">{{ ref.platform }} #{{ ref.questionNumber }}</span>
-                </div>
-                <p v-if="entry.question" class="answer-row-question">题目：{{ entry.question }}</p>
-                <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :password="appPassword" />
-                <p class="answer-row-preview">{{ entry.answer }}</p>
-                <time v-if="entry.updatedAt">更新于 {{ new Date(entry.updatedAt).toLocaleString('zh-CN', { hour12: false }) }}</time>
-              </div>
-              <div class="answer-row-actions">
-                <template v-if="answerManualSortMode">
-                  <button type="button" :disabled="index === 0" aria-label="上移答案" @click="moveAnswer(entry.id, -1)">↑</button>
-                  <button type="button" :disabled="index === answerRows.length - 1" aria-label="下移答案" @click="moveAnswer(entry.id, 1)">↓</button>
-                </template>
-                <button type="button" @click="editAnswer(entry)"><PencilLine :size="15" />编辑</button>
-                <button type="button" @click="deleteAnswer(entry.id)"><Trash2 :size="15" />删除</button>
-              </div>
-            </article>
-          </div>
-          <div v-else class="answer-detail-empty">
-            <span><BookOpen :size="23" /></span>
-            <strong>{{ selectedAnswerCount ? '没有符合条件的答案' : '这个题型还没有答案' }}</strong>
-            <p>{{ selectedAnswerCount ? '试试其他关键词或平台。' : '点击“录入答案”，建立第一条内容。' }}</p>
-          </div>
-        </section>
-      </section>
-
-      <div v-if="answerEditorOpen" class="answer-editor-overlay" :style="answerTypeStyle(selectedAnswerType)" role="dialog" aria-modal="true" aria-labelledby="answer-editor-title" @click.self="closeAnswerEditor" @keydown.esc="closeAnswerEditor">
-        <form class="answer-editor-dialog" @submit.prevent="saveAnswer" @paste="pasteAnswerImage" :aria-busy="answerEditorSaving">
-          <div class="answer-editor-heading">
-            <div>
-              <h2 id="answer-editor-title">{{ editingAnswerId ? '编辑' : '录入' }} {{ selectedAnswerType }} 答案</h2>
-              <p>保存后将显示在当前题型的答案列表中。</p>
-            </div>
-            <button type="button" aria-label="关闭" :disabled="answerEditorSaving" @click="closeAnswerEditor"><X :size="20" /></button>
-          </div>
-          <label class="answer-editor-field">
-            <span>答案标题</span>
-            <input ref="answerTitleInput" v-model="answerTitle" type="text" required :disabled="answerEditorSaving" placeholder="例如：城市交通图表">
-          </label>
-          <div class="answer-editor-ref-grid">
-            <label v-for="ref in answerPlatformRefs" :key="ref.platform" class="answer-editor-field">
-              <span>{{ ref.platform }}题号</span>
-              <input v-model="ref.questionNumber" type="text" :disabled="answerEditorSaving" :placeholder="ref.platform + '题号'">
-            </label>
-          </div>
-          <label v-if="selectedAnswerType === 'WE'" class="answer-editor-field">
-            <span>WE 题目</span>
-            <textarea v-model="answerQuestion" required placeholder="输入本篇 WE 的题目"></textarea>
-          </label>
-          <section v-if="selectedAnswerType === 'DI'" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
-            <span id="di-image-label">题目图片（可选）</span>
-            <div class="di-image-input" role="group" aria-labelledby="di-image-label" tabindex="0">
-              <div class="di-image-controls">
-                <p>{{ answerImageBusy ? '正在处理图片…' : '复制图片后，回到这里按 ⌘V 或 Ctrl+V。' }}</p>
-                <div>
-                  <button type="button" :disabled="answerEditorSaving || !canSaveDiAnswer()" @click="diImageFile?.click()">{{ answerImageDraft || answerImageVersion ? '替换图片' : '选择图片' }}</button>
-                  <input ref="diImageFile" type="file" accept="image/*" aria-label="选择题目图片" hidden @change="pickAnswerImage">
-                  <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || answerEditorSaving || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
-                </div>
-              </div>
-              <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || undefined" :version="answerImageVersion" :password="appPassword" />
-            </div>
-            <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
-          </section>
-          <label class="answer-editor-field">
-            <span>答案内容</span>
-            <textarea v-model="answerContent" required :disabled="answerEditorSaving" placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
-          </label>
-          <p v-if="answerEditorError" class="rts-import-error" role="alert">{{ answerEditorError }}</p>
-          <div class="answer-editor-footer">
-            <button type="button" :disabled="!answerContent.trim() || answerEditorSaving" @click="optimizeAnswerText"><Sparkles :size="16" />文本优化</button>
-            <div>
-              <button type="button" :disabled="answerEditorSaving" @click="closeAnswerEditor">取消</button>
-              <button class="answer-primary-button" type="submit" :disabled="answerImageBusy || answerEditorSaving"><Save :size="16" />{{ answerEditorSaving ? '保存中…' : editingAnswerId ? '更新答案' : '保存答案' }}</button>
-            </div>
-          </div>
-        </form>
-      </div>
-
-      <div v-if="rtsImportOpen && selectedAnswerType === 'RTS'" class="answer-editor-overlay" :style="answerTypeStyle('RTS')" role="dialog" aria-modal="true" aria-labelledby="rts-import-title" @click.self="closeRtsImport" @keydown.esc.stop="closeRtsImport">
-        <form class="answer-editor-dialog" @submit.prevent="saveRtsImport">
-          <div class="answer-editor-heading">
-            <div>
-              <h2 id="rts-import-title">批量导入 RTS 答案</h2>
-              <p id="rts-import-format">可直接粘贴以「第 1 题：」或「1.」开头的完整版，系统会提取标题、平台题号和英文答案。简版可用 --- 分隔。</p>
-            </div>
-            <button type="button" aria-label="关闭" :disabled="rtsImportSaving" @click="closeRtsImport"><X :size="20" /></button>
-          </div>
-          <label class="answer-editor-field">
-            <span>粘贴答案</span>
-            <textarea ref="rtsImportInput" v-model="rtsImportText" :disabled="rtsImportSaving" aria-describedby="rts-import-format" :placeholder="'第 1 题：Don’t Understand the Assignment Either / 我也不明白作业内容\n多墨：11057\n英文答案：\nMaybe we can talk to the tutor together.'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
-          </label>
-          <p v-if="rtsImportError" class="rts-import-error" role="alert">{{ rtsImportError }}</p>
-          <section v-if="rtsImportRows.length" class="rts-import-preview" aria-label="导入预览">
-            <p role="status">共 {{ rtsImportRows.length }} 条，可导入 {{ validRtsImportRows.length }} 条，跳过 {{ rtsImportRows.length - validRtsImportRows.length }} 条。</p>
-            <ol>
-              <li v-for="row in rtsImportRows" :key="row.number">
-                <strong>{{ row.number }}. {{ row.title || '未填写标题' }}</strong>
-                <p v-if="row.platformRefs.length" class="rts-import-refs">{{ row.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join(' · ') }}</p>
-                <p v-if="row.answer" class="rts-import-answer">{{ row.answer }}</p>
-                <ul v-if="row.errors.length" class="rts-import-error">
-                  <li v-for="(error, index) in row.errors" :key="index">{{ error }}</li>
-                </ul>
-              </li>
-            </ol>
-          </section>
-          <div class="answer-editor-footer">
-            <button type="button" :disabled="!rtsImportText.trim() || rtsImportSaving" @click="showRtsImportPreview">预览</button>
-            <div>
-              <button type="button" :disabled="rtsImportSaving" @click="closeRtsImport">取消</button>
-              <button class="answer-primary-button" type="submit" :disabled="!validRtsImportRows.length || rtsImportSaving || isCloudLoading"><Save :size="16" />{{ rtsImportSaving ? '保存中…' : isCloudLoading ? '读取云端中…' : '确认导入' }}</button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </section>
+    <NotesPage :active="tab === 'notes'" :data="data" :save-local="saveLocal" :task-type-color="taskTypeColor" />
+    <AnswersPage
+      :active="tab === 'answers'"
+      :data="data"
+      :save-local="saveLocal"
+      :task-type-color="taskTypeColor"
+      :app-password="appPassword"
+      :is-cloud-loading="isCloudLoading"
+      :answer-editor-saving="answerEditorSaving"
+      :rts-import-saving="rtsImportSaving"
+      :can-save-di-answer="canSaveDiAnswer"
+      :is-rts-import-busy="isRtsImportBusy"
+      :save-di-answer-to-cloud="saveDiAnswerToCloud"
+      :save-rts-import-to-cloud="saveRtsImportToCloud"
+    />
 
     <div v-if="reviewCalendarTask" class="modal review-calendar-modal" role="dialog" aria-modal="true" aria-labelledby="review-calendar-title" @click.self="closeReviewCalendar" @keydown.esc="closeReviewCalendar">
       <form class="modal-box review-calendar-box" @submit.prevent="addSelectedSubItemsToReviewDates">

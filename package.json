@@ -1,5 +1,7 @@
 {
   "scripts": {
+    "test": "node --test tests/*.test.mjs && npm run check:font-weight",
+    "check:font-weight": "node scripts/check-font-weight.mjs",
     "dev": "vite --host 0.0.0.0",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
