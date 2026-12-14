@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { CalendarDays, Check, ChevronDown, ClipboardList, Flag, Hourglass, Pause, Trash2, TrendingUp } from '@lucide/vue';
-import { computed, ref } from 'vue';
+import { CalendarDays, Check, ChevronDown, ClipboardList, Ellipsis, Flag, Hourglass, Pause, RotateCcw, Trash2, TrendingUp } from '@lucide/vue';
+import { computed, ref, watch } from 'vue';
 import { examTypeOptions, frequencyTypes, normalizeSubItem, normalizeTask, practicePlatforms, taskInitials, taskPriorityOptions } from './normalize';
 import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, pct, taskCompletionForecast, taskCurrentRound, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskTotalTarget, todayIso } from './planner';
 import type { FrequencyType, Phase, PhaseSchedule, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
@@ -54,6 +54,42 @@ const trackingModes: { value: TrackingMode; label: string }[] = [
 ];
 const mockExamDateDrafts = ref<Record<string, string>>({});
 const mockExamNameDrafts = ref<Record<string, string>>({});
+
+const taskMenu = ref<{ id: string; trigger: HTMLButtonElement; above: boolean } | null>(null);
+
+function toggleTaskMenu(id: string, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLButtonElement;
+  const bounds = trigger.getBoundingClientRect();
+  const spaceBelow = window.innerHeight - bounds.bottom;
+  taskMenu.value = taskMenu.value?.id === id ? null : {
+    id, trigger, above: spaceBelow < 150 && bounds.top > spaceBelow,
+  };
+}
+
+function closeTaskMenu() {
+  taskMenu.value?.trigger.focus({ preventScroll: true });
+  taskMenu.value = null;
+}
+
+watch(() => props.active, () => { taskMenu.value = null; });
+
+watch(taskMenu, (menu, _, onCleanup) => {
+  if (!menu) return;
+  function dismissOutside(event: Event) {
+    if (!menu?.trigger.parentElement?.contains(event.target as Node)) taskMenu.value = null;
+  }
+  document.addEventListener('pointerdown', dismissOutside);
+  document.addEventListener('focusin', dismissOutside);
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', dismissOutside);
+    document.removeEventListener('focusin', dismissOutside);
+  });
+});
+
+function compactForecastDate(date: string) {
+  const sameYear = date.slice(0, 4) === props.currentDate.slice(0, 4);
+  return (sameYear ? date.slice(5) : date).replaceAll('-', '/');
+}
 
 const activeRoundTaskCount = computed(() => props.activePlanTasks.filter((task) => task.roundModeEnabled && !task.roundCleared).length);
 const shelvedTasks = computed(() => props.data.tasks
@@ -627,19 +663,28 @@ function taskLastStudyDate(task: Task) {
               >
                 <option v-for="platform in practicePlatforms" :key="platform" :value="platform">{{ platform }}</option>
               </select>
-              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+              <span class="task-select-value" aria-hidden="true">
+                <span>{{ task.platform }}</span>
+                <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" />
+              </span>
             </label>
             <label class="select-control table-select table-field" data-label="频率">
               <select :value="task.frequencyType" @change="updateTask(task.id, { frequencyType: ($event.target as HTMLSelectElement).value as FrequencyType })">
                 <option v-for="frequencyType in frequencyTypes" :key="frequencyType" :value="frequencyType">{{ frequencyType }}</option>
               </select>
-              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+              <span class="task-select-value" aria-hidden="true">
+                <span>{{ task.frequencyType }}</span>
+                <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" />
+              </span>
             </label>
             <label class="select-control table-select table-field" data-label="记录">
               <select :value="task.trackingMode" :disabled="task.roundModeEnabled" @change="updateTask(task.id, { trackingMode: ($event.target as HTMLSelectElement).value as TrackingMode })">
                 <option v-for="mode in trackingModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
               </select>
-              <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
+              <span class="task-select-value" aria-hidden="true">
+                <span>{{ trackingModes.find(mode => mode.value === task.trackingMode)?.label }}</span>
+                <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" />
+              </span>
             </label>
             <div class="task-date-control table-field" data-label="任务日期" :class="{ expanded: task.startDate || task.endDate }">
               <label class="task-date-toggle">
@@ -709,15 +754,29 @@ function taskLastStudyDate(task: Task) {
               >
                 {{ task.manualDailyAmount === undefined ? '自动' : '手动' }} · {{ task.manualDailyAmount ?? plannedDailyTarget(task, group.phase) }}{{ task.trackingMode === 'itemized' ? '篇' : '题' }}
               </button>
-              <template v-if="savedDailyAmountForecasts[task.id]">
-                <small>{{ task.roundModeEnabled ? '本轮' : '预计' }} {{ formatForecastDate(savedDailyAmountForecasts[task.id]!.finishDate) }}</small>
-                <small v-if="savedDailyAmountForecasts[task.id]!.daysLate" class="daily-amount-late">晚 {{ savedDailyAmountForecasts[task.id]!.daysLate }} 天</small>
-              </template>
+              <small v-if="savedDailyAmountForecasts[task.id]" class="task-forecast">
+                <time
+                  :datetime="savedDailyAmountForecasts[task.id]!.finishDate"
+                  :title="formatForecastDate(savedDailyAmountForecasts[task.id]!.finishDate)"
+                >{{ task.roundModeEnabled ? '本轮 ' : '' }}{{ compactForecastDate(savedDailyAmountForecasts[task.id]!.finishDate) }}</time>
+                <span v-if="savedDailyAmountForecasts[task.id]!.daysLate" class="daily-amount-late">晚{{ savedDailyAmountForecasts[task.id]!.daysLate }}天</span>
+              </small>
             </div>
-            <div class="action-cell table-field" data-label="操作">
-              <button class="restart-task-button" type="button" :aria-label="`重新开始${taskDisplayName(task)}`" @click="restartSingleTask(task)">重新开始</button>
-              <button v-if="!isTaskCompletedOverall(task)" class="shelve-task-button" type="button" @click="shelveTask(task)">暂不安排</button>
-              <button class="icon-button" type="button" @click="deleteTask(task.id)">删除</button>
+            <div class="action-cell table-field" data-label="操作" @keydown.esc="closeTaskMenu">
+              <button
+                class="task-menu-trigger"
+                type="button"
+                :aria-label="`${taskDisplayName(task)}的更多操作`"
+                :aria-expanded="taskMenu?.id === task.id"
+                @click="toggleTaskMenu(task.id, $event)"
+              >
+                <Ellipsis :size="20" aria-hidden="true" />
+              </button>
+              <div v-if="taskMenu?.id === task.id" class="task-action-menu" :class="{ above: taskMenu.above }" @click.capture="closeTaskMenu">
+                <button type="button" @click="restartSingleTask(task)"><RotateCcw :size="15" aria-hidden="true" />重新开始</button>
+                <button v-if="!isTaskCompletedOverall(task)" type="button" @click="shelveTask(task)"><Pause :size="15" aria-hidden="true" />暂不安排</button>
+                <button class="task-delete" type="button" @click="deleteTask(task.id)"><Trash2 :size="15" aria-hidden="true" />删除任务</button>
+              </div>
             </div>
           </div>
           <section v-for="task in group.tasks.filter(item => item.passTargets)" :key="`${task.id}-passes`" class="round-plan-detail">
@@ -741,7 +800,8 @@ function taskLastStudyDate(task: Task) {
               <div class="round-deadlines" aria-label="各轮截止日期">
                 <div v-for="deadline in taskRoundDeadlines(task, group.phase)" :key="deadline.label" class="round-deadline" :class="{ current: deadline.current }">
                   <span>{{ deadline.label }}<b v-if="deadline.current">当前</b></span>
-                  <time :datetime="deadline.date">{{ deadline.date }}</time>
+                  <time
+                  :datetime="deadline.date">{{ deadline.date }}</time>
                 </div>
               </div>
               <div v-if="!task.roundCleared && (task.roundStage > 1 || task.roundCompleted >= task.roundTarget)" class="round-plan-actions">

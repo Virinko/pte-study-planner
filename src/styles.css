@@ -1349,19 +1349,18 @@ input[type="number"]::-webkit-inner-spin-button {
   width: 100%;
   min-width: 0;
   grid-template-columns:
-    minmax(0, 1.18fr)
-    minmax(0, .9fr)
-    minmax(0, .9fr)
-    minmax(0, .92fr)
-    minmax(0, 1.24fr)
-    minmax(0, .68fr)
-    minmax(0, .72fr)
-    minmax(0, .58fr)
-    minmax(0, .68fr)
-    minmax(0, .72fr)
-    minmax(0, .94fr)
-    minmax(52px, .54fr);
-  column-gap: clamp(7px, .75vw, 18px);
+    minmax(96px, 1.18fr)
+    repeat(3, minmax(clamp(68px, 10vw - 50px, 76px), .83fr))
+    minmax(74px, 1.31fr)
+    minmax(48px, .65fr)
+    minmax(52px, .72fr)
+    minmax(34px, .54fr)
+    minmax(60px, .7fr)
+    minmax(62px, .76fr)
+    minmax(122px, 1.48fr)
+    38px;
+  column-gap: clamp(2px, 5vw - 58px, 12px);
+  padding-inline: clamp(4px, 7vw - 79px, 12px);
 }
 
 .task-table-head {
@@ -1439,7 +1438,6 @@ input[type="number"]::-webkit-inner-spin-button {
 
 .settings-task-table .task-table-head {
   min-height: 48px;
-  padding: 0 12px;
   align-items: center;
   color: #536176;
   background: #f8f9fc;
@@ -1493,7 +1491,7 @@ input[type="number"]::-webkit-inner-spin-button {
 }
 
 .task-table-row {
-  min-height: 74px;
+  min-height: 70px;
   border: 0;
   border-bottom: 1px solid #edf1f7;
   background: #fff;
@@ -1608,14 +1606,194 @@ input[type="number"]::-webkit-inner-spin-button {
   font-size: 12px;
 }
 
+.settings-task-table .task-table-row:not(.is-completed):is(:hover, :has(.task-action-menu)) {
+  background: #f8f5ff;
+}
+
+.settings-task-table .table-select select {
+  min-height: 34px;
+  padding: 4px 17px 4px 3px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.settings-task-table .select-control-icon {
+  right: 2px;
+}
+
+.settings-task-table .table-select select:enabled:hover {
+  border-color: #e3e8f3;
+  background: #fff;
+}
+
+.task-select-value {
+  display: contents;
+}
+
+.task-select-value > span {
+  display: none;
+}
+
+@media (min-width: 1181px) {
+  /* Keep the native select as the full-width mouse and keyboard target. */
+  .settings-task-table .table-select:has(.task-select-value) select {
+    height: 100%;
+    opacity: 0;
+  }
+
+  .task-select-value {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    pointer-events: none;
+    border-radius: 7px;
+    color: #172033;
+    font-size: clamp(12px, 1vw, 13px);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .task-select-value > span {
+    display: block;
+  }
+
+  .settings-task-table .task-select-value .select-control-icon {
+    position: static;
+    transform: none;
+    width: 13px;
+    height: 13px;
+    flex: none;
+    color: #667389;
+  }
+
+  select:disabled + .task-select-value {
+    color: #667389;
+  }
+
+  select:enabled:hover + .task-select-value {
+    background: #fff;
+    box-shadow: inset 0 0 0 1px #e3e8f3;
+  }
+
+  select:enabled:focus + .task-select-value {
+    background: #fff;
+    box-shadow: inset 0 0 0 1px #9775db, 0 0 0 2px #eee7ff;
+  }
+}
+
+.settings-task-table .number-field input {
+  min-height: 34px;
+  padding: 4px;
+}
+
+.settings-task-table .table-select select:enabled:focus,
+.settings-task-table .number-field input:focus {
+  border-color: #9775db;
+  background: #fff;
+  box-shadow: 0 0 0 2px #eee7ff;
+}
+
+.settings-task-table .task-date-control > span {
+  padding: 2px 5px;
+}
+
+.settings-task-table .round-mode-enable {
+  padding-inline: 4px;
+}
+
+.settings-task-table .daily-amount-button {
+  justify-self: center;
+  max-width: 116px;
+  min-height: 30px;
+  font-weight: 500;
+}
+
+.task-forecast {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-forecast .daily-amount-late::before {
+  content: '· ';
+  color: #536176;
+}
+
 .settings-task-table .action-cell {
+  position: relative;
+  align-self: stretch;
   display: grid;
   place-items: center;
 }
 
-.settings-task-table .action-cell .icon-button {
+.task-menu-trigger {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #34445d;
+}
+
+.task-menu-trigger:is(:hover, :focus-visible, [aria-expanded="true"]) {
+  color: #663db5;
+  background: #eae1ff;
+}
+
+.task-action-menu {
+  position: absolute;
+  z-index: 10;
+  top: 100%;
+  right: 0;
+  width: 136px;
+  padding: 5px;
+  border: 1px solid #eceaf2;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 6px 22px rgba(46, 38, 70, .14);
+}
+
+.task-action-menu.above {
+  top: auto;
+  bottom: 100%;
+}
+
+.task-action-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   width: 100%;
-  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #34445d;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.task-action-menu button:hover {
+  background: #f7f5fc;
+}
+
+.task-action-menu .task-delete {
+  margin-top: 4px;
+  border-top: 1px solid #edf1f7;
+  color: #d73c48;
+}
+
+.task-action-menu .task-delete:hover {
+  background: #fff5f6;
 }
 
 .settings-task-table .number-field {
@@ -1706,7 +1884,7 @@ input[type="number"]::-webkit-inner-spin-button {
     place-items: stretch;
   }
 
-  .settings-task-table .action-cell .icon-button {
+  .settings-task-table .task-menu-trigger {
     width: 100%;
     min-height: 36px;
   }
@@ -10555,36 +10733,6 @@ textarea:focus {
   color: #687386;
   background: #f2f4f7;
   border-color: #d9dee7;
-}
-
-.settings-task-table .action-cell {
-  gap: 5px;
-}
-
-.settings-task-table .action-cell button {
-  width: 100%;
-  min-width: 0;
-  min-height: 28px;
-  padding: 4px 3px;
-  border-radius: 6px;
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.restart-task-button {
-  color: #a34308;
-  background: #fff7ed;
-  border: 1px solid #fed7aa;
-}
-
-.restart-task-button:hover {
-  background: #ffedd5;
-}
-
-.shelve-task-button {
-  color: #665f73;
-  background: #f7f5fa;
-  border: 1px solid #ded8e8;
 }
 
 .total-plan-card {
