@@ -1360,7 +1360,7 @@ input[type="number"]::-webkit-inner-spin-button {
     minmax(0, .68fr)
     minmax(0, .72fr)
     minmax(0, .94fr)
-    minmax(0, .54fr);
+    minmax(52px, .54fr);
   column-gap: clamp(7px, .75vw, 18px);
 }
 
@@ -10569,6 +10569,16 @@ textarea:focus {
   border-radius: 6px;
   font-size: 10px;
   white-space: nowrap;
+}
+
+.restart-task-button {
+  color: #a34308;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+}
+
+.restart-task-button:hover {
+  background: #ffedd5;
 }
 
 .shelve-task-button {

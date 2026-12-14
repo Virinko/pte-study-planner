@@ -185,10 +185,13 @@ export function taskRoundDeadlines(task: Task, phase: PhaseSchedule) {
   return deadlines;
 }
 
-export function restartTaskProgress(data: StudyData, restartedAt = new Date().toISOString()): StudyData {
+export function restartTaskProgress(data: StudyData, restartedAt = new Date().toISOString(), taskId?: string): StudyData {
+  const previousTasks = taskId === undefined ? data.tasks : data.tasks.filter((task) => task.id === taskId);
+  if (!previousTasks.length) return data;
   const date = formatLocalDate(new Date(restartedAt));
   const schedule = buildSchedule(data);
   const tasks = data.tasks.map((task): Task => {
+    if (taskId !== undefined && task.id !== taskId) return task;
     const nextTask: Task = {
       ...task,
       progressCycle: (task.progressCycle || 0) + 1,
@@ -210,7 +213,22 @@ export function restartTaskProgress(data: StudyData, restartedAt = new Date().to
     return nextTask;
   });
   const dailyTargets = { ...data.dailyTargets };
-  delete dailyTargets[date];
+  const previousTargets = { ...data.dailyTargets[date] };
+  if (taskId === undefined) {
+    delete dailyTargets[date];
+  } else {
+    const task = tasks.find((item) => item.id === taskId)!;
+    const phase = currentPhase(schedule, date);
+    if (phase && task.phaseId === phase.id && task.planStatus === 'active' && date >= (task.startDate || phase.startDate)) {
+      const target = task.manualDailyAmount === undefined
+        ? taskSuggestion(task, phase, date)
+        : manualTaskDailyTarget(task, task.manualDailyAmount, 0);
+      dailyTargets[date] = { ...previousTargets, [taskId]: target };
+    } else if (taskId in previousTargets) {
+      dailyTargets[date] = { ...previousTargets };
+      delete dailyTargets[date][taskId];
+    }
+  }
   return {
     ...data,
     tasks,
@@ -218,8 +236,9 @@ export function restartTaskProgress(data: StudyData, restartedAt = new Date().to
     progressRestarts: [...(data.progressRestarts || []), {
       id: crypto.randomUUID(),
       restartedAt,
-      tasks: JSON.parse(JSON.stringify(data.tasks)) as Task[],
-      dailyTargets: { ...(data.dailyTargets[date] || {}) },
+      taskId,
+      tasks: JSON.parse(JSON.stringify(previousTasks)) as Task[],
+      dailyTargets: taskId === undefined ? previousTargets : taskId in previousTargets ? { [taskId]: previousTargets[taskId] } : {},
       restartDate: date,
       planStartDate: data.settings.startDate,
       planEndDate: data.settings.deadline,
@@ -228,7 +247,7 @@ export function restartTaskProgress(data: StudyData, restartedAt = new Date().to
 }
 
 export function repairRestartedRoundCycles(data: StudyData): StudyData {
-  const restart = data.progressRestarts?.[data.progressRestarts.length - 1];
+  const restart = data.progressRestarts?.slice().reverse().find((entry) => entry.taskId === undefined);
   if (!restart) return data;
   const previousTasks = new Map(restart.tasks.map((task) => [task.id, task]));
   const repairedCycles = new Map<string, { oldCycle: number; progressCycle: number }>();

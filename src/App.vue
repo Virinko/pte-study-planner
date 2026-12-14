@@ -1358,7 +1358,7 @@ const phaseProgress = computed(() => schedule.value.map((item, index) => {
 }));
 const previousCompletedPlan = computed(() => {
   const restarts = data.value.progressRestarts || [];
-  const restart = restarts[restarts.length - 1];
+  const restart = [...restarts].reverse().find((entry) => entry.taskId === undefined);
   if (!restart?.planStartDate || !restart.planEndDate || (restart.restartDate || restart.restartedAt.slice(0, 10)) < restart.planEndDate) return null;
   const tasks = restart.tasks.filter((task) => task.planStatus === 'active');
   if (!tasks.length || !tasks.every(isTaskCompletedOverall)) return null;
@@ -1737,7 +1737,8 @@ const practiceReportDetails = computed(() => {
       group.mainCount += count;
       return;
     }
-    const ids = [...new Set(logs.flatMap((log) => log.subItemIds || []))];
+    // The same title can be completed again after a restart on the same day.
+    const ids = logs.flatMap((log) => log.subItemIds || []);
     ids.forEach((id) => {
       const title = task.subItems.find((item) => item.id === id)?.title;
       group.mainDetails.push({ kind: '主任务', title, text: title ? `《${title}》` : '完成 1 篇（篇目已删除）' });
@@ -2746,6 +2747,25 @@ function handlePageShow(event: PageTransitionEvent) {
 function handleBeforeUnload() {
   if (document.visibilityState !== 'visible') return;
   tryImmediateCloudSave();
+}
+
+function restartSingleTask(task: Task) {
+  const progress = `${taskProgressCompleted(task)}/${taskTotalTarget(task)}`;
+  const effect = task.roundModeEnabled
+    ? `本轮进度 ${progress} 将归零，从第一大轮第 1 轮重新开始。`
+    : `总进度将从 ${progress} 变为 0/${task.target * task.repeatCount}。`;
+  const details = task.trackingMode === 'itemized' ? '所有篇目恢复为未完成，保留熟悉度。' : '';
+  if (!window.confirm(`确定重新开始「${task.platform} · ${taskDisplayName(task)}」吗？\n\n${effect}${details}今日进度归零，重新计算今日目标。\n保留历史练习、学习时长和复习安排，其他题型不受影响。`)) return;
+  if (!IS_LOCAL_DEV && cloudLoadedDate !== todayIso()) {
+    void loadCloudProgress();
+    alert('请等云端进度读取完成，再重新开始。');
+    return;
+  }
+  if (!saveLocal(restartTaskProgress(data.value, new Date().toISOString(), task.id))) {
+    alert('暂时无法重新开始，请检查同步状态后重试。');
+    return;
+  }
+  clearReviewSubItemSelection(task.id);
 }
 
 function restartStudyPlan() {
@@ -7558,6 +7578,7 @@ function taskLastStudyDate(task: Task) {
                 </template>
               </div>
               <div class="action-cell table-field" data-label="操作">
+                <button class="restart-task-button" type="button" :aria-label="`重新开始${taskDisplayName(task)}`" @click="restartSingleTask(task)">重新开始</button>
                 <button v-if="!isTaskCompletedOverall(task)" class="shelve-task-button" type="button" @click="shelveTask(task)">暂不安排</button>
                 <button class="icon-button" type="button" @click="deleteTask(task.id)">删除</button>
               </div>
@@ -7699,7 +7720,7 @@ function taskLastStudyDate(task: Task) {
           <details v-if="data.progressRestarts?.length" class="restart-history">
             <summary>查看重新开始前的进度（{{ data.progressRestarts.length }}）</summary>
             <details v-for="restart in [...data.progressRestarts].reverse()" :key="restart.id">
-              <summary>{{ new Date(restart.restartedAt).toLocaleString('zh-CN') }} · {{ restart.tasks.length }} 个题型</summary>
+              <summary>{{ new Date(restart.restartedAt).toLocaleString('zh-CN') }} · {{ restart.taskId ? restart.tasks[0]?.name : `全部 ${restart.tasks.length} 个题型` }}</summary>
               <div v-for="task in restart.tasks" :key="task.id">
                 <span>{{ task.name }} · {{ task.platform }} · {{ task.frequencyType }}</span>
                 <strong>{{ taskProgressCompleted(task) }} / {{ taskTotalTarget(task) }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</strong>
