@@ -5,6 +5,7 @@ import { graphic, init, use, type ECharts, type EChartsCoreOption } from 'echart
 import { CanvasRenderer } from 'echarts/renderers';
 import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, FileDown, Trash2, TrendingUp, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRefs, watch } from 'vue';
+import { reportPuzzle } from './reportPuzzle';
 import { buildPracticeReportImageDownload } from './practiceReportImage';
 import { entriesToTimeLogs, examTypeOptions, inferStartAt, normalizeTask, taskInitials } from './normalize';
 import { addDays, isCurrentTaskProgressLog, daysBetweenInclusive, pct, taskCoverageCompleted, taskCoverageTarget, todayIso } from './planner';
@@ -456,23 +457,38 @@ const practiceReportTiles = computed(() => practiceReportDetails.value.map((grou
 const practiceReportTimeSegments = computed(() => practiceReportTiles.value.filter((group) => group.seconds > 0));
 
 watch([practiceReportTileGrid, practiceReportTiles], ([grid], _, onCleanup) => {
-  if (!grid || typeof ResizeObserver === 'undefined') return;
-  const cards = grid.querySelectorAll<HTMLElement>('.is-expanded');
-  if (!cards.length) return;
+  if (!grid) return;
+  const cards = [...grid.querySelectorAll<HTMLElement>('.practice-report-detail-group')];
+  const contents = cards.map(card => card.querySelector<HTMLElement>('.practice-report-content')!);
+  const long = cards.map(card => card.matches('.is-expanded, .has-title'));
 
-  // A card with multiple entries spans as many rows as its content needs.
-  const updateRowSpans = (cards: readonly Element[]) => {
+  function layout() {
+    if (!grid?.clientWidth) return;
     const styles = getComputedStyle(grid);
-    if (styles.display !== 'grid') return;
-    const rowHeight = Number.parseFloat(styles.getPropertyValue('--report-row-height'));
-    const gap = Number.parseFloat(styles.rowGap);
-    const spans = cards.map((card) => Math.ceil((card.getBoundingClientRect().height + gap) / (rowHeight + gap)));
-    cards.forEach((card, index) => (card as HTMLElement).style.setProperty('--report-row-span', String(spans[index])));
-  };
+    const gap = parseFloat(styles.rowGap);
+    const unit = parseFloat(styles.getPropertyValue('--report-row-height'));
+    // Measure the inner content, never the stretched grid item. Include padding and borders.
+    const spans = contents.map((content, index) => {
+      if (!long[index]) return 0;
+      const style = getComputedStyle(cards[index]);
+      const inset = parseFloat(style.paddingBlockStart) + parseFloat(style.paddingBlockEnd)
+        + parseFloat(style.borderBlockStartWidth) + parseFloat(style.borderBlockEndWidth);
+      return Math.ceil((content.getBoundingClientRect().height + inset + gap) / (unit + gap));
+    });
+    const { columns, positions } = reportPuzzle(spans);
+    grid.style.setProperty('--report-columns', String(columns));
+    cards.forEach((card, index) => {
+      const { column, width, row, span } = positions[index];
+      card.style.gridColumn = column + ' / span ' + width;
+      card.style.gridRowStart = String(row);
+      card.style.setProperty('--report-row-span', String(span));
+    });
+  }
 
-  updateRowSpans([...cards]);
-  const observer = new ResizeObserver((entries) => updateRowSpans(entries.map((entry) => entry.target)));
-  cards.forEach((card) => observer.observe(card, { box: 'border-box' }));
+  layout();
+  if (typeof ResizeObserver === 'undefined') return;
+  const observer = new ResizeObserver(layout);
+  contents.forEach((content, index) => { if (long[index]) observer.observe(content); });
   onCleanup(() => observer.disconnect());
 }, { flush: 'post' });
 
@@ -1611,20 +1627,22 @@ function reviewFamiliarity(task?: Task) {
               :class="{ 'is-expanded': group.details.length > 1, 'has-title': group.hasTitle }"
               :style="{ '--type-color': group.color, '--type-soft': group.softColor }"
             >
-              <div class="practice-report-group-head">
-                <strong class="practice-report-type-badge">{{ group.type }}</strong>
-                <span class="practice-report-group-time"><Clock :size="13" aria-hidden="true" />{{ group.seconds > 0 ? formatDurationCompact(group.seconds) : '未记录用时' }}</span>
-              </div>
-              <div v-if="group.details.length" class="practice-report-entries">
-                <div v-for="(detail, index) in group.details" :key="`${group.type}-${index}`" class="practice-report-entry">
-                  <span v-if="detail.kind">{{ detail.kind }}</span>
-                  <div class="practice-report-entry-copy">
-                    <strong>{{ detail.title || detail.text }}</strong>
-                    <small v-if="detail.dueDate">原定完成日期 {{ detail.dueDate }}</small>
+              <div class="practice-report-content">
+                <div class="practice-report-group-head">
+                  <strong class="practice-report-type-badge">{{ group.type }}</strong>
+                  <span class="practice-report-group-time"><Clock :size="13" aria-hidden="true" />{{ group.seconds > 0 ? formatDurationCompact(group.seconds) : '未记录用时' }}</span>
+                </div>
+                <div v-if="group.details.length" class="practice-report-entries">
+                  <div v-for="(detail, index) in group.details" :key="`${group.type}-${index}`" class="practice-report-entry">
+                    <span v-if="detail.kind">{{ detail.kind }}</span>
+                    <div class="practice-report-entry-copy">
+                      <strong>{{ detail.title || detail.text }}</strong>
+                      <small v-if="detail.dueDate">原定完成日期 {{ detail.dueDate }}</small>
+                    </div>
                   </div>
                 </div>
+                <p v-else class="practice-report-time-only">仅记录学习时长</p>
               </div>
-              <p v-else class="practice-report-time-only">仅记录学习时长</p>
             </section>
           </div>
         </div>

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
-import { Clock, Pause, Play, Save, Trash2 } from '@lucide/vue';
+import { Pause, Play, Save, Trash2 } from '@lucide/vue';
 import floatingStyles from './floatingTimer.css?inline';
 
 const props = defineProps<{
   name: string;
+  accent: string;
   seconds: string;
   paused: boolean;
   active: boolean;
@@ -73,7 +74,7 @@ async function open() {
   try {
     // requestWindow sizes the content; reserve space for Chrome's title bar.
     // Opening consumes user activation, so resizeTo here would throw before mount.
-    pipWindow = await pip.requestWindow({ width: 240, height: 106, preferInitialWindowPlacement: false });
+    pipWindow = await pip.requestWindow({ width: 240, height: 116, preferInitialWindowPlacement: false });
     pipWindow.document.title = 'PTE 悬浮计时';
     const style = pipWindow.document.createElement('style');
     style.textContent = floatingStyles;
@@ -102,15 +103,20 @@ defineExpose({ open, supported, isOpen, opening, openError });
 <template>
   <Teleport v-if="target" :to="target">
     <main class="floating-timer">
-      <header><span class="floating-brand"><Clock :size="10" />PTE · 悬浮计时</span><span class="floating-state" :class="{ paused }">{{ saving ? '保存中' : !active ? '已结束' : pending ? '待保存' : paused ? '已暂停' : '计时中' }}</span></header>
-      <h1 :title="name">{{ name || '本次练习' }}</h1>
+      <header>
+        <i :style="{ background: accent }" />
+        <h1 :title="name">{{ name || '本次练习' }}</h1>
+        <span class="floating-state" :class="{ paused: paused && active && !pending && !saving, running: active && !paused && !pending && !saving }">
+          {{ saving ? '保存中' : !active ? '已结束' : pending ? '待保存' : paused ? '已暂停' : '计时中' }}
+        </span>
+      </header>
       <div class="floating-time" aria-label="本次用时">{{ seconds }}</div>
       <div v-if="active" class="floating-actions">
         <button type="button" :disabled="saving || pending" @click="toggle"><Play v-if="paused" :size="13" /><Pause v-else :size="13" />{{ paused ? '继续' : '暂停' }}</button>
         <button type="button" class="floating-save" :disabled="saving" @click="save"><Save :size="13" />{{ saving ? '保存中' : pending ? '重试' : '保存' }}</button>
-        <button type="button" class="floating-cancel" :class="{ 'is-confirming': confirmingCancel }" :disabled="saving || pending" @click="cancel"><Trash2 :size="13" />{{ confirmingCancel ? '确认取消' : '取消' }}</button>
+        <button type="button" class="floating-cancel" :class="{ 'is-confirming': confirmingCancel }" :disabled="saving || pending" @click="cancel"><Trash2 v-if="!confirmingCancel" :size="13" />{{ confirmingCancel ? '确认取消' : '取消' }}</button>
       </div>
-      <p v-if="message" class="floating-message" role="status">{{ message }}</p>
+      <p v-if="message" class="floating-message" :title="message" role="status">{{ message }}</p>
     </main>
   </Teleport>
 </template>

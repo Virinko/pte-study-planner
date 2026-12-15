@@ -71,7 +71,7 @@ test('compact PiP attaches content and styles without requiring a second user ge
   assert.equal(api.isOpen.value, true);
   assert.equal(calls.resize, 0);
   assert.equal(calls.options.width, 240);
-  assert.equal(calls.options.height, 106);
+  assert.equal(calls.options.height, 116);
   assert.equal(calls.styles[0].textContent, styles);
   assert.equal(calls.intervals, 1);
   await api.open();

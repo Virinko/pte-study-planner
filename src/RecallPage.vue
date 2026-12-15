@@ -1,12 +1,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { isCurrentTaskProgressLog, todayIso } from './planner';
+import { ArrowLeft, ArrowRight, Clock, Eye, EyeOff, Search } from '@lucide/vue';
+import FamiliarityPill from './FamiliarityPill.vue';
+import { familiarityOptions as levels, isFamiliarity } from './normalize';
+import { recommendFamiliarity } from './recallRecommendation';
 import { extractTemplateSlots } from './recallTemplate';
 import type { AnswerEntry, Familiarity, RecallReviewTarget, RecallTemplates, StudyData, StudyTimeEntry } from './types';
 
 type ExamType = string;
 type TemplateType = keyof RecallTemplates;
-type View = 'choose' | 'write' | 'result';
+type View = 'types' | 'choose' | 'write' | 'result';
 type Mark = '' | 'missing' | 'wrong' | 'extra';
 type Detail = { kind: Exclude<Mark, ''>; text: string };
 type Token = { text: string; index: number };
@@ -20,7 +24,12 @@ type SavedFamiliarity = Record<string, { level: Familiarity; linkedKey?: string;
 const OWN_KEY = 'pte_recall_answers_v1';
 const FAMILIARITY_KEY = 'pte_recall_familiarity_v1';
 const TEMPLATE_KEY = 'pte_recall_templates_v1';
-const levels: Familiarity[] = ['生', '半熟', '熟', '可默写'];
+const steps = [
+  { key: 'types', label: '选择题型' }, { key: 'choose', label: '选择文章' },
+  { key: 'write', label: '开始默写' }, { key: 'result', label: '查看对比' },
+] as const;
+const typeNames = { WE: 'Write Essay · 议论文写作', SST: 'Summarize Spoken Text · 总结讲座' };
+const filterLevel = ref<Familiarity | '全部' | '未练'>('全部');
 const props = defineProps<{ data: StudyData; active: boolean; todayTaskIds: string[]; saveProgress: (next: StudyData) => void; reviewTarget: RecallReviewTarget | null }>();
 const emit = defineEmits<{ 'advance-review': []; 'return-review': [] }>();
 
@@ -60,7 +69,8 @@ const entryTemplateDraft = ref('');
 const entryTemplateStatus = ref('');
 const entryTemplateError = ref(false);
 const type = ref<ExamType>('WE');
-const view = ref<View>('choose');
+const page = ref<HTMLElement | null>(null);
+const view = ref<View>('types');
 const search = ref('');
 const current = ref<RecallEntry | null>(null);
 const written = ref('');
@@ -89,11 +99,11 @@ const resultParts = ref<ResultPart[]>([]);
 const details = ref<Detail[]>([]);
 let interval: number | undefined;
 
-const recallTypes = computed(() => ['WE', 'SST']);
+const recallTypes: TemplateType[] = ['WE', 'SST'];
 const selectedTemplateType = computed<TemplateType | null>(() => type.value === 'WE' || type.value === 'SST' ? type.value : null);
 const entries = computed<RecallEntry[]>(() => {
   const convert = (rows: Array<LocalAnswer | AnswerEntry>, source: RecallEntry['source']) => rows
-    .filter((entry) => entry && typeof entry.examType === 'string' && recallTypes.value.includes(entry.examType.toUpperCase()) && typeof entry.answer === 'string' && entry.answer.trim())
+    .filter((entry) => entry && typeof entry.examType === 'string' && recallTypes.some(key => key === entry.examType.toUpperCase()) && typeof entry.answer === 'string' && entry.answer.trim())
     .map((entry) => ({
       key: `${source}:${entry.id}`, id: entry.id, source,
       examType: entry.examType.toUpperCase(),
@@ -102,7 +112,7 @@ const entries = computed<RecallEntry[]>(() => {
     }));
   return [...convert(ownAnswers.value, 'own'), ...convert(props.data.answerEntries, 'library')];
 });
-const wordCount = computed(() => written.value.trim().match(/\S+/g)?.length || 0);
+const wordCount = computed(() => (compareNonTemplate.value ? slotWritten.value : written.value).trim().match(/\S+/g)?.length || 0);
 const hasEntryTemplate = (entry: RecallEntry) => Boolean(props.data.recallEntryTemplates?.[entry.key]);
 const activeTemplateSource = computed(() => current.value && hasEntryTemplate(current.value) ? '专属模板' : '通用模板');
 const activeTemplate = computed(() => current.value?.examType === 'WE' || current.value?.examType === 'SST'
@@ -133,9 +143,59 @@ const reviewAssignment = computed(() => {
   const item = task?.subItems.find((entry) => entry.id === target.subItemId);
   return plan && task && item && plan.subItemIds?.includes(item.id) ? { plan, task, item } : null;
 });
-const visibleEntries = computed(() => entries.value.filter((entry) => entry.examType === type.value)
-  .filter((entry) => !reviewAssignment.value || normalizeTitle(entry.title) === normalizeTitle(reviewAssignment.value.item.title))
-  .filter((entry) => !search.value.trim() || `${entry.title} ${entry.question || ''} ${entry.answer}`.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())));
+// Display ratings only. Never create a task link from a title match.
+const entryLevels = computed(() => {
+  const ratings = new Map<string, Familiarity>();
+  const todayIds = new Set(props.todayTaskIds);
+  const items = props.data.tasks.flatMap(task => task.subItems.map(item => ({
+    key: task.id + ':' + item.id, type: task.name.trim().split(/\s+/)[0].toUpperCase(),
+    title: normalizeTitle(item.title), today: todayIds.has(task.id), level: item.familiarity,
+  })));
+  const byKey = new Map(items.map(item => [item.key, item]));
+  const byTitle = new Map<string, typeof items>();
+  for (const item of items) {
+    const key = item.type + ':' + item.title;
+    const group = byTitle.get(key) || [];
+    group.push(item);
+    byTitle.set(key, group);
+  }
+  for (const entry of entries.value) {
+    const saved = familiarity.value[entry.key];
+    const title = normalizeTitle(entry.title);
+    const matches = byTitle.get(entry.examType + ':' + title) || [];
+    const today = matches.filter(item => item.today);
+    const linked = saved?.linkedKey ? byKey.get(saved.linkedKey) : undefined;
+    const inferred = today.length === 1 ? today[0] : matches.length === 1 ? matches[0] : undefined;
+    const review = reviewAssignment.value;
+    const level = review && entry.examType === type.value && normalizeTitle(review.item.title) === title
+      ? review.item.familiarity : linked?.level ?? inferred?.level ?? saved?.level;
+    if (isFamiliarity(level)) ratings.set(entry.key, level);
+  }
+  return ratings;
+});
+const typeSummaries = computed(() => recallTypes.map(key => {
+  const rows = entries.value.filter(entry => entry.examType === key);
+  const counts = levels.map(level => rows.filter(entry => entryLevels.value.get(entry.key) === level).length);
+  return { key, counts, total: rows.length, unrated: rows.length - counts.reduce((sum, n) => sum + n, 0) };
+}));
+const currentLevel = computed(() => current.value && entryLevels.value.get(current.value.key));
+const articles = computed(() => entries.value.filter(entry => entry.examType === type.value)
+  .filter(entry => !reviewAssignment.value || normalizeTitle(entry.title) === normalizeTitle(reviewAssignment.value.item.title))
+  .map(entry => ({ ...entry, level: entryLevels.value.get(entry.key) })));
+const visibleEntries = computed(() => articles.value
+  .filter(entry => filterLevel.value === '全部' || (entry.level || '未练') === filterLevel.value)
+  .filter(entry => !search.value.trim() || `${entry.title} ${entry.question || ''} ${entry.answer}`.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())));
+function selectType(key: TemplateType) {
+  if (type.value !== key) {
+    current.value = null;
+    resultReady.value = false;
+    editingEntryTemplateKey.value = '';
+  }
+  type.value = key;
+  search.value = '';
+  filterLevel.value = '全部';
+  goTo('choose');
+}
 const reviewRemainingCount = computed(() => reviewAssignment.value?.plan.subItemIds?.filter((id) => !reviewAssignment.value?.plan.completedSubItemIds?.includes(id)).length || 0);
 function todayTasksForType(examType: string) {
   return props.data.tasks.filter((task) => props.todayTaskIds.includes(task.id)
@@ -145,7 +205,7 @@ function todayTasksForType(examType: string) {
 const matchingTodayTasks = computed(() => todayTasksForType(current.value?.examType || ''));
 const unassignedRecallEntries = computed(() => props.data.studyTimeEntries.filter((entry) =>
   entry.date === todayIso() && !entry.taskId && entry.durationSeconds > 0
-  && recallTypes.value.includes(entry.examType.toUpperCase()) && entry.note.startsWith('默写检查：')));
+  && recallTypes.some(key => key === entry.examType.toUpperCase()) && entry.note.startsWith('默写检查：')));
 function taskOptionLabel(task: StudyData['tasks'][number]) {
   const name = task.name.includes(task.frequencyType) ? task.name : `${task.name} ${task.frequencyType}`;
   return `${name} · ${task.platform}`;
@@ -221,7 +281,7 @@ function cancelTemplateEdit(examType: TemplateType) {
   templateDrafts[examType] = props.data.recallTemplates?.[examType] || '';
   templateDirty[examType] = false;
   templateTouched[examType] = false;
-  templateEditing[examType] = false;
+  templateEditing[examType] = !templateDrafts[examType].trim();
   templateSaveStatus[examType] = '';
   templateSaveError[examType] = false;
 }
@@ -279,8 +339,13 @@ function cancelEntryTemplateEdit(entry: RecallEntry) {
   entryTemplateError.value = false;
 }
 function returnToTemplateEditor() {
+  filterLevel.value = '全部';
+  search.value = '';
   goTo('choose');
-  if (current.value && hasEntryTemplate(current.value)) toggleEntryTemplateEditor(current.value);
+  if (current.value && hasEntryTemplate(current.value)) {
+    if (editingEntryTemplateKey.value !== current.value.key) toggleEntryTemplateEditor(current.value);
+    entryTemplateEditing.value = true;
+  } else if (selectedTemplateType.value) beginTemplateEdit(selectedTemplateType.value);
 }
 function markTemplateEdited(examType: TemplateType) {
   templateDirty[examType] = true;
@@ -294,21 +359,28 @@ function toggleTimer() {
   resultReady.value = false;
   resumeTimer();
 }
-function toggleAnswer(event: Event) {
-  const visible = (event.target as HTMLInputElement).checked;
-  if (visible) answerViewCount.value += 1;
-  answerVisible.value = visible;
+function toggleAnswer() {
+  answerVisible.value = !answerVisible.value;
+  if (answerVisible.value) {
+    answerViewCount.value += 1;
+    resultReady.value = false;
+  }
 }
+watch(view, () => {
+  if (props.active && page.value && page.value.getBoundingClientRect().top < 0) page.value.scrollIntoView();
+}, { flush: 'post' });
 watch(() => props.active, (active) => { if (active) resumeTimer(); else pauseTimer(); });
 watch(() => props.reviewTarget, (target, previous) => {
+  filterLevel.value = '全部';
   if (!target) {
-    if (previous) { pauseTimer(); current.value = null; view.value = 'choose'; search.value = ''; }
+    if (previous) { pauseTimer(); current.value = null; resultReady.value = false; view.value = 'types'; search.value = ''; }
     return;
   }
   const assignment = reviewAssignment.value;
-  if (!assignment) return;
+  resultReady.value = false;
+  if (!assignment) { pauseTimer(); current.value = null; view.value = 'choose'; return; }
   type.value = assignment.task.name.trim().split(/\s+/)[0].toUpperCase();
-  search.value = assignment.item.title;
+  search.value = '';
   const title = normalizeTitle(assignment.item.title);
   const matching = entries.value.find((entry) => entry.source === 'library' && entry.examType === type.value && normalizeTitle(entry.title) === title)
     || entries.value.find((entry) => entry.examType === type.value && normalizeTitle(entry.title) === title);
@@ -323,7 +395,7 @@ watch(() => props.data.recallTemplates, (templates) => {
       templateDrafts[examType] = synced;
       if (templateDirty[examType]) templateSaveStatus[examType] = '';
       templateDirty[examType] = false;
-      templateEditing[examType] = !synced;
+      templateEditing[examType] = !synced.trim();
     }
   }
 }, { immediate: true });
@@ -427,7 +499,7 @@ function compare(reference: string, submitted: string, caseSensitive: boolean) {
       after: following ? reference.slice(lastEnd, following.index) : '',
     });
   }
-  return { left, right, leftMarks, rightMarks, missingInsertions, details: groupedDetails };
+  return { left, right, leftMarks, rightMarks, missingInsertions, details: groupedDetails, edits: resultDetails.length };
 }
 function makeSegments(source: string, tokens: Token[], marks: Mark[], insertions?: Map<number, MissingInsertion>): Segment[] {
   if (!tokens.length && !insertions?.size) return [{ text: '（未填写）', mark: '' }];
@@ -460,6 +532,14 @@ function submitPractice() {
   if (!current.value) return;
   const reference = current.value.answer.trim();
   const submitted = written.value.trim();
+  let edits = 0;
+  let referenceLength = 0;
+  function comparePart(expected: string, actual: string) {
+    const diff = compare(expected, actual, checkCase.value);
+    edits += diff.edits;
+    referenceLength += diff.left.length;
+    return diff;
+  }
   try {
     if (compareNonTemplate.value) {
       const match = templateMatch.value;
@@ -469,7 +549,7 @@ function submitPractice() {
       }
       const parts = match.slots.map((slot, index) => {
         const text = (slotLines.value[index] || '').trim();
-        const result = compare(slot.reference, text, checkCase.value);
+        const result = comparePart(slot.reference, text);
         return {
           part: { label: `${index + 1}. ${slot.label}`, referenceSegments: makeSegments(slot.reference, result.left, result.leftMarks), writtenSegments: makeSegments(text, result.right, result.rightMarks, result.missingInsertions) },
           details: result.details.map((detail) => ({ ...detail, text: `${slot.label}：${detail.text}` })),
@@ -479,7 +559,7 @@ function submitPractice() {
       details.value = parts.flatMap((item) => item.details);
       resultMode.value = 'slots';
     } else {
-      const result = compare(reference, submitted, checkCase.value);
+      const result = comparePart(reference, submitted);
       resultParts.value = [{ label: '', referenceSegments: makeSegments(reference, result.left, result.leftMarks), writtenSegments: makeSegments(submitted, result.right, result.rightMarks, result.missingInsertions) }];
       details.value = result.details;
       resultMode.value = 'full';
@@ -489,7 +569,7 @@ function submitPractice() {
   pauseTimer();
   durationSeconds.value = checkTimer.value ? Math.max(1, Math.ceil(timerAccumulated.value / 1000)) : 0;
   saveDuration.value = durationSeconds.value > 0;
-  selectedLevel.value = reviewAssignment.value?.item.familiarity || familiarity.value[current.value.key]?.level || '生';
+  selectedLevel.value = recommendFamiliarity(answerViewCount.value, edits, referenceLength);
   const exactLinks = linkOptions.value.filter((option) => normalizeTitle(option.title) === normalizeTitle(current.value!.title));
   const todayLinks = exactLinks.filter((option) => props.todayTaskIds.includes(option.taskId));
   selectedLinkedKey.value = reviewAssignment.value
@@ -633,7 +713,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
 </script>
 
 <template>
-  <section class="page recall-page">
+  <section ref="page" class="page recall-page">
     <div class="recall-header">
       <div><h2>背诵型默写检查</h2><p>从答案库选择一篇答案，遮住原文默写，提交后查看遗漏与错误。</p></div>
       <span class="recall-source">已读取现有答案库</span>
@@ -642,28 +722,87 @@ function assignExistingTime(entry: StudyTimeEntry) {
       <strong>复习默写：{{ reviewAssignment.item.title }}</strong>
       <span>保存后会完成这篇复习、记录复习用时并更新计划篇目的熟练度。</span>
     </div>
+    <button v-if="reviewTarget && view !== 'result'" type="button" class="recall-text review-back" @click="emit('return-review')">← 返回今日任务</button>
     <div class="recall-steps" aria-label="默写流程">
-      <button type="button" :class="{ active: view === 'choose', done: view !== 'choose' }" @click="goTo('choose')"><span>1</span>选择文章</button>
-      <button type="button" :class="{ active: view === 'write', done: view === 'result' }" :disabled="!current" @click="goTo('write')"><span>2</span>开始默写</button>
-      <button type="button" :class="{ active: view === 'result' }" :disabled="!resultReady" @click="goTo('result')"><span>3</span>查看对比</button>
+      <button v-for="(step, index) in steps" :key="step.key" type="button" :aria-current="view === step.key ? 'step' : undefined"
+        :disabled="(step.key === 'types' && !!reviewTarget) || (step.key === 'choose' && view === 'types' && !current) || (step.key === 'write' && !current) || (step.key === 'result' && !resultReady)"
+        @click="goTo(step.key)">
+        <span>{{ index + 1 }}</span>{{ step.label }}
+      </button>
     </div>
 
-    <div v-if="view === 'choose'" class="recall-card recall-choose">
-      <div class="recall-section-head">
-        <div><h3>选择一篇答案</h3><p>答案内容统一在答案库维护；旧版本地答案仍可只读默写。</p></div>
-        <div class="recall-head-actions"><div class="recall-segmented" aria-label="题型筛选"><button v-for="examType in recallTypes" :key="examType" type="button" :class="{ active: type === examType }" :aria-pressed="type === examType" :disabled="Boolean(reviewAssignment) && type !== examType" @click="type = examType">{{ examType }}</button></div></div>
+    <section v-if="view === 'types'" class="recall-card recall-types">
+      <h3>选择要默写的题型</h3>
+      <div class="type-grid">
+        <button v-for="summary in typeSummaries" :key="summary.key" class="type-card" :class="{ sst: summary.key === 'SST' }" type="button" @click="selectType(summary.key)">
+          <span class="type-heading">
+            <span class="recall-badge" :class="{ sst: summary.key === 'SST' }">{{ summary.key }}</span>
+            <span><strong>{{ typeNames[summary.key] }}</strong>
+              <small>共 {{ summary.total }} 篇可默写 · 通用模板{{ data.recallTemplates[summary.key]?.trim() ? '已启用' : '未设置' }}</small>
+            </span>
+            <span class="type-enter">进入选题 <ArrowRight :size="14" /></span>
+          </span>
+          <span class="level-bar" aria-hidden="true">
+            <i v-for="(count, i) in summary.counts" :key="i" :style="{ flexGrow: count }" />
+            <i :style="{ flexGrow: summary.unrated }" />
+          </span>
+          <span class="type-counts">
+            <span v-for="(level, i) in levels" :key="level"><FamiliarityPill :value="level" />{{ summary.counts[i] }}</span>
+            <span v-if="summary.unrated">未练 {{ summary.unrated }}</span>
+          </span>
+        </button>
       </div>
-      <div v-if="selectedTemplateType" class="recall-template-setup">
+    </section>
+
+    <div v-else-if="view === 'choose'" class="recall-card recall-choose">
+      <div class="recall-section-head">
+        <button v-if="!reviewTarget" type="button" class="recall-text" @click="goTo('types')"><ArrowLeft :size="15" />换题型</button>
+        <span class="recall-badge" :class="{ sst: type === 'SST' }">{{ type }}</span>
+        <h3>选择一篇文章</h3><p>答案内容统一在答案库维护，旧版本地答案仍可只读默写。</p>
+      </div>
+      <div v-if="selectedTemplateType && !templateEditing[selectedTemplateType] && data.recallTemplates[selectedTemplateType]?.trim()" class="template-summary">
+        <strong>{{ type }} 通用模板已启用</strong>
+        <span :title="data.recallTemplates[selectedTemplateType]">{{ data.recallTemplates[selectedTemplateType] }}</span>
+        <button type="button" class="recall-secondary" @click="beginTemplateEdit(selectedTemplateType)">展开编辑</button>
+      </div>
+      <div v-else-if="selectedTemplateType" class="recall-template-setup">
         <h4>{{ type }} 通用默写模板</h4>
         <p>保留完整的固定文字，把需要默写的内容写成 <code>【】</code>。例如 <code>Nowadays, the topic of 【】 has become a widely discussed issue.</code>。未设置专属模板的 {{ type }} 文章使用此模板；练习时关闭“仅对比非模板部分”即可校验全文。</p>
         <label :for="`recall-template-${type}`">{{ type }} 通用模板</label>
-        <textarea :id="`recall-template-${type}`" v-model="templateDrafts[selectedTemplateType]" :readonly="!templateEditing[selectedTemplateType]" :placeholder="`粘贴 ${type} 通用模板；不使用模板可留空`" spellcheck="false" @input="markTemplateEdited(selectedTemplateType)"></textarea>
-        <div class="recall-template-save-foot"><span :class="{ error: templateSaveError[selectedTemplateType], pending: templateDirty[selectedTemplateType] && !templateSaveError[selectedTemplateType] }" role="status">{{ templateSaveStatus[selectedTemplateType] || (templateEditing[selectedTemplateType] ? '编辑完成后点击“保存模板”；保存后随现有云端同步。' : '模板已保存，点击“编辑模板”后可修改。') }}</span><div class="recall-entry-template-actions"><button v-if="!templateEditing[selectedTemplateType]" class="recall-secondary" type="button" @click="beginTemplateEdit(selectedTemplateType)">编辑模板</button><template v-else><button v-if="data.recallTemplates?.[selectedTemplateType]" class="recall-text" type="button" @click="cancelTemplateEdit(selectedTemplateType)">取消编辑</button><button class="recall-secondary" type="button" :disabled="!templateDirty[selectedTemplateType]" @click="saveTemplate(selectedTemplateType)">保存模板</button></template></div></div>
+        <textarea :id="`recall-template-${type}`" v-model="templateDrafts[selectedTemplateType]" :placeholder="`粘贴 ${type} 通用模板；不使用模板可留空`" spellcheck="false" @input="markTemplateEdited(selectedTemplateType)"></textarea>
+        <div class="recall-template-save-foot">
+          <span :class="{ error: templateSaveError[selectedTemplateType], pending: templateDirty[selectedTemplateType] && !templateSaveError[selectedTemplateType] }" role="status">
+            {{ templateSaveStatus[selectedTemplateType] || '保存后随学习进度同步。清空内容并保存即可移除模板。' }}
+          </span>
+          <div class="recall-entry-template-actions">
+            <button class="recall-text" type="button" @click="cancelTemplateEdit(selectedTemplateType)">取消编辑</button>
+            <button class="recall-secondary" type="button" :disabled="!templateDirty[selectedTemplateType]" @click="saveTemplate(selectedTemplateType)">保存模板</button>
+          </div>
+        </div>
       </div>
-      <div class="recall-toolbar"><input v-model="search" type="search" placeholder="搜索标题、题目或答案内容" aria-label="搜索答案"><span>共 {{ visibleEntries.length }} 篇</span></div>
+      <div class="recall-toolbar">
+        <label><Search :size="16" aria-hidden="true" /><input v-model="search" type="search" placeholder="搜索标题、题目或答案内容" aria-label="搜索答案"></label>
+        <div class="level-filters" aria-label="熟练度筛选">
+          <button type="button" :aria-pressed="filterLevel === '全部'" @click="filterLevel = '全部'">全部</button>
+          <button v-for="level in levels" :key="level" type="button" :aria-pressed="filterLevel === level" @click="filterLevel = level"><FamiliarityPill :value="level" /></button>
+          <button v-if="filterLevel === '未练' || articles.some(item => !item.level)" type="button" :aria-pressed="filterLevel === '未练'" @click="filterLevel = '未练'">未练</button>
+        </div>
+        <span>共 {{ visibleEntries.length }} 篇</span>
+      </div>
       <div v-if="visibleEntries.length" class="recall-list">
         <article v-for="entry in visibleEntries" :key="entry.key" class="recall-entry">
-          <div class="recall-entry-main"><div class="recall-entry-title"><span class="recall-badge" :class="{ sst: entry.examType === 'SST' }">{{ entry.examType }}</span><strong>{{ entry.title }}</strong><span v-if="hasEntryTemplate(entry)" class="recall-template-tag">专属模板</span><span v-if="familiarity[entry.key]?.level" class="recall-familiarity-tag">{{ familiarity[entry.key].level }}</span></div><p>{{ entry.source === 'own' ? '旧版本地答案 · 只读' : `答案库${entry.platformRefs.find(item => item.questionNumber) ? ` · ${entry.platformRefs.find(item => item.questionNumber)?.platform} #${entry.platformRefs.find(item => item.questionNumber)?.questionNumber}` : ''}` }}</p><p v-if="entry.question" class="recall-preview">题目：{{ entry.question }}</p><p class="recall-preview">{{ entry.answer.replace(/\s+/g, ' ').slice(0, 125) }}</p></div>
+          <div class="recall-entry-title">
+            <strong>{{ entry.title }}</strong>
+            <FamiliarityPill v-if="entry.level" :value="entry.level" /><span v-else class="unrated">未练</span>
+          </div>
+          <p v-if="entry.question" class="recall-preview" :title="entry.question">题目：{{ entry.question }}</p>
+          <p class="recall-preview">{{ entry.answer.replace(/\s+/g, ' ').slice(0, 125) }}</p>
+          <div class="entry-meta">
+            <span v-if="entry.source === 'own'">旧版本地答案 · 只读</span>
+            <span v-else-if="!entry.platformRefs.length">答案库</span>
+            <span v-for="(source, index) in entry.platformRefs" :key="index">{{ source.platform }}{{ source.questionNumber ? ' #' + source.questionNumber : '' }}</span>
+            <span class="recall-template-tag">{{ hasEntryTemplate(entry) ? '专属模板' : selectedTemplateType && data.recallTemplates[selectedTemplateType]?.trim() ? '通用模板' : '未设置模板' }}</span>
+          </div>
           <div class="recall-entry-actions"><button v-if="entry.examType === 'WE' || entry.examType === 'SST'" class="recall-secondary" type="button" :aria-expanded="editingEntryTemplateKey === entry.key" @click="toggleEntryTemplateEditor(entry)">{{ hasEntryTemplate(entry) ? '查看专属模板' : '设置专属模板' }}</button><button class="recall-primary" type="button" @click="startPractice(entry)">开始默写</button></div>
           <div v-if="editingEntryTemplateKey === entry.key" class="recall-entry-template-editor">
             <label :for="`recall-entry-template-${entry.key}`">{{ entry.title }} · 专属默写模板</label>
@@ -673,7 +812,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
           </div>
         </article>
       </div>
-      <div v-else class="recall-empty">{{ reviewAssignment ? '未找到符合搜索条件的同名答案。请清空搜索，或先在答案库录入同名答案。' : '还没有符合条件的答案。请先在答案库录入答案。' }}</div>
+      <div v-else class="recall-empty">{{ reviewAssignment ? '未找到符合搜索条件的同名答案。请清空搜索，或先在答案库录入同名答案。' : '没有匹配的文章，请调整筛选条件或在答案库录入答案。' }}</div>
       <section v-if="unassignedRecallEntries.length" class="recall-unassigned">
         <h3>待归属的默写用时</h3>
         <p>今天已保存的这些用时还没有对应任务。选择平台后，可补到“今日任务”的相应行。</p>
@@ -693,24 +832,52 @@ function assignExistingTime(entry: StudyTimeEntry) {
     </div>
 
     <div v-else-if="view === 'write' && current" class="recall-practice-grid">
-      <div class="recall-card recall-practice"><div class="recall-practice-title"><span class="recall-badge" :class="{ sst: current.examType === 'SST' }">{{ current.examType }}</span><h3>{{ current.title }}</h3></div><p v-if="current.question" class="recall-prompt">题目：{{ current.question }}</p><p class="recall-muted">{{ answerVisible ? '正在查看标准答案' : '标准答案默认隐藏，可临时查看' }}</p>
-        <div class="recall-options"><label v-if="current.examType === 'WE' || current.examType === 'SST'" class="recall-switch"><input v-model="compareNonTemplate" type="checkbox" role="switch" :disabled="!activeTemplate.trim()" @change="resultReady = false"><span class="track"></span><span><strong>仅对比非模板部分</strong><small>{{ activeTemplate.trim() ? `当前使用${activeTemplateSource}，开启后只默写【】中的内容` : '可在第一步录入通用模板' }}</small></span></label><label class="recall-switch"><input v-model="checkCase" type="checkbox" role="switch" @change="resultReady = false"><span class="track"></span><span><strong>验证大小写</strong><small>关闭后忽略大小写，仍检查单词与标点</small></span></label><label class="recall-switch timer"><input v-model="checkTimer" type="checkbox" role="switch" :disabled="Boolean(reviewAssignment)" @change="toggleTimer"><span class="track"></span><strong>默写计时</strong><b>{{ timerText }}</b></label></div>
-        <div class="recall-answer-toggle"><label class="recall-switch"><input :checked="answerVisible" type="checkbox" role="switch" aria-controls="recall-answer-preview" @change="toggleAnswer"><span class="track"></span><span><strong>查看答案</strong><small>每次打开计 1 次；关闭后继续默写</small></span></label><span class="recall-answer-view-count">已查看 {{ answerViewCount }} 次</span></div>
+      <div class="recall-card recall-practice">
+        <div class="recall-practice-title">
+          <span class="recall-badge" :class="{ sst: current.examType === 'SST' }">{{ current.examType }}</span>
+          <h3 :title="current.title">{{ current.title }}</h3>
+          <FamiliarityPill v-if="currentLevel" :value="currentLevel" /><span v-else class="unrated">未练</span>
+          <span class="recall-clock"><Clock :size="14" />{{ timerText }}</span>
+          <span>{{ wordCount }} 词</span>
+        </div>
+        <p v-if="current.question" class="recall-prompt">题目：{{ current.question }}</p>
+        <div class="recall-options">
+          <label class="recall-switch" :title="activeTemplate.trim() ? '按模板顺序每行填写一处' : '请先在选择文章时设置模板'">
+            <input v-model="compareNonTemplate" type="checkbox" role="switch" :disabled="!activeTemplate.trim()" @change="resultReady = false"><span class="track"></span>仅对比非模板部分
+          </label>
+          <label class="recall-switch" title="关闭后忽略大小写，仍检查单词与标点">
+            <input v-model="checkCase" type="checkbox" role="switch" @change="resultReady = false"><span class="track"></span>验证大小写
+          </label>
+          <label class="recall-switch">
+            <input v-model="checkTimer" type="checkbox" role="switch" :disabled="Boolean(reviewAssignment)" @change="toggleTimer"><span class="track"></span>默写计时
+          </label>
+          <button type="button" aria-controls="recall-answer-preview" :aria-expanded="answerVisible" @click="toggleAnswer">
+            <EyeOff v-if="answerVisible" :size="15" /><Eye v-else :size="15" />
+            {{ answerVisible ? '收起标准答案' : '偷看标准答案' }} (已查看 {{ answerViewCount }} 次)
+          </button>
+        </div>
         <div v-show="answerVisible" id="recall-answer-preview" class="recall-answer-preview" role="region" aria-label="标准答案"><strong>标准答案</strong><p>{{ current.answer }}</p></div>
         <template v-if="compareNonTemplate">
           <p class="recall-template-status" :class="{ error: templateMatch.error }" role="status">{{ templateMatch.error || `按模板顺序填写 ${templateMatch.slots.length} 处空位，每行对应一处；跳过中间空位时请保留空行。` }}</p>
-          <button v-if="templateMatch.error" class="recall-secondary" type="button" @click="returnToTemplateEditor">返回第一步修改{{ activeTemplateSource }}</button>
-          <div v-else class="recall-template-preview"><strong>模板提示</strong><p>{{ templatePreview }}</p></div>
+          <button v-if="templateMatch.error" class="recall-secondary" type="button" @click="returnToTemplateEditor">返回第二步修改{{ activeTemplateSource }}</button>
           <div v-if="!templateMatch.error" class="recall-slot-editor">
             <div class="recall-editor-head"><label for="recall-slot-written">按【1】【2】顺序，每行填写一处</label><span>已填 {{ filledSlotCount }} / {{ templateMatch.slots.length }} 处</span></div>
             <textarea id="recall-slot-written" v-model="slotWritten" aria-describedby="recall-slot-hint" placeholder="第 1 行：填写【1】的内容&#10;第 2 行：填写【2】的内容&#10;依次类推，只写非模板内容" spellcheck="false" @input="resultReady = false"></textarea>
             <p id="recall-slot-hint">每次换行进入下一处空位；内容较长也请写在同一行。</p>
           </div>
         </template>
-        <template v-else><div class="recall-editor-head"><label for="recall-written">请默写完整答案</label><span>{{ wordCount }} 词</span></div><textarea id="recall-written" v-model="written" class="recall-editor" placeholder="从记忆中写出这篇文章；需要提示时可打开上方的查看答案。" spellcheck="false" @input="resultReady = false"></textarea></template>
+        <template v-else><div class="recall-editor-head"><label for="recall-written">请默写完整答案</label></div><textarea id="recall-written" v-model="written" class="recall-editor" placeholder="从记忆中写出这篇文章；需要提示时可打开上方的查看答案。" spellcheck="false" @input="resultReady = false"></textarea></template>
         <div class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 重新选题</button><button class="recall-primary" type="button" :disabled="compareNonTemplate && !!templateMatch.error" @click="submitPractice">提交并对比答案 →</button></div>
       </div>
-      <aside class="recall-card recall-help"><h3>专注默写</h3><p>{{ compareNonTemplate ? '只填写模板占位符中的内容。提交后按每个空位显示遗漏、写错和多写的内容。' : '这里显示题目和标题，完成后提交，页面会按原文顺序标出遗漏、写错和多写的内容。' }}</p><div>标准答案默认隐藏，可临时查看</div></aside>
+      <aside class="recall-card recall-help">
+        <h3>专注默写提示</h3>
+        <p>{{ compareNonTemplate ? '每行对应一处空位，跳过时保留空行。只对比空位中的内容。' : '提交后会标出遗漏、错写和多写。每次打开标准答案都会计入查看次数。' }}</p>
+        <div v-if="activeTemplate.trim()" class="recall-template-preview">
+          <strong>当前使用{{ activeTemplateSource }}</strong><p>{{ templatePreview }}</p>
+        </div>
+        <p v-else>可在「选择文章」中设置通用模板或专属模板。</p>
+        <p>{{ reviewAssignment ? '保存后将记录复习用时，完成当前复习篇目。' : '保存时可将用时归属到今日任务，并同步完成计划篇目。' }}</p>
+      </aside>
     </div>
 
     <div v-else-if="view === 'result' && current" class="recall-result">
@@ -737,16 +904,44 @@ function assignExistingTime(entry: StudyTimeEntry) {
       <div class="recall-card recall-details"><h3>需要回看的地方</h3><div v-if="details.length"><span v-for="(detail, index) in details" :key="index" :class="detail.kind">{{ detail.kind === 'missing' ? '遗漏' : detail.kind === 'wrong' ? '错误' : '多写' }}：{{ detail.text }}</span></div><p v-else>没有发现遗漏或错误。</p></div>
       <div class="recall-card recall-save"><div class="recall-save-head"><div><h3>保存本次练习</h3><p>{{ reviewAssignment ? '保存时完成当前复习篇目，并自动记录复习用时与熟练度。' : '可选择将用时计入题型学习时长，并同步完成对应的计划篇目。' }}</p></div><span>查看答案 {{ answerViewCount }} 次 · {{ durationSeconds ? `本次用时 ${formatDuration(durationSeconds)}` : '本次未计时' }}</span></div>
         <label v-if="durationSeconds && !reviewAssignment" class="recall-switch recall-save-time"><input v-model="saveDuration" type="checkbox" role="switch" :disabled="sessionSaved"><span class="track"></span><span><strong>将本次用时计入题型学习时长</strong><small>开启后可选择归属的今日任务</small></span></label>
-        <div v-if="durationSeconds && saveDuration && !reviewAssignment" class="recall-task-choice">
-          <label v-if="matchingTodayTasks.length" for="recall-today-task">用时归属的今日任务</label>
-          <select v-if="matchingTodayTasks.length" id="recall-today-task" v-model="selectedTaskId" :disabled="sessionSaved" :required="matchingTodayTasks.length > 1">
-            <option value="" disabled>请选择对应任务</option>
-            <option v-for="task in matchingTodayTasks" :key="task.id" :value="task.id">{{ taskOptionLabel(task) }}</option>
-          </select>
-          <p v-if="matchingTodayTasks.length">保存后，用时会显示在所选任务的计时按钮下方。</p>
-          <p v-else>今日任务没有进行中的 {{ current.examType }} 项；用时将只计入题型统计。</p>
+        <div class="recall-save-grid">
+          <div class="recall-rating">
+            <div class="recall-field-label">选择熟练度
+              <button class="level-help" type="button" aria-label="推荐标准" aria-describedby="level-rules">?
+                <span id="level-rules" role="tooltip">
+                  错误率按遗漏、错写及多写的词和标点总数除以对比范围内的标准词和标点数计算。<br>
+                  生疏 · 查看至少 2 次，或错误率超过 30%。<br>
+                  模糊 · 查看 1 次或错误率为 10%–30%，生疏条件优先。<br>
+                  熟练 · 未查看且错误率低于 10%，未达到通关标准。<br>
+                  通关 · 未查看，错误率不超过 2% 且最多错 1 个。
+                </span>
+              </button>
+              <small v-if="!sessionSaved">已按本次对比预选，可手动调整</small>
+            </div>
+            <div class="recall-levels" role="radiogroup" aria-label="熟练度">
+              <label v-for="level in levels" :key="level">
+                <input v-model="selectedLevel" type="radio" name="recall-familiarity" :value="level" :disabled="sessionSaved">
+                <FamiliarityPill :value="level" />
+              </label>
+            </div>
+          </div>
+          <div v-if="durationSeconds && saveDuration && !reviewAssignment" class="recall-task-choice">
+            <label v-if="matchingTodayTasks.length" for="recall-today-task">用时归属的今日任务</label>
+            <select v-if="matchingTodayTasks.length" id="recall-today-task" v-model="selectedTaskId" :disabled="sessionSaved" :required="matchingTodayTasks.length > 1">
+              <option value="" disabled>请选择对应任务</option>
+              <option v-for="task in matchingTodayTasks" :key="task.id" :value="task.id">{{ taskOptionLabel(task) }}</option>
+            </select>
+            <p v-if="matchingTodayTasks.length">保存后，用时会显示在所选任务的计时胶囊中。</p>
+            <p v-else>今日任务没有进行中的 {{ current.examType }} 项；用时将只计入题型统计。</p>
+          </div>
+          <label v-if="linkOptions.length && !reviewAssignment" class="recall-link">
+            <span>同步完成计划篇目</span>
+            <select v-model="selectedLinkedKey" :disabled="sessionSaved">
+              <option value="">选择对应篇目</option>
+              <option v-for="option in linkOptions" :key="option.key" :value="option.key">{{ option.label }}</option>
+            </select>
+          </label>
         </div>
-        <div class="recall-save-grid"><div><span class="recall-field-label">选择熟练度</span><div class="recall-levels" role="radiogroup" aria-label="熟练度"><label v-for="level in levels" :key="level"><input v-model="selectedLevel" type="radio" name="recall-familiarity" :value="level" :disabled="sessionSaved"><span>{{ level }}</span></label></div></div><label v-if="linkOptions.length && !reviewAssignment" class="recall-link"><span>同步完成计划篇目</span><select v-model="selectedLinkedKey" :disabled="sessionSaved"><option value="">选择对应篇目</option><option v-for="option in linkOptions" :key="option.key" :value="option.key">{{ option.label }}</option></select></label></div>
         <div class="recall-save-foot"><span :class="{ error: saveError }" role="status">{{ saveStatus }}</span><button class="recall-primary" type="button" :disabled="sessionSaved" @click="saveSession">{{ sessionSaved ? '已保存' : '保存本次练习' }}</button></div>
       </div>
       <div v-if="reviewAssignment" class="recall-bottom-actions"><button class="recall-text" type="button" @click="emit('return-review')">← 返回今日任务</button><button v-if="sessionSaved && reviewRemainingCount > 0" class="recall-primary" type="button" @click="emit('advance-review')">默写下一篇</button></div>
@@ -758,19 +953,140 @@ function assignExistingTime(entry: StudyTimeEntry) {
 <style scoped>
 .recall-review-context{display:flex;align-items:center;justify-content:space-between;gap:12px;max-width:1180px;margin:0 auto 18px;padding:12px 16px;border:1px solid #d9c4ff;border-radius:9px;background:#f8f3ff;color:#614396;font-size:13px}
 .recall-review-context span{color:#74678d}
-.recall-page{--ink:#221f2a;--muted:#746f7a;--line:#eee4e5;min-width:0;padding:36px clamp(22px,4vw,54px) 48px;color:var(--ink);background:#faf8f6}
-.recall-page h2,.recall-page h3,.recall-page p{margin:0}.recall-page button{font-weight:500}.recall-page strong,.recall-page b,.recall-page h2,.recall-page h3{font-weight:500}.recall-page input,.recall-page textarea,.recall-page select{font:inherit;font-weight:400}.recall-page button:disabled{opacity:.55;cursor:not-allowed}
-.recall-header,.recall-steps,.recall-choose,.recall-practice-grid,.recall-result{max-width:1180px;margin-left:auto;margin-right:auto}
-.recall-header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:23px}.recall-header h2{font-size:27px;letter-spacing:-.02em}.recall-header p,.recall-section-head p,.recall-result-head p,.recall-save-head p{margin-top:7px;color:var(--muted);font-size:13px;line-height:1.5}.recall-source{padding:8px 13px;border:1px solid #e6dcf0;border-radius:99px;background:#f1ecf7;color:#756491;font-size:12px;white-space:nowrap}
-.recall-steps{display:flex;gap:9px;margin-bottom:18px}.recall-steps button{display:flex;flex:1;align-items:center;gap:10px;min-height:54px;padding:11px 16px;border:1px solid var(--line);border-radius:9px;background:#fff;color:#8a8490;text-align:left;box-shadow:0 7px 20px rgba(72,62,92,.04)}.recall-steps button.active{border-color:#f1c5d0;background:#fff4f6;color:#c85670}.recall-steps button.done{color:#6d7295}.recall-steps button span{display:grid;place-items:center;width:24px;height:24px;border-radius:50%;background:#f4f0f3;font-size:12px}.recall-steps button.active span{background:#ea7186;color:#fff}.recall-steps button.done span{background:#eeebf6}
-.recall-card{min-width:0;border:1px solid rgba(122,119,185,.16);border-radius:12px;background:#fff;box-shadow:0 14px 34px rgba(72,62,92,.07)}.recall-choose{padding:27px 30px}.recall-section-head,.recall-head-actions,.recall-toolbar,.recall-entry,.recall-entry-actions,.recall-bottom-actions,.recall-result-head,.recall-save-head,.recall-save-foot{display:flex;align-items:center;justify-content:space-between;gap:16px}.recall-section-head{align-items:flex-start;margin-bottom:20px}.recall-section-head h3{font-size:19px}.recall-section-head p{font-size:12px}.recall-head-actions{gap:10px;flex-wrap:wrap}.recall-page button{border-radius:7px;padding:10px 15px;font-size:13px}.recall-primary{border:1px solid transparent;color:#fff;background:linear-gradient(135deg,#7a77b9,#6f58b9);box-shadow:0 8px 18px rgba(122,119,185,.18)}.recall-primary:hover:not(:disabled){background:linear-gradient(135deg,#6e6aab,#6350a8)}.recall-secondary{border:1px solid #d7c9e8;color:#71649c;background:#fff}.recall-ghost{border:1px solid #e7dee8;color:#605a6b;background:#fff}.recall-text{border:0;color:#7a70a6;background:transparent}.recall-text.danger{color:#c65b71}.recall-segmented{display:flex;gap:2px;padding:3px;border-radius:8px;background:#f4eff5}.recall-segmented button{border:0;padding:8px 16px;color:#817b87;background:transparent;font-size:12px}.recall-segmented button.active{color:#c4536d;background:#fff;box-shadow:0 2px 8px rgba(72,62,92,.1)}
-.recall-form{margin-bottom:17px;padding:21px 22px;border:1px solid #e9e0ee;border-radius:9px;background:#fbf9fc}.recall-form h3{margin-bottom:16px;font-size:16px}.recall-form-grid{display:grid;grid-template-columns:130px minmax(0,1fr);gap:12px}.recall-form-grid label,.recall-link{display:grid;gap:7px;color:#514a59;font-size:12px;font-weight:500}.recall-form-grid .wide{grid-column:1/-1}.recall-form-grid input,.recall-form-grid select,.recall-form-grid textarea,.recall-toolbar input,.recall-link select,.recall-editor{width:100%;border:1px solid #ded7e2;border-radius:7px;padding:10px 12px;color:var(--ink);background:#fff}.recall-form-grid textarea{min-height:135px;resize:vertical;line-height:1.65}.recall-form p{margin-top:12px;color:var(--muted);font-size:12px}.recall-form-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:15px}.recall-feedback{min-height:16px;margin-bottom:13px!important;color:#54846c;font-size:12px}.recall-feedback.error,.recall-save-foot .error{color:#b8566d}.recall-toolbar{margin-bottom:15px}.recall-toolbar input{width:min(340px,100%);font-size:13px}.recall-toolbar span,.recall-entry p,.recall-muted{color:#817b86;font-size:12px}.recall-list{display:grid;gap:10px}.recall-entry{padding:16px 18px;border:1px solid #ece5e9;border-radius:9px}.recall-entry:hover{border-color:#d9c8df;background:#fffdfd}.recall-entry-main{min-width:0}.recall-entry-title,.recall-practice-title{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.recall-entry-title strong{font-size:14px}.recall-badge,.recall-familiarity-tag{padding:3px 7px;border-radius:5px;color:#7763a8;background:#f1ecf9;font-size:11px;font-weight:500}.recall-badge.sst{color:#be5e7a;background:#fff0f4}.recall-familiarity-tag{color:#7a648e;background:#f7f1f8}.recall-entry p{margin-top:7px}.recall-preview{overflow:hidden;max-width:690px;text-overflow:ellipsis;white-space:nowrap}.recall-entry-actions{flex-shrink:0;gap:8px}.recall-entry-actions .recall-primary{white-space:nowrap}.recall-empty{padding:32px 20px;border:1px dashed #e8dce5;border-radius:8px;background:#fcfafb;color:var(--muted);font-size:13px;text-align:center}
-.recall-entry{flex-wrap:wrap}.recall-entry-main{flex:1 1 280px}.recall-template-tag{padding:3px 7px;border-radius:5px;background:#eef4ff;color:#5e70a1;font-size:11px;font-weight:500}.recall-entry-template-editor{flex:1 0 100%;min-width:0;display:grid;gap:9px;padding-top:15px;border-top:1px solid #ece5e9}.recall-entry-template-editor label{color:#514a59;font-size:12px;font-weight:500}.recall-entry-template-editor p{margin:0;color:var(--muted);font-size:12px;line-height:1.6}.recall-entry-template-editor code{padding:2px 4px;border-radius:4px;background:#f1ecfa;color:#665394}.recall-entry-template-editor textarea{width:100%;min-height:120px;padding:11px 12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:13px;line-height:1.6;resize:vertical}.recall-entry-template-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-.recall-template-setup textarea[readonly],.recall-entry-template-editor textarea[readonly]{background:#f7f5f8;color:#514a59;cursor:default}
+.recall-page {
+  --ink: #1e2433;
+  --muted: #525b6e;
+  --line: #ece8f0;
+  --rose: #c23b5b;
+  --purple: #5b46b8;
+  min-width: 0;
+  padding: 24px clamp(20px, 2vw, 36px) 48px;
+  color: var(--ink);
+  background: #f8f6f3;
+  overflow-wrap: anywhere;
+}
+.recall-page > * { max-width: 1320px; margin-inline: auto; }
+.recall-page :is(h2,h3,p) { margin: 0; }
+.recall-page :is(strong,b,h2,h3,h4) { font-weight: 600; }
+.recall-page button { border-radius: 9px; padding: 8px 13px; font-size: 13px; font-weight: 500; }
+.recall-page :is(input,textarea,select) { font-family: inherit; font-weight: 400; }
+.recall-page button:disabled { cursor: not-allowed; }
+.recall-page button:disabled:not(.recall-steps button) { opacity: .55; }
+.recall-header, .recall-result-head, .recall-bottom-actions, .recall-save-head, .recall-save-foot,
+.recall-section-head, .recall-toolbar, .recall-entry-title, .recall-entry-actions, .recall-practice-title,
+.type-heading, .type-counts, .template-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.recall-header { margin-bottom: 18px; }
+.recall-header h2 { font-size: 22px; }
+.recall-header p, .recall-result-head p, .recall-save-head p { margin-top: 5px; font-size: 13px; line-height: 1.5; color: var(--muted); }
+.recall-source, .recall-clock { padding: 6px 12px; border-radius: 99px; color: var(--purple); background: #f2eefd; font-size: 12px; }
+.recall-page .review-back { display: block; width: 100%; text-align: left; padding: 0 0 12px; }
+.recall-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.recall-page .recall-steps button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  color: #525b6e;
+  background: white;
+}
+.recall-steps button span { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; background: #eceaf2; font-size: 12px; font-weight: 600; }
+.recall-page .recall-steps button[aria-current] { color: var(--rose); background: #fdf1f3; border-color: #f4ced7; font-weight: 600; }
+.recall-steps [aria-current] span { color: white; background: var(--rose); }
+.recall-card { min-width: 0; border: 1px solid var(--line); border-radius: 14px; background: white; box-shadow: 0 2px 10px #1e243308; }
+.recall-types, .recall-choose { padding: 22px; }
+.recall-types h3, .recall-section-head h3 { font-size: 17px; }
+.type-grid, .recall-list { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.type-grid { margin-top: 18px; }
+.type-card, .recall-badge { --accent: #d87945; --deep: #9a3412; --soft: #ffe8dc; }
+.type-card.sst, .recall-badge.sst { --accent: #cf5f79; --deep: #a32c49; --soft: #fce6ed; }
+.recall-page .type-card {
+  min-width: 0;
+  padding: 20px;
+  color: var(--ink);
+  text-align: left;
+  border: 1px solid color-mix(in srgb,var(--accent) 32%,white);
+  background: linear-gradient(135deg,color-mix(in srgb,var(--soft) 48%,white),white 80%);
+  border-radius: 16px;
+}
+.recall-page .type-card:hover { border-color: var(--accent); box-shadow: 0 5px 15px #1e24330c; }
+.type-heading { justify-content: flex-start; gap: 8px; }
+.type-heading strong { font-size: clamp(13px, 1.05vw, 14px); }
+.type-heading small { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; }
+.recall-badge, .type-enter { flex: none; padding: 4px 9px; border-radius: 7px; background: var(--soft); color: var(--deep); font-size: 12px; font-weight: 600; }
+.type-heading .recall-badge { background: var(--accent); color: white; font-size: 16px; padding: 11px 9px; border-radius: 12px; }
+.type-enter, .recall-text, .type-counts > span, .recall-clock { display: inline-flex; align-items: center; gap: 5px; }
+.type-enter, .recall-clock { margin-left: auto; }
+.level-bar { display: flex; overflow: hidden; margin: 22px 0 12px; height: 8px; border-radius: 8px; background: #eceaf2; }
+.level-bar i:nth-child(1) { background: #c23b5b; }
+.level-bar i:nth-child(2) { background: #b45309; }
+.level-bar i:nth-child(3) { background: #1d4ed8; }
+.level-bar i:nth-child(4) { background: #157347; }
+.type-counts { justify-content: flex-start; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.recall-primary { border: 1px solid transparent; color: white; background: linear-gradient(135deg,#654ec8,#795edd); white-space: nowrap; }
+.recall-secondary { border: 1px solid #ddd4f8; color: var(--purple); background: white; }
+.recall-text { border: 0; color: var(--purple); background: transparent; }
+.recall-text.danger, .recall-save-foot .error { color: var(--rose); }
+.recall-primary:hover, .recall-secondary:hover, .recall-text:hover { filter: brightness(.93); }
+.recall-section-head { justify-content: flex-start; margin-bottom: 16px; }
+.recall-section-head p { color: var(--muted); font-size: 12px; }
+.recall-section-head button { padding-left: 0; }
+.template-summary { margin-bottom: 16px; padding: 9px 14px; border: 1px solid #e4dcf7; background: #f8f5fe; border-radius: 12px; color: var(--purple); font-size: 13px; }
+.template-summary span, .recall-practice-title h3 { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.template-summary span { flex: 1; color: var(--muted); font-size: 12px; }
+.recall-toolbar { margin-bottom: 16px; color: var(--muted); font-size: 12px; }
+.recall-toolbar label { display: flex; flex: 1; align-items: center; position: relative; }
+.recall-toolbar svg { flex: none; }
+.recall-toolbar label > svg { position: absolute; left: 12px; }
+.recall-toolbar input, .recall-editor { width: 100%; min-width: 0; border: 1px solid #ded7e2; border-radius: 9px; padding: 10px 12px; color: var(--ink); background: #fff; }
+.recall-toolbar input { padding-left: 36px; font-size: 13px; }
+.level-filters, .entry-meta, .recall-options { display: flex; align-items: center; gap: 6px; }
+.level-filters button { display: flex; align-items: center; height: 31px; padding: 3px 6px; font-size: 12px; background: white; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; }
+.level-filters [aria-pressed=true], .recall-levels label:has(:checked) { border-color: var(--purple); background: #f2eefd; color: var(--purple); }
+.recall-list { align-items: start; }
+.recall-entry { min-width: 0; padding: 16px; border: 1px solid var(--line); border-radius: 13px; }
+.recall-entry:hover { border-color: #d9c8ef; }
+.recall-entry-title strong { font-size: 14px; }
+.recall-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: 12px; margin-top: 8px !important; }
+.entry-meta { margin: 12px 0; flex-wrap: wrap; }
+.entry-meta span, .unrated { flex: none; max-width: 100%; padding: 3px 7px; color: var(--muted); background: #f4f2f8; font-size: 11px; border-radius: 6px; }
+.entry-meta .recall-template-tag { background: #eff6ff; color: #315194; }
+.recall-entry-actions { justify-content: flex-end; gap: 8px; }
+.recall-entry-template-editor { margin-top: 14px; grid-template-columns: minmax(0,1fr); }
+.recall-entry-template-editor .recall-template-save-foot { flex-wrap: wrap; }
+.recall-entry-template-editor .recall-entry-template-actions { margin-left: auto; }
+.recall-empty { padding: 32px; color: var(--muted); font-size: 13px; text-align: center; }
+.recall-practice-grid { display: grid; grid-template-columns: minmax(0,1fr) 250px; gap: 16px; }
+.recall-practice { padding: 18px; }
+.recall-practice-title { justify-content: flex-start; gap: 9px; color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.recall-practice-title h3 { flex: 0 1 auto; font-size: 16px; color: var(--ink); }
+.recall-practice-title > :not(h3) { flex: none; }
+.recall-practice .recall-prompt { margin-top: 12px; padding: 10px 12px; background: #f8f7fb; font-size: 13px; color: var(--muted); line-height: 1.6; border-radius: 9px; }
+.recall-options { margin: 14px 0 18px; padding-block: 11px; border-block: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; }
+.recall-options .recall-switch, .recall-options button { min-height: 32px; padding: 5px 8px; border-radius: 99px; gap: 6px; }
+.recall-options button { display: inline-flex; align-items: center; margin-left: auto; background: #f2eefd; border: 1px solid #ddd4f8; color: var(--purple); font-size: 12px; }
+.recall-options .recall-switch .track { flex-basis: 26px; width: 26px; height: 15px; }
+.recall-options .recall-switch .track:after { width: 11px; height: 11px; top: 2px; left: 2px; }
+.recall-options .recall-switch input:checked + .track:after { transform: translateX(11px); background: white; }
+.recall-options .recall-switch:has(:disabled) { cursor: default; background: #f5f5f6; }
+.recall-levels label { display: inline-flex; align-items: center; height: 36px; padding: 5px 7px; border: 1px solid var(--line); border-radius: 99px; }
+.recall-levels label:focus-within { outline: 2px solid var(--purple); }
+.recall-field-label small { font-size: 11px; color: var(--muted); }
+.recall-page .level-help { position: relative; width: 18px; height: 18px; margin: 0 6px; padding: 0; border-radius: 50%; border: 1px solid #ddd4f8; color: var(--purple); background: #f2eefd; font-size: 12px; }
+.level-help span { display: none; position: absolute; bottom: calc(100% + 5px); left: -56px; z-index: 2; width: 340px; padding: 12px 14px; font-size: 12px; line-height: 1.8; text-align: left; border-radius: 10px; color: white; background: #30354a; box-shadow: 0 6px 18px #1e243329; }
+.level-help:is(:hover,:focus) span { display: block; }
+.recall-entry-template-editor{flex:1 0 100%;min-width:0;display:grid;gap:9px;padding-top:15px;border-top:1px solid #ece5e9}.recall-entry-template-editor label{color:#514a59;font-size:12px;font-weight:500}.recall-entry-template-editor p{margin:0;color:var(--muted);font-size:12px;line-height:1.6}.recall-entry-template-editor code{padding:2px 4px;border-radius:4px;background:#f1ecfa;color:#665394}.recall-entry-template-editor textarea{width:100%;min-height:120px;padding:11px 12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:13px;line-height:1.6;resize:vertical}.recall-entry-template-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.recall-entry-template-editor textarea[readonly]{background:#f7f5f8;color:#514a59;cursor:default}
 .recall-template-setup{display:grid;gap:9px;margin-bottom:18px;padding:16px 18px;border:1px solid #e9e0ee;border-radius:9px;background:#fbf9fc}.recall-template-setup h4{margin:0;color:#514a59;font-size:14px;font-weight:500}.recall-template-setup p{color:var(--muted);font-size:12px;line-height:1.6}.recall-template-setup code{padding:2px 4px;border-radius:4px;background:#f1ecfa;color:#665394;white-space:normal}.recall-template-setup label{color:#514a59;font-size:12px;font-weight:500}.recall-template-setup textarea{width:100%;min-height:100px;padding:11px 12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:13px;line-height:1.6;resize:vertical}.recall-template-save-foot{display:flex;align-items:center;justify-content:space-between;gap:12px}.recall-template-save-foot span{color:#54846c;font-size:12px}.recall-template-save-foot span.pending{color:#9a6c2d}.recall-template-save-foot span.error{color:#b8566d}
-.recall-practice-grid{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:17px}.recall-practice{padding:28px 30px}.recall-practice-title h3{font-size:20px}.recall-muted{margin:8px 0 17px!important}.recall-options{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:19px}.recall-switch{display:flex;align-items:center;gap:10px;min-height:54px;padding:10px 12px;border:1px solid #e7dfea;border-radius:8px;background:#faf8fc;cursor:pointer}.recall-options .recall-switch:first-child{flex:1 1 290px}.recall-switch input{position:absolute;width:1px;height:1px;opacity:0}.recall-switch .track{position:relative;flex:0 0 39px;width:39px;height:23px;border-radius:99px;background:#bbc7d8}.recall-switch .track:after{position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,35,65,.25);content:'';transition:transform .15s}.recall-switch input:checked + .track{background:#7a77b9}.recall-switch input:checked + .track:after{transform:translateX(16px)}.recall-switch input:focus-visible + .track{outline:2px solid #b99ded;outline-offset:2px}.recall-switch>span:last-child{display:grid;gap:2px}.recall-switch strong{color:#4a4356;font-size:13px}.recall-switch small{color:var(--muted);font-size:11px;font-weight:400}.recall-switch.timer b{min-width:58px;color:#71639f;font-size:17px;font-variant-numeric:tabular-nums;text-align:right}.recall-editor-head{display:flex;justify-content:space-between;gap:12px;margin-bottom:9px;color:#453e50;font-size:13px;font-weight:500}.recall-editor-head span{color:var(--muted)}.recall-editor{display:block;min-height:300px;padding:17px;font-size:15px;line-height:1.8;resize:vertical}.recall-bottom-actions{margin-top:18px}.recall-help{align-self:start;padding:20px;background:#fdfbff}.recall-help h3{font-size:15px}.recall-help p{margin-top:10px;color:var(--muted);font-size:13px;line-height:1.7}.recall-help div{margin-top:17px;padding:12px;border-radius:8px;color:#75649e;background:#f4effa;font-size:12px}
-.recall-answer-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:17px}.recall-answer-toggle .recall-switch{flex:1}.recall-answer-view-count{flex-shrink:0;color:#71639f;font-size:12px;font-weight:500}.recall-answer-preview{max-height:240px;overflow-y:auto;margin-bottom:18px;padding:15px 17px;border:1px solid #dcd1eb;border-radius:8px;background:#f9f6fd}.recall-answer-preview strong{color:#665394;font-size:13px}.recall-answer-preview p{margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere;color:#453e50;font-size:14px;line-height:1.8}
-.recall-template-status{margin:0 0 17px!important;color:#54846c;font-size:12px;line-height:1.5}.recall-template-status.error{color:#b8566d}.recall-slot-editor textarea{display:block;width:100%;height:220px;padding:12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:14px;line-height:1.7;resize:vertical}.recall-slot-editor p{margin-top:8px;color:var(--muted);font-size:12px;line-height:1.5}
+.recall-switch{display:flex;align-items:center;gap:10px;min-height:54px;padding:10px 12px;border:1px solid #e7dfea;border-radius:8px;background:#faf8fc;cursor:pointer}.recall-switch input{position:absolute;width:1px;height:1px;opacity:0}.recall-switch .track{position:relative;flex:0 0 39px;width:39px;height:23px;border-radius:99px;background:#bbc7d8}.recall-switch .track:after{position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,35,65,.25);content:'';transition:transform .15s}.recall-switch input:checked + .track{background:#7a77b9}.recall-switch input:checked + .track:after{transform:translateX(16px)}.recall-switch input:focus-visible + .track{outline:2px solid #b99ded;outline-offset:2px}.recall-switch>span:last-child{display:grid;gap:2px}.recall-switch strong{color:#4a4356;font-size:13px}.recall-switch small{color:var(--muted);font-size:11px;font-weight:400}.recall-editor-head{display:flex;justify-content:space-between;gap:12px;margin-bottom:9px;color:#453e50;font-size:13px;font-weight:500}.recall-editor-head span{color:var(--muted)}.recall-editor{display:block;min-height:300px;padding:17px;font-size:15px;line-height:1.8;resize:vertical}.recall-bottom-actions{margin-top:18px}.recall-help{align-self:start;padding:20px;background:#fdfbff}.recall-help h3{font-size:15px}.recall-help p{margin-top:10px;color:var(--muted);font-size:13px;line-height:1.7}.recall-help div{margin-top:17px;padding:12px;border-radius:8px;color:#75649e;background:#f4effa;font-size:12px}
+.recall-answer-preview{max-height:240px;overflow-y:auto;margin-bottom:18px;padding:15px 17px;border:1px solid #dcd1eb;border-radius:8px;background:#f9f6fd}.recall-answer-preview strong{color:#665394;font-size:13px}.recall-answer-preview p{margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere;color:#453e50;font-size:14px;line-height:1.8}
+.recall-template-status{margin:0 0 17px!important;color:#54846c;font-size:12px;line-height:1.5}.recall-template-status.error{color:#b8566d}.recall-slot-editor textarea{display:block;width:100%;min-height:300px;padding:12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:14px;line-height:1.7;resize:vertical}.recall-slot-editor p{margin-top:8px;color:var(--muted);font-size:12px;line-height:1.5}
 .recall-template-preview{margin:0 0 18px;padding:14px 16px;border:1px solid #e9e0ee;border-radius:8px;background:#fbf9fc}.recall-template-preview strong{color:#665394;font-size:12px}.recall-template-preview p{margin-top:7px;white-space:pre-wrap;overflow-wrap:anywhere;color:#514a59;font-size:13px;line-height:1.7}
 .recall-result-head{padding:20px 23px;margin-bottom:15px}.recall-result-head h3{font-size:19px}.recall-result-head p{font-size:12px}
 .recall-counts,.recall-details>div{display:flex;flex-wrap:wrap;gap:7px}.recall-counts span,.recall-details>div span{padding:8px 10px;border-radius:7px;font-size:12px;font-weight:500}
@@ -787,14 +1103,66 @@ function assignExistingTime(entry: StudyTimeEntry) {
 .recall-submission .recall-answer .extra{text-decoration:line-through}
 .recall-details{margin-top:15px;padding:20px 22px}.recall-details h3{margin-bottom:12px;font-size:15px}.recall-details p{color:var(--muted);font-size:13px}
 .recall-details>div span{max-width:100%;overflow-wrap:anywhere}
-.recall-save{margin-top:16px;padding:23px 25px}.recall-save-head{align-items:flex-start;margin-bottom:17px}.recall-save-head h3{font-size:16px}.recall-save-head p{font-size:12px}.recall-save-head>span{padding:8px 12px;border-radius:7px;color:#6f62a0;background:#f1ecfa;font-size:13px;font-weight:500;white-space:nowrap}.recall-save-time{width:100%;margin-bottom:17px}.recall-save-grid{display:grid;grid-template-columns:1.1fr 1fr;gap:16px}.recall-field-label{display:block;margin-bottom:8px;color:#514a59;font-size:12px;font-weight:500}.recall-levels{display:flex;flex-wrap:wrap;gap:7px}.recall-levels label{cursor:pointer}.recall-levels input{position:absolute;width:1px;height:1px;opacity:0}.recall-levels span{display:inline-flex;align-items:center;min-height:40px;padding:0 14px;border:1px solid #ded7e2;border-radius:7px;color:#6d6671;font-size:13px;font-weight:500}.recall-levels input:checked + span{border-color:#bfb0dc;color:#6d5f9f;background:#f1ecfa}.recall-levels input:focus-visible + span{outline:2px solid #b99ded;outline-offset:2px}.recall-link select{min-height:40px;font-size:13px}.recall-save-foot{margin-top:17px}.recall-save-foot>span{color:var(--muted);font-size:12px;line-height:1.5}.recall-save-foot .recall-primary{white-space:nowrap}
+.recall-save{margin-top:16px;padding:23px 25px}.recall-save-head{align-items:flex-start;margin-bottom:17px}.recall-save-head h3{font-size:16px}.recall-save-head p{font-size:12px}.recall-save-head>span{padding:8px 12px;border-radius:7px;color:#6f62a0;background:#f1ecfa;font-size:13px;font-weight:500;white-space:nowrap}
+.recall-save-time {
+  display: inline-flex;
+  width: auto;
+  min-height: 40px;
+  padding: 7px 14px;
+  margin-bottom: 16px;
+}
+.recall-save-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px 24px;
+  container-type: inline-size;
+}
+.recall-rating { flex: 0 0 auto; }
+.recall-task-choice, .recall-link {
+  display: block;
+  flex: 0 1 280px;
+  min-width: 220px;
+  max-width: 320px;
+  margin: 0;
+}
+/* Flex wrapping happens before shrinking. Reserve room for the rating and both gaps. */
+.recall-task-choice:has(p:only-child) { flex-basis: 320px; }
+@container (width < 928px) {
+  .recall-save-grid:has(.recall-task-choice):has(.recall-link) > :is(.recall-task-choice, .recall-link) {
+    flex-basis: calc(50cqi - 184px);
+  }
+}
+.recall-field-label, .recall-task-choice label, .recall-link > span {
+  display: flex;
+  align-items: center;
+  min-height: 20px;
+  margin-bottom: 8px;
+  color: #514a59;
+  font-size: 12px;
+  font-weight: 500;
+}
+.recall-levels { display: flex; gap: 7px; }
+.recall-levels label { cursor: pointer; }
+.recall-levels input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.recall-save-grid select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid #ded7e2;
+  border-radius: 9px;
+  color: var(--ink);
+  background: #fff;
+  font-size: 13px;
+}
+.recall-task-choice p { color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.recall-task-choice select + p { margin-top: 5px; }
+.recall-task-choice p:only-child { margin-top: 28px; display: flex; align-items: center; min-height: 36px; }
+.recall-save-foot{margin-top:17px}.recall-save-foot>span{color:var(--muted);font-size:12px;line-height:1.5}.recall-save-foot .recall-primary{white-space:nowrap}
 .recall-result-part+.recall-result-part{margin-top:18px}.recall-result-part>h3{margin:0 0 9px;color:#665394;font-size:14px}
-.recall-task-choice{display:grid;gap:8px;margin:0 0 18px}.recall-task-choice label{color:#514a59;font-size:12px;font-weight:500}.recall-task-choice select{width:100%;min-height:42px;padding:9px 11px;border:1px solid #ded7e2;border-radius:7px;color:var(--ink);background:#fff;font-size:13px}.recall-task-choice p{color:var(--muted);font-size:12px;line-height:1.5}
 .recall-unassigned{display:grid;gap:10px;margin-top:22px;padding-top:20px;border-top:1px solid var(--line)}.recall-unassigned h3{font-size:15px}.recall-unassigned>p,.recall-unassigned small{color:var(--muted);font-size:12px;line-height:1.5}.recall-unassigned-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(180px,260px) auto;align-items:center;gap:10px;padding:12px;border:1px solid var(--line);border-radius:8px}.recall-unassigned-row>span{overflow-wrap:anywhere;font-size:13px}.recall-unassigned-row select{min-width:0;min-height:39px;padding:8px 10px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:12px}.recall-unassigned .recall-assignment-status{color:#54846c}
 .recall-page input:focus,.recall-page textarea:focus,.recall-page select:focus{outline:2px solid rgba(122,119,185,.42);outline-offset:1px}
-@media(max-width:1050px){.recall-practice-grid{grid-template-columns:1fr}.recall-help{display:none}}
-@media(max-width:850px){.recall-page{padding:25px 22px}.recall-compare,.recall-save-grid{grid-template-columns:1fr}.recall-entry{align-items:flex-start;flex-direction:column}.recall-entry-actions{width:100%}.recall-entry-actions .recall-primary{flex:1}}
-@media(max-width:700px){.recall-page{padding:22px 15px}.recall-header{display:block}.recall-source{display:inline-block;margin-top:12px}.recall-steps button{justify-content:center;padding:9px 4px;font-size:11px}.recall-steps button span{width:20px;height:20px}.recall-choose,.recall-practice,.recall-save{padding:19px}.recall-compare-heading,.recall-answer{padding-inline:19px}.recall-section-head,.recall-result-head,.recall-toolbar,.recall-save-head,.recall-save-foot{align-items:stretch;flex-direction:column}.recall-head-actions{justify-content:flex-start}.recall-toolbar input{width:100%}.recall-preview{white-space:normal}.recall-unassigned-row{grid-template-columns:1fr}.recall-bottom-actions{align-items:stretch;flex-direction:column-reverse}.recall-bottom-actions button,.recall-save-foot button{width:100%}}
-@media(max-width:700px){.recall-answer-toggle{align-items:stretch;flex-direction:column;gap:7px}.recall-answer-view-count{align-self:flex-end}.recall-save-head>span{white-space:normal}}
-@media(max-width:440px){.recall-steps{gap:4px}.recall-steps button span{display:none}.recall-form-grid{grid-template-columns:1fr}.recall-form-grid .wide{grid-column:auto}.recall-options{display:grid}.recall-switch.timer{justify-content:space-between}}
 </style>

@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, Ellipsis, Flag, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
+import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
+import FamiliarityPill from './FamiliarityPill.vue';
 import FloatingTimer from './FloatingTimer.vue';
 import ProgressPage from './ProgressPage.vue';
 import SettingsPage from './SettingsPage.vue';
 import NotesPage from './NotesPage.vue';
 import AnswersPage from './AnswersPage.vue';
 import {
-  entriesToTimeLogs, examTypeFromName, familiarityOptions, frequencyTypes,
+  entriesToTimeLogs, examTypeFromName, frequencyTypes,
   inferStartAt, isFamiliarity, normalizeData, normalizeStudyTimeEntries,
   normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, taskInitials,
   taskPriorityOptions, timerTypeLabels,
@@ -41,13 +42,13 @@ const tabs = [
   ['answers', '答案库'],
   ['recall', '默写检查'],
 ] as const;
-const sidebarItems: { key: (typeof tabs)[number][0]; label: string; icon: string }[] = [
-  { key: 'today', label: '今日任务', icon: '📌' },
-  { key: 'settings', label: '计划设置', icon: '🗓️' },
-  { key: 'progress', label: '进度统计', icon: '📊' },
-  { key: 'notes', label: '每日备注', icon: '📝' },
-  { key: 'answers', label: '答案库', icon: '📚' },
-  { key: 'recall', label: '默写检查', icon: '✍️' },
+const sidebarItems: { key: (typeof tabs)[number][0]; label: string; icon: typeof CalendarDays }[] = [
+  { key: 'today', label: '今日任务', icon: ClipboardList },
+  { key: 'settings', label: '计划设置', icon: CalendarDays },
+  { key: 'progress', label: '进度统计', icon: ChartColumn },
+  { key: 'notes', label: '每日备注', icon: NotebookPen },
+  { key: 'answers', label: '答案库', icon: Library },
+  { key: 'recall', label: '默写检查', icon: PenLine },
 ];
 type PomodoroDurationSeconds = 5 | 1500 | 1800 | 2700;
 type PomodoroStage = 'focus' | 'break';
@@ -635,18 +636,11 @@ const previousCompletedPlan = computed(() => {
     isPreviousCycle: true,
   };
 });
-const planOverviewItems = computed(() => [
-  ...(previousCompletedPlan.value ? [previousCompletedPlan.value] : []),
-  ...phaseProgress.value.map((item) => ({ ...item, isPreviousCycle: false })),
-]);
 const overviewMockExams = computed(() => phaseProgress.value
   .flatMap((item) => (item.mockExams || []).map((exam) => ({ ...exam, phaseId: item.id })))
   .sort((a, b) => a.date.localeCompare(b.date)));
 const featuredMockExam = computed(() => {
-  const pending = overviewMockExams.value.filter((exam) => !exam.completed);
-  return pending.find((exam) => exam.date >= todayIso())
-    || pending[pending.length - 1]
-    || overviewMockExams.value[overviewMockExams.value.length - 1];
+  return overviewMockExams.value.find((exam) => !exam.completed && exam.date >= currentDate.value);
 });
 
 const dailyAmountTask = computed(() => data.value.tasks.find((task) => task.id === dailyAmountTaskId.value && task.planStatus === 'active'));
@@ -721,8 +715,29 @@ const filteredTaskProgressRows = computed(() => taskProgressRows.value.filter((t
 }));
 
 const activePhaseProgress = computed(() => phaseProgress.value.find((item) => item.id === phase.value?.id) || phaseProgress.value[0]);
-const activePhaseDeadlineDays = computed(() => activePhaseProgress.value ? daysBetweenInclusive(todayIso(), activePhaseProgress.value.endDate) : 0);
+function daysUntil(date: string) {
+  return Math.max(0, daysBetweenInclusive(todayIso(), date) - 1);
+}
 
+const badgeInk: Record<string, string> = {
+  RA: '#991B1B', RS: '#9D174D', WE: '#9F4215', SWT: '#9A4A0E', WFD: '#8A6208',
+  SGD: '#3F6212', RL: '#166534', FIB: '#115E59', 'FIB-L': '#115E59',
+  'FIB-R': '#115E59', 'FIB-RW': '#075985', HIW: '#1E40AF', ASQ: '#3730A3',
+  RP: '#5B21B6', DI: '#6B21A8', RTS: '#9D174D', SST: '#9F1239',
+};
+
+function taskCardTitle(task: Task & { initials: string }) {
+  const name = taskDisplayName(task);
+  const prefix = task.initials + ' ';
+  return name.startsWith(prefix) ? name.slice(prefix.length) : name;
+}
+
+function taskTimerLabel(id: string) {
+  if (isTimerRunning('task', id)) return '计时中';
+  if (isTimerPaused('task', id)) return runningTimer.value?.pendingEntry ? '待保存' : '已暂停';
+  const seconds = savedTimeSeconds('task', id);
+  return seconds ? Math.floor(seconds / 60) + '分' + String(seconds % 60).padStart(2, '0') + '秒' : '计时';
+}
 
 onMounted(() => {
   timerInterval = window.setInterval(() => {
@@ -3347,6 +3362,7 @@ const settingsCallbacks = {
   <main>
     <FloatingTimer
       ref="floatingTimer"
+      :accent="runningTimer?.type === 'mock' ? '#C23B5B' : taskAccentByName(runningTimer?.name || lastTimerName)"
       :name="runningTimer?.name || lastTimerName"
       :seconds="formatTimerDisplay(runningTimer?.pendingEntry?.durationSeconds ?? (runningTimer ? currentTimerSeconds() : lastTimerSeconds))"
       :paused="runningTimer?.paused ?? true"
@@ -3378,7 +3394,7 @@ const settingsCallbacks = {
           type="button"
           @click="tab = item.key"
         >
-          <span class="nav-emoji" aria-hidden="true">{{ item.icon }}</span>
+          <component :is="item.icon" :size="17" :stroke-width="2" aria-hidden="true" />
           <span>{{ item.label }}</span>
         </button>
       </nav>
@@ -3411,73 +3427,6 @@ const settingsCallbacks = {
     <RecallPage v-show="tab === 'recall'" :data="data" :active="tab === 'recall'" :today-task-ids="activeTodayTaskRows.map(task => task.id)" :save-progress="saveLocal" :review-target="recallReviewTarget" @advance-review="advanceRecallReview" @return-review="tab = 'today'" />
 
     <section v-if="tab === 'today'" class="page dashboard-page">
-      <section class="plan-strip">
-        <div>
-          <CalendarDays class="plan-strip-icon" :size="18" stroke-width="2.4" aria-hidden="true" />
-          <span>计划开始日期</span>
-          <strong>{{ data.settings.startDate }}</strong>
-        </div>
-        <div>
-          <Flag class="plan-strip-icon" :size="18" stroke-width="2.4" aria-hidden="true" />
-          <span>最终截止日期（考试日期）</span>
-          <strong>{{ data.settings.deadline }}</strong>
-        </div>
-        <div>
-          <Hourglass class="plan-strip-icon" :size="18" stroke-width="2.4" aria-hidden="true" />
-          <span>距离总计划截止日期</span>
-          <strong>{{ activePhaseDeadlineDays }} 天</strong>
-        </div>
-        <button class="soft-button" type="button" @click="tab = 'settings'">修改计划</button>
-      </section>
-
-      <section class="dashboard-card phase-overview">
-        <h2>总计划进度</h2>
-        <div class="phase-overview-layout">
-          <div class="phase-overview-grid phase-overview-flow">
-            <article
-              v-for="item in planOverviewItems"
-              :key="item.id"
-              class="phase-step-card"
-              :class="{ current: !item.isPreviousCycle && item.id === activePhaseProgress?.id, completed: item.isPreviousCycle || item.status === '已完成' }"
-              :style="{ '--phase-color': item.isPreviousCycle || item.status === '已完成' ? '#8eaa98' : item.accent }"
-            >
-              <span class="phase-step-icon" aria-hidden="true">
-                <Check v-if="item.isPreviousCycle || item.status === '已完成'" :size="18" stroke-width="2" />
-                <Flag v-else-if="item.id === activePhaseProgress?.id" :size="18" stroke-width="2" />
-                <ClipboardList v-else :size="18" stroke-width="2" />
-              </span>
-              <b class="phase-status-corner" :class="{ active: !item.isPreviousCycle && item.status === '进行中', completed: item.isPreviousCycle || item.status === '已完成' }">{{ item.status }}</b>
-              <strong>{{ item.id === activePhaseProgress?.id && !item.isPreviousCycle ? '当前计划' : item.name }}</strong>
-              <small>{{ item.startDate.slice(5).replace('-', '.') }} - <em>{{ item.endDate.slice(5).replace('-', '.') }}</em></small>
-              <div class="phase-step-progress">
-                <span class="progress-track"><i :style="{ width: `${item.percent}%`, background: item.isPreviousCycle || item.status === '已完成' ? 'linear-gradient(90deg, #b8bec6, #959da8)' : item.accent }" /></span>
-                <b>{{ item.percent }}%</b>
-              </div>
-              <span class="phase-count">{{ item.isPreviousCycle ? `${item.done} 题` : `${item.done} / ${item.target}` }}</span>
-              <span class="phase-extra-info">
-                <em v-if="item.isPreviousCycle">计划已结束</em>
-                <em v-else-if="item.status === '已完成'">计划已完成</em>
-                <em v-else>剩余 <b>{{ item.remainingDays }} 天</b></em>
-              </span>
-            </article>
-          </div>
-          <section class="phase-mock-overview" aria-label="模考日安排">
-            <button
-              class="phase-mock-overview-card"
-              type="button"
-              :aria-label="featuredMockExam ? `查看模考日安排：${featuredMockExam.name} ${featuredMockExam.date}，共 ${overviewMockExams.length} 场` : '去添加模考日'"
-              @click="tab = 'settings'"
-            >
-              <span class="phase-mock-overview-icon"><CalendarDays :size="24" stroke-width="1.8" aria-hidden="true" /></span>
-              <strong>模考日</strong>
-              <time v-if="featuredMockExam" :datetime="featuredMockExam.date">{{ featuredMockExam.date.slice(5).replace('-', '.') }}</time>
-              <span v-else class="phase-mock-overview-placeholder">尚未安排</span>
-              <small>{{ overviewMockExams.length > 1 ? `共 ${overviewMockExams.length} 场` : featuredMockExam ? '查看安排' : '去添加' }}</small>
-            </button>
-          </section>
-        </div>
-      </section>
-
       <section class="dashboard-card today-card">
         <div class="dashboard-title">
           <div>
@@ -3494,34 +3443,49 @@ const settingsCallbacks = {
               type="button"
               @click="openPomodoro"
             >
-              <span class="pomodoro-launch-icon" aria-hidden="true">🍅</span>
+              <Clock :size="17" stroke-width="2" aria-hidden="true" />
               {{ pomodoroLaunchLabel() }}
             </button>
+            <button class="soft-button" type="button" @click="tab = 'settings'">修改计划</button>
             <button class="primary-action" type="button" @click="tab = 'settings'">更新完成进度</button>
           </div>
         </div>
 
-        <div v-if="activePhaseProgress" class="phase-banner">
-          <div>
-            <span>当前计划</span>
-            <div class="phase-banner-plan-line">
-              <strong>{{ activePhaseProgress.name }}</strong>
-              <span class="phase-banner-dates">{{ activePhaseProgress.startDate }} 至 {{ activePhaseProgress.endDate }}</span>
+        <div class="today-overview">
+          <article v-if="activePhaseProgress" class="plan-summary">
+            <div class="plan-metrics">
+              <div class="plan-caption">
+                <strong>{{ activePhaseProgress.name }}</strong><span>{{ activePhaseProgress.status }}</span>
+                <small>{{ data.settings.startDate }} ~ {{ data.settings.deadline }}</small>
+              </div>
+              <div class="task-numbers"><span>总题量 <strong>{{ activePhaseProgress.done }} / {{ activePhaseProgress.target }}</strong></span><b>{{ activePhaseProgress.percent }}%</b></div>
+              <div class="task-line"><i :style="{ width: activePhaseProgress.percent + '%' }" /></div>
+              <small v-if="previousCompletedPlan">上一轮计划 {{ previousCompletedPlan.startDate }} ~ {{ previousCompletedPlan.endDate }} · 已完成 {{ previousCompletedPlan.done }} 题</small>
             </div>
-          </div>
-          <div>
-            <span>任务进度</span>
-            <div class="progress slim"><span :style="{ width: `${activePhaseProgress.percent}%`, background: activePhaseProgress.accent }" /></div>
-            <b>{{ activePhaseProgress.percent }}%</b>
-          </div>
-          <div>
-            <span>计划剩余天数</span>
-            <strong>{{ activePhaseProgress.remainingDays }} 天</strong>
-          </div>
-          <div>
-            <span>计划状态</span>
-            <strong>{{ activePhaseProgress.status }}</strong>
-          </div>
+            <div class="exam-countdown">
+              <Hourglass :size="40" />
+              <div>
+                <span>{{ todayIso() > data.settings.deadline ? '考试日期已过' : '距考试还有' }}</span>
+                <div><strong>{{ daysUntil(data.settings.deadline) }}</strong> 天</div>
+                <span>已学 {{ activePhaseProgress.days - activePhaseProgress.remainingDays }} / {{ activePhaseProgress.days }} 天</span>
+              </div>
+            </div>
+          </article>
+          <article class="mock-summary">
+            <template v-if="featuredMockExam">
+              <time :datetime="featuredMockExam.date">{{ Number(featuredMockExam.date.slice(5, 7)) }}月<strong>{{ featuredMockExam.date.slice(8) }}</strong></time>
+              <div>
+                最近一次模考 <span>{{ daysUntil(featuredMockExam.date) ? '还有 ' + daysUntil(featuredMockExam.date) + ' 天' : '今天' }}</span>
+                <strong :title="featuredMockExam.name">{{ featuredMockExam.name }}</strong>
+                <small>{{ featuredMockExam.date }} · 已排期共 {{ overviewMockExams.length }} 场</small>
+              </div>
+            </template>
+            <template v-else>
+              <CalendarDays :size="26" />
+              <div><strong>{{ overviewMockExams.length ? '暂无待考模考' : '尚未安排模考' }}</strong><small>前往计划设置添加模考日期</small></div>
+            </template>
+            <button type="button" @click="tab = 'settings'">管理</button>
+          </article>
         </div>
 
         <section v-if="todayMockExams.length" class="mock-day-panel">
@@ -3556,63 +3520,67 @@ const settingsCallbacks = {
               </div>
             </div>
           </div>
-          <div v-if="group.rows.length" class="dashboard-table today-table">
-            <div class="dashboard-table-head">
-              <span>任务</span><span>计时</span><span>今日目标</span><span>今日进度</span><span>当前进度</span><span>状态</span><span>操作</span>
-            </div>
-            <template v-for="task in group.rows" :key="task.id">
-              <div class="dashboard-table-row" :class="{ 'itemized-task-row': task.trackingMode === 'itemized' && isItemizedExpanded(task.id), 'is-today-complete': task.doneToday }">
-                <strong class="task-name-cell">
-                  <span class="task-name-line">{{ taskDisplayName(task) }}<b v-if="task.trackingMode === 'itemized'">背诵型</b></span>
-                  <small><span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span><b v-if="task.roundModeEnabled" class="round-chip" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b><b v-else-if="task.repeatCount > 1" class="round-chip">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b></small>
-                </strong>
-                <span class="timer-entry-cell">
-                  <button class="timer-entry-button" :class="{ 'is-running': isTimerRunning('task', task.id), 'is-paused': isTimerPaused('task', task.id) }" type="button" @click="openTimer('task', task.id, taskDisplayName(task))">{{ timerEntryLabel('task', task.id) }}</button>
-                  <small v-if="savedTimeSeconds('task', task.id) > 0">{{ formatDurationText(savedTimeSeconds('task', task.id)) }}</small>
-                </span>
-                <span class="daily-target-cell">
-                  {{ task.dailyTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}
-                </span>
-                <span class="today-progress-cell" :class="{ boxed: task.trackingMode === 'itemized' }">
-                  <span class="progress-meta">
-                    <strong><span class="today-progress-done">{{ task.todayCompleted }}</span><span class="today-progress-goal"> / {{ task.dailyTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</span></strong>
-                    <b>{{ task.todayPercent }}%</b>
-                  </span>
-                  <span class="progress-track"><i :style="{ width: `${task.todayPercent}%`, background: task.accent }" /></span>
-                  <small class="progress-support-text">{{ task.doneToday ? '今日目标达成' : `剩余 ${task.remainingToday} ${task.trackingMode === 'itemized' ? '篇' : '题'}` }}</small>
-                </span>
-                <span class="today-progress-cell overall-progress-cell">
-                  <span class="progress-meta">
-                    <strong>{{ task.summaryCompleted }} / {{ task.summaryTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</strong>
-                    <b>{{ task.summaryPercent }}%</b>
-                  </span>
-                  <span class="progress-track"><i :style="{ width: `${task.summaryPercent}%`, background: task.accent }" /></span>
-                  <small v-if="currentTaskRoundDeadline(task)" class="progress-support-text" :class="task.roundModeEnabled ? ['round-deadline-text', roundStageClass(task)] : undefined">{{ currentTaskRoundDeadline(task) }}</small>
-                </span>
-                <em :class="task.todayStatus === '超额完成' ? 'status-extra' : task.doneToday ? 'status-ok' : task.todayStatus === '已超时' ? 'status-overdue' : 'status-warn'">{{ task.todayStatus === '超额完成' ? '超额完成' : task.doneToday ? '✓ 已完成' : task.todayStatus }}</em>
-                <span class="row-actions">
-                  <button v-if="task.trackingMode === 'itemized'" class="itemized-open" type="button" @click="toggleItemizedDetails(task.id)">
-                    {{ isItemizedExpanded(task.id) ? '收起详情' : '查看详情' }}
+          <div v-if="group.rows.length" class="task-stream">
+            <article v-for="task in group.rows" :key="task.id" class="study-task" :class="{ achieved: task.doneToday }" :style="{ '--accent': task.accent }">
+              <div class="task-grid">
+                <span class="task-accent-bar" aria-hidden="true" />
+                <div class="task-identity">
+                  <div>
+                    <b :style="{ color: badgeInk[task.initials] || '#1E2433', background: task.initials === 'SGD' ? '#ECFCCB' : task.softColor }">{{ task.initials }}</b>
+                    <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
+                    <span v-if="task.doneToday || task.todayStatus === '已超时'" :class="{ late: !task.doneToday }">{{ task.doneToday && task.todayStatus !== '超额完成' ? '达成' : task.todayStatus }}</span>
+                  </div>
+                  <small>
+                    <span>{{ task.platform }}</span>
+                    <b v-if="task.roundModeEnabled">{{ roundStageLabel(task) }}</b>
+                    <b v-else-if="task.repeatCount > 1">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
+                    <b v-if="task.trackingMode === 'itemized'">背诵型</b>
+                  </small>
+                </div>
+                <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
+                  :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
+                  <i v-if="isTimerRunning('task', task.id)" /><Play v-else :size="11" fill="currentColor" />{{ taskTimerLabel(task.id) }}
+                </button>
+                <div class="task-daily">
+                  <div class="task-ring">
+                    <svg viewBox="0 0 40 40" width="40" height="40" fill="none" stroke-width="3.6" aria-hidden="true">
+                      <circle cx="20" cy="20" r="16" stroke="#EFEBF5" />
+                      <circle cx="20" cy="20" r="16" pathLength="100" :stroke-dasharray="Math.min(100, task.todayPercent) + ' 100'" stroke="currentColor" stroke-linecap="round" transform="rotate(-90 20 20)" v-if="task.todayPercent > 0" />
+                    </svg>
+                    <Check v-if="task.doneToday" :size="18" /><b v-else>{{ task.todayPercent }}%</b>
+                  </div>
+                  <div>
+                    <strong>{{ task.todayCompleted }}</strong> / {{ task.dailyTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}
+                    <small>{{ task.doneToday ? '今日目标已完成' : '剩余 ' + task.remainingToday + (task.trackingMode === 'itemized' ? ' 篇' : ' 题') }}</small>
+                  </div>
+                </div>
+                <div class="task-total">
+                  <div class="task-numbers"><span>{{ task.summaryCompleted }} / {{ task.summaryTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</span><b>{{ task.summaryPercent }}%</b></div>
+                  <div class="task-line"><i :style="{ width: task.summaryPercent + '%' }" /></div>
+                  <small>{{ currentTaskRoundDeadline(task) }}</small>
+                </div>
+                <div class="task-controls">
+                  <button v-if="task.trackingMode === 'itemized'" class="itemized-open" :aria-expanded="isItemizedExpanded(task.id)" type="button" @click="toggleItemizedDetails(task.id)">
+                    {{ isItemizedExpanded(task.id) ? '收起篇目' : '展开篇目 (' + task.todayCompleted + '/' + task.dailyTarget + ')' }}
+                    <ChevronDown :size="15" stroke-width="2.2" aria-hidden="true" />
                   </button>
-                  <span v-else-if="task.awaitingNextPass" class="manual-action-group">
+                  <span v-else-if="task.awaitingNextPass" class="pass-actions">
                     <button type="button" class="round-complete-button" @click="openPassDialog(task)">开始第 {{ task.currentRound + 1 }} 遍</button>
                     <button v-if="task.canUndoTodayCompletion" type="button" title="撤销一键完成" @click="undoTodayTargetCompletion(task)">
                       <RotateCcw :size="15" aria-hidden="true" />
                     </button>
                   </span>
-                  <span v-else class="manual-action-group">
-                    <span class="manual-stepper">
-                      <button type="button" @click="applyManualAmount(task, -1)">
-                        <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
-                      </button>
-                      <input class="manual-input" type="number" min="0" :value="manualAmount(task.id)" @input="setManualAmount(task.id, ($event.target as HTMLInputElement).value)">
-                      <button type="button" @click="applyManualAmount(task, 1)">
-                        <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
-                      </button>
-                    </span>
-                    <span class="manual-quick-buttons">
-                      <button type="button" @click="setManualAmountValue(task.id, 1)">1</button>
-                      <button type="button" @click="setManualAmountValue(task.id, 2)">2</button>
+                  <span v-else class="task-dock">
+                    <span class="dock-main">
+                      <span class="dock-stepper">
+                        <button type="button" aria-label="减少进度" @click="applyManualAmount(task, -1)">
+                          <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
+                        </button>
+                        <input aria-label="调整步长" type="number" min="0" :value="manualAmount(task.id)" @input="setManualAmount(task.id, ($event.target as HTMLInputElement).value)">
+                        <button type="button" aria-label="增加进度" @click="applyManualAmount(task, 1)">
+                          <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
+                        </button>
+                      </span>
                       <button
                         class="complete-today-button"
                         :class="{ 'is-undo': task.canUndoTodayCompletion }"
@@ -3626,10 +3594,13 @@ const settingsCallbacks = {
                         <Check v-else :size="15" stroke-width="2.8" aria-hidden="true" />
                       </button>
                     </span>
-                    <button v-if="task.roundModeEnabled && task.roundCompleted >= task.roundTarget" class="round-complete-button" type="button" @click="openRoundAdvance(task)">{{ task.roundStage === 3 ? '进入第 4 轮' : '完成本轮' }}</button>
+                    <span class="dock-steps">
+                      <button v-for="step in [1, 2, 5, 10, 20]" :key="step" type="button" :aria-pressed="manualAmount(task.id) === step" @click="setManualAmountValue(task.id, step)">{{ step }}</button>
+                    </span>
                   </span>
-                </span>
+                </div>
               </div>
+              <button v-if="task.trackingMode !== 'itemized' && !task.awaitingNextPass && task.roundModeEnabled && task.roundCompleted >= task.roundTarget" class="round-complete-button" type="button" @click="openRoundAdvance(task)">{{ task.roundStage === 3 ? '进入第 4 轮' : '完成本轮' }}</button>
               <div v-if="task.trackingMode === 'itemized' && isItemizedExpanded(task.id)" class="today-itemized-panel">
                 <section>
                   <h3>完成详情</h3>
@@ -3641,7 +3612,7 @@ const settingsCallbacks = {
                     <article v-for="item in todayDoneItems(task)" :key="item.id">
                       <button type="button" title="取消完成" @click="undoSubItemCompletion(task, item)">✓</button>
                       <strong>{{ item.title }}</strong>
-                      <b :data-familiarity="item.familiarity">{{ item.familiarity }}</b>
+                      <FamiliarityPill :value="item.familiarity" />
                       <label class="done-review-picker">
                         <input
                           type="checkbox"
@@ -3664,7 +3635,7 @@ const settingsCallbacks = {
                         <article v-for="item in group.items" :key="item.id">
                           <button type="button" title="取消完成" @click="undoSubItemCompletion(task, item)">✓</button>
                           <strong>{{ item.title }}</strong>
-                          <b :data-familiarity="item.familiarity">{{ item.familiarity }}</b>
+                          <FamiliarityPill :value="item.familiarity" />
                           <label class="done-review-picker">
                             <input
                               type="checkbox"
@@ -3695,15 +3666,7 @@ const settingsCallbacks = {
                         >
                         {{ item.title }}
                       </label>
-                      <label class="select-control compact-select">
-                        <select
-                          :value="item.familiarity"
-                          @change="updateTodaySubItemFamiliarity(task, item.id, ($event.target as HTMLSelectElement).value as Familiarity)"
-                        >
-                          <option v-for="familiarity in familiarityOptions" :key="familiarity" :value="familiarity">{{ familiarity }}</option>
-                        </select>
-                        <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" aria-hidden="true" />
-                      </label>
+                      <FamiliarityPill :value="item.familiarity" :edit-label="item.title + '的熟练度'" @change="updateTodaySubItemFamiliarity(task, item.id, $event)" />
                     </div>
                   </div>
                   <p v-else-if="task.subItems.length === 0" class="muted">请先在计划设置中新增或批量导入篇目。</p>
@@ -3727,7 +3690,7 @@ const settingsCallbacks = {
                   <button class="review-register-save" type="button" @click="setTomorrowReview(task)">保存</button>
                 </div>
               </div>
-            </template>
+            </article>
           </div>
           <p v-else class="empty-row">暂无待完成任务。</p>
         </section>
@@ -3898,16 +3861,7 @@ const settingsCallbacks = {
                         @change="toggleReviewPlanSubItem(reviewPlanDate(plan), plan, item.id, ($event.target as HTMLInputElement).checked)"
                       >
                       <span>{{ item.title }}</span>
-                      <label class="review-familiarity-select" :data-familiarity="item.familiarity">
-                        {{ item.familiarity }}<ChevronDown :size="13" aria-hidden="true" />
-                        <select
-                          :aria-label="`${item.title}的熟悉度`"
-                          :value="item.familiarity"
-                          @change="updateReviewSubItemFamiliarity(plan.taskId, item.id, ($event.target as HTMLSelectElement).value as Familiarity)"
-                        >
-                          <option v-for="familiarity in familiarityOptions" :key="familiarity" :value="familiarity">{{ familiarity }}</option>
-                        </select>
-                      </label>
+                      <FamiliarityPill :value="item.familiarity" :edit-label="item.title + '的熟练度'" @change="updateReviewSubItemFamiliarity(plan.taskId, item.id, $event)" />
                     </div>
                   </div>
                 </div>
@@ -3923,7 +3877,7 @@ const settingsCallbacks = {
                     <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, -reviewAmount(plan.id))">
                       <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
                     </button>
-                    <input class="manual-input" type="number" min="0" :value="reviewAmount(plan.id)" @input="setReviewAmount(plan.id, ($event.target as HTMLInputElement).value)">
+                    <input aria-label="调整步长" type="number" min="0" :value="reviewAmount(plan.id)" @input="setReviewAmount(plan.id, ($event.target as HTMLInputElement).value)">
                     <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, reviewAmount(plan.id))">
                       <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
                     </button>
@@ -4009,7 +3963,7 @@ const settingsCallbacks = {
             <div v-for="item in task.subItems" :key="item.id" class="subitem-progress-row">
               <strong>{{ item.title }}</strong>
               <span>{{ subItemStatusLabel(item.status) }}</span>
-              <span>{{ item.familiarity }}</span>
+              <FamiliarityPill :value="item.familiarity" />
               <span>{{ item.completedDate || '-' }}</span>
             </div>
           </details>
