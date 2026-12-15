@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
+import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
 import FamiliarityPill from './FamiliarityPill.vue';
@@ -243,7 +243,8 @@ const reviewCalendarCloseButton = ref<HTMLButtonElement | null>(null);
 const reviewAddTaskId = ref('');
 const reviewAddDate = ref<'today' | 'tomorrow'>('today');
 const reviewAddTargetInput = ref(5);
-const expandedItemizedTasks = ref<Record<string, boolean>>({});
+// A key exists only while its drawer is open. Its value fixes the sorting section.
+const pinnedExpandedSinkState = ref<Record<string, boolean>>({});
 const expandedSubItemLists = ref<Record<string, boolean>>({});
 const selectedProgressPhaseId = ref('');
 const showAllTaskProgress = ref(false);
@@ -541,13 +542,25 @@ const todayTaskRows = computed(() => todayTasks.value.map((task, index) => {
     sourceIndex: index,
   };
 }).sort((a, b) => b.priorityScore - a.priorityScore || a.priorityRank - b.priorityRank || a.sourceIndex - b.sourceIndex));
-const completedOverallTaskRows = computed(() => todayTaskRows.value.filter((task) => isTaskCompletedOverall(task) && !task.canUndoTodayCompletion));
+// Defer moving a finished card into the archive until its drawer closes.
+const completedOverallTaskRows = computed(() => todayTaskRows.value.filter((task) =>
+  isTaskCompletedOverall(task) && !task.canUndoTodayCompletion && !isItemizedExpanded(task.id)));
 const activeTodayTaskRows = computed(() => todayTaskRows.value.filter((task) => !isTaskCompletedOverall(task) || task.canUndoTodayCompletion));
+const visibleTodayCards = computed(() => {
+  const archived = new Set(completedOverallTaskRows.value);
+  return todayTaskRows.value.filter(task => !archived.has(task));
+});
+
+function isSunk(task: { id: string; doneToday: boolean }) {
+  return pinnedExpandedSinkState.value[task.id] ?? task.doneToday;
+}
+
 const todayTaskGroups = computed(() => [
-  { key: 'other', title: '非口语题型', rows: activeTodayTaskRows.value.filter((task) => !speakingExamTypes.has(task.initials)) },
-  { key: 'speaking', title: '口语题型', rows: activeTodayTaskRows.value.filter((task) => speakingExamTypes.has(task.initials)) },
+  { key: 'other', title: '非口语题型', rows: visibleTodayCards.value.filter((task) => !speakingExamTypes.has(task.initials)) },
+  { key: 'speaking', title: '口语题型', rows: visibleTodayCards.value.filter((task) => speakingExamTypes.has(task.initials)) },
 ].map((group) => ({
   ...group,
+  rows: [...group.rows.filter(task => !isSunk(task)), ...group.rows.filter(isSunk)],
   target: group.rows.reduce((sum, task) => sum + task.dailyTarget, 0),
   completed: group.rows.reduce((sum, task) => sum + Math.max(0, task.todayCompleted), 0),
   completedTasks: group.rows.filter((task) => task.doneToday).length,
@@ -736,7 +749,7 @@ function taskTimerLabel(id: string) {
   if (isTimerRunning('task', id)) return '计时中';
   if (isTimerPaused('task', id)) return runningTimer.value?.pendingEntry ? '待保存' : '已暂停';
   const seconds = savedTimeSeconds('task', id);
-  return seconds ? Math.floor(seconds / 60) + '分' + String(seconds % 60).padStart(2, '0') + '秒' : '计时';
+  return seconds ? formatDurationCompact(seconds) : '计时';
 }
 
 onMounted(() => {
@@ -2878,11 +2891,16 @@ function deleteReviewPlan(date: string, planId: string) {
 }
 
 function isItemizedExpanded(taskId: string) {
-  return expandedItemizedTasks.value[taskId] ?? false;
+  return taskId in pinnedExpandedSinkState.value;
 }
 
 function toggleItemizedDetails(taskId: string) {
-  expandedItemizedTasks.value[taskId] = !isItemizedExpanded(taskId);
+  if (isItemizedExpanded(taskId)) {
+    delete pinnedExpandedSinkState.value[taskId];
+    return;
+  }
+  const task = todayTaskRows.value.find(item => item.id === taskId);
+  pinnedExpandedSinkState.value[taskId] = Boolean(task?.doneToday);
 }
 
 function visibleSubItems(task: Task) {
@@ -3521,14 +3539,19 @@ const settingsCallbacks = {
             </div>
           </div>
           <div v-if="group.rows.length" class="task-stream">
-            <article v-for="task in group.rows" :key="task.id" class="study-task" :class="{ achieved: task.doneToday }" :style="{ '--accent': task.accent }">
+            <article v-for="task in group.rows" :key="task.id" class="study-task"
+              :class="{
+                achieved: task.doneToday && task.todayStatus !== '超额完成',
+                extra: task.todayStatus === '超额完成',
+                overdue: !task.doneToday && task.todayStatus === '已超时'
+              }"
+              :style="{ '--accent': task.accent }">
               <div class="task-grid">
                 <span class="task-accent-bar" aria-hidden="true" />
                 <div class="task-identity">
                   <div>
                     <b :style="{ color: badgeInk[task.initials] || '#1E2433', background: task.initials === 'SGD' ? '#ECFCCB' : task.softColor }">{{ task.initials }}</b>
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
-                    <span v-if="task.doneToday || task.todayStatus === '已超时'" :class="{ late: !task.doneToday }">{{ task.doneToday && task.todayStatus !== '超额完成' ? '达成' : task.todayStatus }}</span>
                   </div>
                   <small>
                     <span>{{ task.platform }}</span>
@@ -3536,6 +3559,18 @@ const settingsCallbacks = {
                     <b v-else-if="task.repeatCount > 1">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
                     <b v-if="task.trackingMode === 'itemized'">背诵型</b>
                   </small>
+                </div>
+                <div class="task-status-col">
+                  <span v-if="task.todayStatus === '超额完成'" class="task-status-badge is-extra">
+                    <Sparkles :size="13" :stroke-width="2.2" aria-hidden="true" />超额完成
+                  </span>
+                  <span v-else-if="!task.doneToday && task.todayStatus === '已超时'" class="task-status-badge is-overdue">
+                    <CircleAlert :size="13" :stroke-width="2.2" aria-hidden="true" />已超时
+                  </span>
+                  <span v-else-if="task.doneToday" class="task-status-badge is-done">
+                    <Check :size="13" :stroke-width="2.6" aria-hidden="true" />达成
+                  </span>
+                  <span v-else class="task-status-badge is-todo"><i aria-hidden="true" />待完成</span>
                 </div>
                 <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
                   :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
@@ -3551,7 +3586,8 @@ const settingsCallbacks = {
                   </div>
                   <div>
                     <strong>{{ task.todayCompleted }}</strong> / {{ task.dailyTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}
-                    <small>{{ task.doneToday ? '今日目标已完成' : '剩余 ' + task.remainingToday + (task.trackingMode === 'itemized' ? ' 篇' : ' 题') }}</small>
+                    <small v-if="task.todayStatus === '超额完成'">超出目标 +{{ task.todayCompleted - task.dailyTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</small>
+                    <small v-else>{{ task.doneToday ? '今日目标已完成' : '剩余 ' + task.remainingToday + (task.trackingMode === 'itemized' ? ' 篇' : ' 题') }}</small>
                   </div>
                 </div>
                 <div class="task-total">
