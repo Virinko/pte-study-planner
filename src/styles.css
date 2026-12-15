@@ -5465,21 +5465,104 @@ nav button.active::after {
 }
 
 .review-list .review-task-card.itemized-review-card {
-  gap: 8px;
-  padding: 11px 14px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding: 15px 16px 10px;
+  border-radius: 12px;
 }
 
-.itemized-review-card .review-card-head {
-  gap: 10px;
+.review-itemized-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
 }
 
 .itemized-review-card .review-card-titleline strong {
-  font-size: 15px;
+  font-size: 16px;
+  overflow-wrap: anywhere;
 }
 
 .itemized-review-card .review-card-titleline {
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.itemized-review-card .review-status {
+  min-width: 0;
+  min-height: 24px;
+  padding: 4px 9px;
+}
+
+.review-itemized-dates {
+  grid-column: 1;
+  color: #667389;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.review-itemized-dates time {
+  white-space: nowrap;
+}
+
+.review-itemized-tools {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.review-itemized-head:has(.review-saved-time) .review-itemized-tools {
+  grid-row: 1;
+}
+
+.review-itemized-head .review-saved-time {
+  justify-self: end;
+}
+
+.review-more {
+  position: relative;
+}
+
+.review-more-trigger {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: #667389;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
+}
+
+.review-more-trigger:is(:hover, [aria-expanded="true"]) {
+  color: #663db5;
+  background: #f5f0ff;
+}
+
+.review-delete-plan {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 4px);
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 14px;
+  white-space: nowrap;
+  color: #c43546;
+  background: #fff;
+  border: 1px solid #eceaf2;
+  border-radius: 9px;
+  box-shadow: 0 6px 22px rgba(46, 38, 70, .14);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.review-delete-plan:hover {
+  background: #fff5f6;
 }
 
 .review-recall-button {
@@ -5497,14 +5580,6 @@ nav button.active::after {
 .review-recall-button:disabled {
   opacity: .55;
   cursor: not-allowed;
-}
-
-.review-recall-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
-  white-space: nowrap;
 }
 
 .review-card-head {
@@ -5569,43 +5644,52 @@ nav button.active::after {
 }
 
 .itemized-review-card-body {
-  grid-template-columns: minmax(170px, .52fr) minmax(0, 1fr) max-content;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
-  align-items: start;
 }
 
-.review-subitem-list {
-  display: grid;
-  gap: 4px;
-}
-
-.review-subitem-row {
-  min-width: 0;
+.review-itemized-progress {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 7px;
-  min-height: 34px;
-  padding: 3px 7px;
+  gap: 14px;
+  color: #172033;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.review-subitem-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 84px;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 10px;
   color: #34445d;
-  background: #fbf8ff;
-  border: 1px solid #eadcff;
-  border-radius: 7px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
-  line-height: 1.15;
+  line-height: 1.45;
+}
+
+.review-subitem-row + .review-subitem-row {
+  border-top: 1px solid #eef0f6;
+}
+
+.review-subitem-row:hover {
+  background: #fbf8ff;
+  border-radius: 8px;
 }
 
 .review-subitem-row input {
-  width: 13px;
-  height: 13px;
-  min-height: 24px;
+  width: 15px;
+  height: 15px;
+  margin: 0;
   padding: 0;
   accent-color: #7a3ed2;
 }
 
 .review-subitem-row span {
-  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .review-itemized-count {
@@ -5623,18 +5707,31 @@ nav button.active::after {
 }
 
 .review-familiarity-select {
-  width: 58px;
-  min-height: 24px;
-  height: 24px;
-  padding: 2px 6px;
-  color: #10994b;
-  background: #e8faef;
-  border: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 26px;
   border-radius: 7px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  text-align: center;
-  text-align-last: center;
+  white-space: nowrap;
+}
+
+.review-familiarity-select select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.review-familiarity-select:focus-within {
+  outline: 2px solid #9775db;
+  outline-offset: 1px;
 }
 
 .review-familiarity-select[data-familiarity='生'],

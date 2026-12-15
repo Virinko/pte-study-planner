@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, Flag, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
+import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, ClipboardList, Clock, Copy, Ellipsis, Flag, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
 import FloatingTimer from './FloatingTimer.vue';
@@ -2826,6 +2826,32 @@ function addReviewProgress(date: string, plan: ReviewPlan, amount: number) {
   updateReviewPlan(date, plan.id, { completed: plan.completed + delta });
 }
 
+const reviewMenu = ref<{ id: string; trigger: HTMLButtonElement } | null>(null);
+
+function toggleReviewMenu(id: string, event: MouseEvent) {
+  reviewMenu.value = reviewMenu.value?.id === id ? null : { id, trigger: event.currentTarget as HTMLButtonElement };
+}
+
+function closeReviewMenu() {
+  reviewMenu.value?.trigger.focus({ preventScroll: true });
+  reviewMenu.value = null;
+}
+
+watch(tab, () => { reviewMenu.value = null; });
+watch(reviewMenu, (menu, _, onCleanup) => {
+  if (!menu) return;
+  const container = menu.trigger.parentElement;
+  const dismissOutside = (event: Event) => {
+    if (!container?.contains(event.target as Node)) reviewMenu.value = null;
+  };
+  document.addEventListener('pointerdown', dismissOutside);
+  document.addEventListener('focusin', dismissOutside);
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', dismissOutside);
+    document.removeEventListener('focusin', dismissOutside);
+  });
+});
+
 function deleteReviewPlan(date: string, planId: string) {
   const plans = (data.value.reviewPlans[date] || []).filter((plan) => plan.id !== planId);
   const reviewLogs = Object.entries(data.value.reviewLogs).reduce<StudyData['reviewLogs']>((acc, [logDate, logs]) => {
@@ -3815,16 +3841,38 @@ const settingsCallbacks = {
             </div>
             <div v-if="todayReviewPlans.length" class="review-list">
               <article v-for="plan in todayReviewPlans" :key="plan.id" class="review-task-card" :class="{ 'itemized-review-card': isItemizedReviewPlan(plan) }">
-                <div class="review-card-head">
+                <header v-if="isItemizedReviewPlan(plan)" class="review-itemized-head">
+                  <div class="review-card-titleline">
+                    <strong>{{ reviewPlanTaskName(plan) }}</strong>
+                    <span class="review-status" :class="plan.completed >= plan.target ? 'status-ok' : plan.overdue ? 'status-overdue' : 'status-warn'">{{ plan.completed >= plan.target ? '已完成' : plan.overdue ? '已逾期' : '待完成' }}</span>
+                  </div>
+                  <div class="review-itemized-dates">
+                    <time :datetime="plan.sourceDate">{{ formatForecastDate(plan.sourceDate) }}登记</time>
+                    ·
+                    <time :datetime="plan.dueDate">{{ formatForecastDate(plan.dueDate, plan.sourceDate.slice(0, 4) !== plan.dueDate.slice(0, 4)) }}应完成</time>
+                  </div>
+                  <div class="review-itemized-tools">
+                    <button class="timer-entry-button compact" :class="{ 'is-running': isTimerRunning('review', plan.id), 'is-paused': isTimerPaused('review', plan.id) }" type="button" @click="openTimer('review', plan.id, reviewPlanTaskName(plan), plan.taskId)">{{ timerEntryLabel('review', plan.id) }}</button>
+                    <button v-if="isRecallReviewPlan(plan)" class="review-recall-button" type="button" :disabled="!canRecallReviewPlan(plan)" :title="canRecallReviewPlan(plan) ? '默写未完成的复习篇目' : '复习已完成，或计划篇目已不存在'" @click="openRecallForReview(plan)">去默写</button>
+                    <div class="review-more" @keydown.esc="closeReviewMenu">
+                      <button type="button" class="review-more-trigger" :aria-label="`${reviewPlanTaskName(plan)}的更多操作`"
+                        :aria-expanded="reviewMenu?.id === plan.id" @click="toggleReviewMenu(plan.id, $event)">
+                        <Ellipsis :size="19" aria-hidden="true" />
+                      </button>
+                      <button v-if="reviewMenu?.id === plan.id" type="button" class="review-delete-plan"
+                        @click="closeReviewMenu(); deleteReviewPlan(reviewPlanDate(plan), plan.id)">
+                        <Trash2 :size="15" aria-hidden="true" />删除计划及关联复习记录
+                      </button>
+                    </div>
+                  </div>
+                  <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
+                </header>
+                <div v-else class="review-card-head">
                   <div class="review-card-info">
                     <div class="review-card-titleline">
                       <strong>{{ reviewPlanTaskName(plan) }}</strong>
                       <button class="timer-entry-button compact" :class="{ 'is-running': isTimerRunning('review', plan.id), 'is-paused': isTimerPaused('review', plan.id) }" type="button" @click="openTimer('review', plan.id, reviewPlanTaskName(plan), plan.taskId)">{{ timerEntryLabel('review', plan.id) }}</button>
-                      <span v-if="isRecallReviewPlan(plan)" class="review-recall-actions">
-                        <button class="review-recall-button" type="button" :disabled="!canRecallReviewPlan(plan)" :title="canRecallReviewPlan(plan) ? '默写未完成的复习篇目' : '复习已完成，或计划篇目已不存在'" @click="openRecallForReview(plan)">去默写</button>
-                        <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
-                      </span>
-                      <small v-else-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
+                      <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
                     </div>
                   </div>
                   <div class="review-card-meta">
@@ -3836,29 +3884,32 @@ const settingsCallbacks = {
                   </div>
                 </div>
                 <div v-if="isItemizedReviewPlan(plan)" class="review-card-body itemized-review-card-body">
-                  <span class="today-progress-cell review-progress-cell">
-                    <span class="progress-meta"><strong>{{ plan.completed }} / {{ plan.target }} 篇</strong><b>{{ pct(plan.completed, plan.target) }}%</b></span>
+                  <div class="review-itemized-progress">
+                    <strong>{{ plan.completed }} / {{ plan.target }} 篇</strong>
                     <span class="progress-track"><i :style="{ width: `${pct(plan.completed, plan.target)}%`, background: '#7a3ed2' }" /></span>
-                  </span>
+                    <b>{{ pct(plan.completed, plan.target) }}%</b>
+                  </div>
                   <div class="review-subitem-list">
                     <div v-for="item in reviewPlanSubItems(plan)" :key="item.id" class="review-subitem-row">
                       <input
                         type="checkbox"
+                        :aria-label="`完成复习：${item.title}`"
                         :checked="isReviewPlanSubItemDone(plan, item.id)"
                         @change="toggleReviewPlanSubItem(reviewPlanDate(plan), plan, item.id, ($event.target as HTMLInputElement).checked)"
                       >
                       <span>{{ item.title }}</span>
-                      <select
-                        class="review-familiarity-select"
-                        :data-familiarity="item.familiarity"
-                        :value="item.familiarity"
-                        @change="updateReviewSubItemFamiliarity(plan.taskId, item.id, ($event.target as HTMLSelectElement).value as Familiarity)"
-                      >
-                        <option v-for="familiarity in familiarityOptions" :key="familiarity" :value="familiarity">{{ familiarity }}</option>
-                      </select>
+                      <label class="review-familiarity-select" :data-familiarity="item.familiarity">
+                        {{ item.familiarity }}<ChevronDown :size="13" aria-hidden="true" />
+                        <select
+                          :aria-label="`${item.title}的熟悉度`"
+                          :value="item.familiarity"
+                          @change="updateReviewSubItemFamiliarity(plan.taskId, item.id, ($event.target as HTMLSelectElement).value as Familiarity)"
+                        >
+                          <option v-for="familiarity in familiarityOptions" :key="familiarity" :value="familiarity">{{ familiarity }}</option>
+                        </select>
+                      </label>
                     </div>
                   </div>
-                  <button class="text-danger-button" type="button" @click="deleteReviewPlan(reviewPlanDate(plan), plan.id)">删除</button>
                 </div>
                 <div v-else class="review-card-body">
                   <label class="review-target-input">计划
