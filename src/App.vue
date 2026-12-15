@@ -3554,10 +3554,10 @@ const settingsCallbacks = {
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
                   </div>
                   <small>
-                    <span>{{ task.platform }}</span>
-                    <b v-if="task.roundModeEnabled">{{ roundStageLabel(task) }}</b>
-                    <b v-else-if="task.repeatCount > 1">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
-                    <b v-if="task.trackingMode === 'itemized'">背诵型</b>
+                    <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
+                    <b v-if="task.roundModeEnabled" class="round-chip" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b>
+                    <b v-else-if="task.repeatCount > 1" class="round-chip">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
+                    <b v-if="task.trackingMode === 'itemized'" class="itemized-tag">背诵型</b>
                   </small>
                 </div>
                 <div class="task-status-col">
@@ -3593,7 +3593,7 @@ const settingsCallbacks = {
                 <div class="task-total">
                   <div class="task-numbers"><span>{{ task.summaryCompleted }} / {{ task.summaryTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</span><b>{{ task.summaryPercent }}%</b></div>
                   <div class="task-line"><i :style="{ width: task.summaryPercent + '%' }" /></div>
-                  <small>{{ currentTaskRoundDeadline(task) }}</small>
+                  <small :class="task.roundModeEnabled && task.todayStatus !== '已超时' ? ['round-deadline-text', roundStageClass(task)] : ''">{{ currentTaskRoundDeadline(task) }}</small>
                 </div>
                 <div class="task-controls">
                   <button v-if="task.trackingMode === 'itemized'" class="itemized-open" :aria-expanded="isItemizedExpanded(task.id)" type="button" @click="toggleItemizedDetails(task.id)">
