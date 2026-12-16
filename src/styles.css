@@ -11019,3 +11019,32 @@ dialog.settings-dialog form {
   .round-amounts, .platform-switch-fields { grid-auto-flow: row; }
   .round-flow-explainer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.cloud-save-status {
+  text-align: left;
+  cursor: pointer;
+  min-height: 60px;
+}
+.cloud-save-status:hover { border-color: #a6bde8; }
+.cloud-save-status.offline .cloud-save-dot { background: #8793a6; box-shadow: 0 0 0 4px #edf0f5; }
+.sync-details {
+  width: min(430px, calc(100vw - 32px));
+  max-height: 78vh;
+  border: 1px solid #dfe7f3;
+  border-radius: 16px;
+  padding: 0;
+  margin: auto;
+  color: #24324a;
+  background: white;
+  box-shadow: 0 16px 54px #17294726;
+}
+.sync-details::backdrop { background: #16283f42; }
+.sync-details section { display: grid; gap: 14px; padding: 22px; }
+.sync-details header, .sync-details article div { display: flex; align-items: center; justify-content: space-between; }
+.sync-details h2 { font-size: 18px; font-weight: 600; }
+.sync-details article { display: grid; gap: 6px; border-top: 1px solid #e5ebf4; padding-top: 14px; overflow-wrap: anywhere; }
+.sync-details small, .sync-details p { color: #586885; font-size: 13px; line-height: 1.6; }
+.sync-details button:not(.primary) { color: #275dac; background: transparent; border: 0; padding: 6px 0; font-size: 13px; }
+.sync-details summary { cursor: pointer; color: #275dac; font-size: 13px; }
+.sync-details article { min-width: 0; }
+.sync-details pre { white-space: pre-wrap; max-height: 180px; overflow: auto; font-size: 12px; }

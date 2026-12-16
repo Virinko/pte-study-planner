@@ -263,7 +263,7 @@ function saveDailyNote() {
   }
   dailyNotes[selectedNoteDate.value] = (dailyNotes[selectedNoteDate.value] || []).filter((note) => !isNoteContentEmpty(note.content));
   if (!dailyNotes[selectedNoteDate.value].length) delete dailyNotes[selectedNoteDate.value];
-  props.saveLocal({ ...props.data, dailyNotes });
+  if (!props.saveLocal({ ...props.data, dailyNotes })) return;
   resetNoteDraft();
 }
 
@@ -289,7 +289,7 @@ function deleteDailyNote(date: string, noteId: string) {
   const dailyNotes = { ...(props.data.dailyNotes || {}) };
   dailyNotes[date] = (dailyNotes[date] || []).filter((note) => note.id !== noteId);
   if (!dailyNotes[date]?.length) delete dailyNotes[date];
-  props.saveLocal({ ...props.data, dailyNotes });
+  if (!props.saveLocal({ ...props.data, dailyNotes })) return;
   if (editingNoteId.value === noteId) resetNoteDraft();
 }
 </script>

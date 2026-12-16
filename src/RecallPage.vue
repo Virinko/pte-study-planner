@@ -30,7 +30,11 @@ const steps = [
 ] as const;
 const typeNames = { WE: 'Write Essay · 议论文写作', SST: 'Summarize Spoken Text · 总结讲座' };
 const filterLevel = ref<Familiarity | '全部' | '未练'>('全部');
-const props = defineProps<{ data: StudyData; active: boolean; todayTaskIds: string[]; saveProgress: (next: StudyData) => void; reviewTarget: RecallReviewTarget | null }>();
+const props = defineProps<{ data: StudyData; active: boolean; todayTaskIds: string[]; saveProgress: (next: StudyData) => boolean; reviewTarget: RecallReviewTarget | null }>();
+function saveProgressChecked(next: StudyData) {
+  if (!props.saveProgress(next)) throw new Error('无法暂存学习记录');
+}
+
 const emit = defineEmits<{ 'advance-review': []; 'return-review': [] }>();
 
 function readJson<T>(key: string, fallback: T): T {
@@ -262,7 +266,7 @@ function startPractice(entry: RecallEntry) {
 function saveTemplate(examType: TemplateType) {
   if (!templateDirty[examType]) return true;
   try {
-    props.saveProgress({ ...props.data, recallTemplates: { ...props.data.recallTemplates, [examType]: templateDrafts[examType] } });
+    saveProgressChecked({ ...props.data, recallTemplates: { ...props.data.recallTemplates, [examType]: templateDrafts[examType] } });
     templateDirty[examType] = false;
     templateTouched[examType] = false;
     templateEditing[examType] = !templateDrafts[examType].trim();
@@ -309,7 +313,7 @@ function saveEntryTemplate(entry: RecallEntry) {
     return;
   }
   try {
-    props.saveProgress({ ...props.data, recallEntryTemplates: { ...props.data.recallEntryTemplates, [entry.key]: template } });
+    saveProgressChecked({ ...props.data, recallEntryTemplates: { ...props.data.recallEntryTemplates, [entry.key]: template } });
     entryTemplateEditing.value = false;
     entryTemplateStatus.value = `已保存，识别到 ${match.slots.length} 处空位；这篇文章将优先使用专属模板。`;
     entryTemplateError.value = false;
@@ -322,7 +326,7 @@ function clearEntryTemplate(entry: RecallEntry) {
   try {
     const next = { ...props.data.recallEntryTemplates };
     delete next[entry.key];
-    props.saveProgress({ ...props.data, recallEntryTemplates: next });
+    saveProgressChecked({ ...props.data, recallEntryTemplates: next });
     entryTemplateDraft.value = '';
     entryTemplateEditing.value = true;
     entryTemplateStatus.value = '已清除专属模板，这篇文章恢复使用通用模板。';
@@ -679,7 +683,7 @@ function saveSession() {
       };
       next = { ...next, studyTimeEntries: [...next.studyTimeEntries, entry] };
     }
-    if (next !== props.data) props.saveProgress(next);
+    if (next !== props.data) saveProgressChecked(next);
     const updated = { ...familiarity.value, [current.value.key]: {
       level, linkedKey: review ? `${review.task.id}:${review.item.id}` : linked?.key || '',
       taskId: review?.task.id || selectedTask?.id || linked?.taskId || '', updatedAt: savedAt,
@@ -702,7 +706,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
   const task = todayTasksForType(entry.examType.toUpperCase()).find((item) => item.id === assignmentDraft[entry.id]);
   if (!task) { assignmentStatus.value = '请先选择对应的今日任务。'; return; }
   try {
-    props.saveProgress({
+    saveProgressChecked({
       ...props.data,
       studyTimeEntries: props.data.studyTimeEntries.map((item) => item.id === entry.id
         ? { ...item, taskId: task.id, taskName: taskOptionLabel(task) } : item),

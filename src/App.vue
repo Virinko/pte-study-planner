@@ -14,7 +14,9 @@ import {
   normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, taskInitials,
   taskPriorityOptions, timerTypeLabels,
 } from './normalize';
-import { applyManualSteps, manualStep, roundLogMetadata, taskWithProgressDelta, type ManualStep } from './manualProgress';
+import { createOutbox } from './outbox';
+import { describe, captureEdit, project, sameDiAnswerContent, timerScope, uploadBody, type Operation, type Pending } from './syncQueue';
+import { manualStep, roundLogMetadata, taskWithProgressDelta, type ManualStep } from './manualProgress';
 import { resizePasses, buildSchedule, currentPhase, isCurrentTaskProgressLog, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
 import type { AnswerEntry, DailyLogEntry, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundHistoryEntry, TaskRoundStage, TimeLogType } from './types';
 
@@ -55,6 +57,7 @@ type PomodoroDurationSeconds = 5 | 1500 | 1800 | 2700;
 type PomodoroStage = 'focus' | 'break';
 
 interface RunningTimer {
+  entryId?: string;
   type: TimeLogType;
   taskId?: string;
   reviewPlanId?: string;
@@ -69,6 +72,7 @@ interface RunningTimer {
 }
 
 interface RunningPomodoro {
+  entryId?: string;
   taskId: string;
   name: string;
   date: string;
@@ -170,6 +174,7 @@ function loadRunningTimer(): RunningTimer | null {
     const paused = Boolean(timer.paused);
     const firstStartedAt = Number(timer.firstStartedAt || ((accumulatedSeconds > 0 || !paused) ? startedAt : 0));
     return {
+      entryId: timer.entryId,
       type: timer.type,
       taskId: timer.taskId || '',
       reviewPlanId: timer.reviewPlanId || '',
@@ -207,6 +212,7 @@ function loadRunningPomodoro(): RunningPomodoro | null {
     const paused = Boolean(source.paused);
     const firstStartedAt = Number(source.firstStartedAt || ((accumulatedSeconds > 0 || !paused) ? startedAt : 0));
     const pomodoro: RunningPomodoro = {
+      entryId: source.entryId,
       taskId: source.taskId,
       name: source.name || '番茄钟',
       date: source.date || todayIso(),
@@ -249,8 +255,6 @@ const pinnedExpandedSinkState = ref<Record<string, boolean>>({});
 const expandedSubItemLists = ref<Record<string, boolean>>({});
 const selectedProgressPhaseId = ref('');
 const showAllTaskProgress = ref(false);
-const answerEditorSaving = ref(false);
-const rtsImportSaving = ref(false);
 const importTaskId = ref('');
 const importText = ref('');
 const dailyAmountDialog = ref<HTMLDialogElement | null>(null);
@@ -309,11 +313,8 @@ const passwordError = ref('');
 const isDirty = ref(false);
 const isCloudLoading = ref(false);
 const isCloudSaving = ref(false);
-const cloudSaveError = ref(false);
 const cloudLoadError = ref(false);
 const lastCloudSyncedAt = ref('');
-const lastCloudSyncLabel = ref('');
-const lastCloudSyncMessage = ref('');
 const hasCheckedCloudBaseline = ref(IS_LOCAL_DEV);
 const recoveryDraftAvailable = ref(!IS_LOCAL_DEV && Boolean(localStorage.getItem(UNSAVED_DRAFT_KEY)));
 const recoveryDraftCanRetry = computed(() => {
@@ -331,12 +332,10 @@ let cloudBaseline: StudyData | null = null;
 let cloudLoadedDate = '';
 let editRevision = 0;
 let connectionVersion = 0;
-let pendingMutationId: string | undefined;
 let manualSaveTimer: number | undefined;
 let activeCloudSave: Promise<boolean> | undefined;
 const showTimerModal = ref(false);
 const floatingTimer = ref<InstanceType<typeof FloatingTimer> | null>(null);
-const timerSaving = ref(false);
 const timerSaveMessage = ref('');
 const lastTimerName = ref('');
 const lastTimerSeconds = ref(0);
@@ -463,26 +462,33 @@ const saveStatusText = computed(() => {
   if (!appPassword.value) return '请输入访问密码';
   if (passwordError.value) return passwordError.value;
   if (isCloudLoading.value) return '正在检查云端最新进度...';
-  if (isCloudSaving.value) return '保存中...';
+  if (!online.value) return '网络已断开';
+  if (storageError.value) return '本机存储异常';
+  if (reviewCount.value) return reviewCount.value + ' 条记录需要处理';
+  if (isCloudSaving.value) return '正在同步';
+  if (queue.value.length) return queue.value.length + ' 条记录待同步';
   if (recoveryDraftAvailable.value) return '有未保存的本机记录';
-  if (cloudSaveError.value || cloudLoadError.value) return cloudLoadError.value ? '读取失败，请重试' : '保存失败，请重试';
-  if (lastCloudSyncMessage.value) return lastCloudSyncLabel.value || '云端已同步';
-  if (isDirty.value) return '有未同步改动';
-  return lastCloudSyncedAt.value ? '已保存到云端' : '等待加载云端数据';
+  if (cloudLoadError.value) return '读取失败，请重试';
+  return hasCheckedCloudBaseline.value ? '已同步' : '等待加载云端数据';
 });
 const saveStatusClass = computed(() => ({
   saving: !IS_LOCAL_DEV && (isCloudLoading.value || isCloudSaving.value),
   pending: !IS_LOCAL_DEV && isDirty.value && !isCloudLoading.value && !isCloudSaving.value,
-  error: !IS_LOCAL_DEV && (Boolean(passwordError.value) || cloudSaveError.value || cloudLoadError.value || recoveryDraftAvailable.value),
-  saved: IS_LOCAL_DEV || (!isDirty.value && !isCloudLoading.value && !isCloudSaving.value && !passwordError.value && !cloudSaveError.value && !cloudLoadError.value && !recoveryDraftAvailable.value),
+  offline: !online.value,
+  error: !IS_LOCAL_DEV && (Boolean(reviewCount.value || storageError.value || passwordError.value) || cloudLoadError.value || recoveryDraftAvailable.value),
+  saved: IS_LOCAL_DEV || (!isDirty.value && !isCloudLoading.value && !isCloudSaving.value && !passwordError.value && !reviewCount.value && !storageError.value && !cloudLoadError.value && !recoveryDraftAvailable.value),
 }));
 const syncStatusDetail = computed(() => {
   if (IS_LOCAL_DEV) return '仅保存到本机浏览器，不读写云端';
+  if (storageError.value) return '点击查看并重试';
+  if (cloudLoadError.value && online.value) return '正在重试读取云端';
+  if (reviewCount.value) return '请打开详情核对记录';
+  if (!online.value) return '联网后将核对云端记录';
+  if (queue.value.some(row => !row.review && row.error)) return '已暂存，正在自动重试';
+  if (queue.value.length) return '已暂存 · 点击查看详情';
   if (isCloudLoading.value) return '正在获取云端最新数据';
   if (recoveryDraftAvailable.value) return recoveryDraftMessage.value;
-  if (cloudSaveError.value) return '修改仍在当前页面，请重试保存';
   if (cloudLoadError.value) return '连接恢复后请重新读取云端数据';
-  if (lastCloudSyncMessage.value) return lastCloudSyncMessage.value;
   return lastCloudSyncedAt.value ? new Date(lastCloudSyncedAt.value).toLocaleString('zh-CN', { hour12: false }) : '尚未同步';
 });
 const todayDynamicTargetByTask = computed(() => buildTodayTargetSnapshot());
@@ -775,6 +781,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelRetry();
   cancelManualSaveTimer();
   if (timerInterval) window.clearInterval(timerInterval);
   if (pomodoroAudioContext) void pomodoroAudioContext.close();
@@ -809,37 +816,11 @@ function persistDirty(value: boolean) {
   isDirty.value = value;
 }
 
-function persistLastCloudSyncState(label: string, message: string) {
-  lastCloudSyncLabel.value = label;
-  lastCloudSyncMessage.value = message;
-}
-
-function storeUnsavedDraft(progress: StudyData, mutationId: string = crypto.randomUUID()) {
-  if (IS_LOCAL_DEV) return;
-  try {
-    localStorage.setItem(UNSAVED_DRAFT_KEY, JSON.stringify(progress));
-    localStorage.setItem(UNSAVED_DRAFT_REVISION_KEY, String(cloudRevision));
-    localStorage.setItem(UNSAVED_DRAFT_MUTATION_KEY, mutationId);
-  } catch {
-    cloudSaveError.value = true;
-  }
-}
-
-function preserveUnsavedDraft() {
-  if (IS_LOCAL_DEV || !isDirty.value) return;
-  if (!localStorage.getItem(UNSAVED_DRAFT_KEY)) storeUnsavedDraft(data.value);
-  recoveryDraftAvailable.value = Boolean(localStorage.getItem(UNSAVED_DRAFT_KEY));
-}
-
 function clearUnsavedDraft() {
   localStorage.removeItem(UNSAVED_DRAFT_KEY);
   localStorage.removeItem(UNSAVED_DRAFT_REVISION_KEY);
   localStorage.removeItem(UNSAVED_DRAFT_MUTATION_KEY);
   recoveryDraftAvailable.value = false;
-}
-
-function ownsPendingDraft() {
-  return localStorage.getItem(UNSAVED_DRAFT_MUTATION_KEY) === pendingMutationId;
 }
 
 function sameProgressContent(a: StudyData, b: StudyData) {
@@ -881,6 +862,7 @@ function downloadUnsavedDraft() {
 function dismissUnsavedDraft() {
   if (!window.confirm('确定放弃这份未保存的本机记录，继续使用云端进度吗？如需留存，请先下载备份。')) return;
   clearUnsavedDraft();
+  tryImmediateCloudSave();
 }
 
 function retryUnsavedDraft() {
@@ -891,57 +873,98 @@ function retryUnsavedDraft() {
     const progress = normalizeData(JSON.parse(raw) as StudyData);
     const mutationId = localStorage.getItem(UNSAVED_DRAFT_MUTATION_KEY) || crypto.randomUUID();
     recoveryDraftAvailable.value = false;
-    if (!saveLocal(progress, { mutationId })) recoveryDraftAvailable.value = true;
+    if (saveLocal(progress, { mutationId })) clearUnsavedDraft();
+    else recoveryDraftAvailable.value = true;
   } catch {
     recoveryDraftAvailable.value = true;
   }
 }
 
-function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync?: boolean; mutationId?: string; step?: ManualStep } = {}) {
-  if (timerSaving.value || rtsImportSaving.value || answerEditorSaving.value) return false;
-  if (!IS_LOCAL_DEV && !navigator.onLine) {
-    handleWindowOffline();
+const outbox = IS_LOCAL_DEV ? null : createOutbox(localStorage, indexedDB);
+const queue = ref<Pending[]>([]);
+const pendingWrites = new Map<string, Promise<void>>();
+const pendingImages = computed(() => Object.fromEntries(queue.value.flatMap(row =>
+  row.op.kind === 'di' && row.op.image && !row.review ? [[row.id, row.op.image]] : [])));
+const syncDialog = ref<HTMLDialogElement | null>(null);
+const reviewCount = computed(() => queue.value.filter(row => row.review).length);
+const online = ref(navigator.onLine);
+const storageError = ref('');
+let lastCreated = 0;
+let retryTimer: number | undefined;
+let readFailures = 0;
+let drainRequested = false;
+
+function retryDelay(attempt: number) {
+  return [1000, 3000, 10000, 30000][Math.min(3, attempt - 1)];
+}
+
+function readFailed() {
+  hasCheckedCloudBaseline.value = false;
+  cloudLoadError.value = true;
+  if (navigator.onLine && appPassword.value && !storageError.value) {
+    cancelRetry();
+    retryTimer = window.setTimeout(() => void loadCloudProgress(), retryDelay(++readFailures));
+  }
+}
+
+function storageFailure() {
+  storageError.value = '本机待同步记录写入失败，请检查网站存储空间。已暂存的记录会保留。';
+}
+
+function canEditCloud() {
+  return navigator.onLine && !!appPassword.value && hasCheckedCloudBaseline.value && !!cloudBaseline
+    && !isCloudLoading.value && !recoveryDraftAvailable.value && cloudLoadedDate === todayIso();
+}
+
+function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync?: boolean; mutationId?: string; step?: ManualStep; op?: Operation } = {}) {
+  if (!IS_LOCAL_DEV && !canEditCloud()) {
+    if (!navigator.onLine) handleWindowOffline();
+    else if (cloudLoadedDate !== todayIso()) void loadCloudProgress();
     return false;
   }
-  if (!IS_LOCAL_DEV && (!hasCheckedCloudBaseline.value || isCloudLoading.value || recoveryDraftAvailable.value)) return false;
-  if (!IS_LOCAL_DEV && cloudLoadedDate !== todayIso()) {
-    void loadCloudProgress();
-    return false;
-  }
-  const { markDirty = true, scheduleSync = true, mutationId } = options;
   const normalized = normalizeData(next);
-  const stamped = {
-    ...normalized,
-    updatedAt: normalized.updatedAt || data.value.updatedAt || '',
-  };
-  if (markDirty && !IS_LOCAL_DEV) {
-    if (options.step && !snapshotPending) waitingSteps.push(options.step);
-    else snapshotPending = true;
-    // Another tab can replace the shared draft before our delayed upload.
-    pendingMutationId = mutationId ?? crypto.randomUUID();
-    storeUnsavedDraft(stamped, pendingMutationId);
-  }
-  const pending = markDirty && stamped.tasks.find(task => task.awaitingNextPass &&
+  const pending = normalized.tasks.find(task => task.awaitingNextPass &&
     !data.value.tasks.find(previous => previous.id === task.id)?.awaitingNextPass);
-  data.value = stamped;
-  if (pending) openPassDialog(pending);
-  persistProgressBackup(stamped);
-  cloudLoadError.value = false;
-  if (markDirty) {
-    editRevision += 1;
-    persistLastCloudSyncState('', '');
-    persistDirty(true);
-    cloudSaveError.value = false;
-    if (scheduleSync && !IS_LOCAL_DEV) {
-      if (options.step) {
-        cancelManualSaveTimer();
-        manualSaveTimer = window.setTimeout(() => void syncCloudProgress(), 800);
-      } else {
-        void syncCloudProgress();
-      }
+  if (!IS_LOCAL_DEV && options.markDirty !== false) {
+    const op: Operation = options.op ?? (options.step ? { kind: 'step', step: options.step }
+      : captureEdit(data.value, normalized));
+    if (op.kind === 'edit' && !op.edits.length) return true;
+    const id = options.mutationId ?? (op.kind === 'timer' ? op.entry.id : crypto.randomUUID());
+    if (queue.value.some(item => item.id === id)) return true;
+    if (op.kind === 'timer' && !op.scope) {
+      window.alert('关联的任务或复习计划已变化，请先核对计时记录。');
+      return false;
     }
+    const row: Pending = { id, op, label: describe(op), created: Math.max(Date.now(), lastCreated + 1),
+      date: todayIso(), revision: cloudRevision, attempts: 0 };
+    lastCreated = row.created;
+    try {
+      const write = outbox!.stage(row).catch(storageFailure).finally(() => pendingWrites.delete(id));
+      pendingWrites.set(id, write);
+    } catch {
+      storageFailure();
+      window.alert('本机无法暂存这次操作，未提交。请检查浏览器存储空间后重试。');
+      return false;
+    }
+    queue.value.push(JSON.parse(JSON.stringify(row)));
+    editRevision++;
+    persistDirty(true);
+  }
+  data.value = normalized;
+  if (pending) openPassDialog(pending);
+  persistProgressBackup(normalized);
+  if (!IS_LOCAL_DEV && options.scheduleSync !== false) {
+    cancelManualSaveTimer();
+    if (options.step) manualSaveTimer = window.setTimeout(() => void syncCloudProgress(), 800);
+    else void syncCloudProgress();
   }
   return true;
+}
+
+function enqueue(op: Operation, id: string) {
+  const row: Pending = { op, id, label: '', date: todayIso(), created: Date.now(), revision: cloudRevision, attempts: 0 };
+  const next = project(data.value, row);
+  return !!next && saveLocal(next, { op, mutationId: id });
 }
 
 function applyRemoteProgress(remote: StudyData) {
@@ -950,12 +973,7 @@ function applyRemoteProgress(remote: StudyData) {
   persistProgressBackup(normalized);
   persistDirty(false);
   cloudLoadError.value = false;
-  cloudSaveError.value = false;
   lastCloudSyncedAt.value = normalized.updatedAt || lastCloudSyncedAt.value || '';
-  persistLastCloudSyncState(
-    '已拉取云端最新进度',
-    normalized.updatedAt ? `云端最新更新时间：${new Date(normalized.updatedAt).toLocaleString('zh-CN', { hour12: false })}` : '云端最新更新时间：尚未记录',
-  );
   if (!selectedProgressPhaseId.value && normalized.phases[0]) selectedProgressPhaseId.value = normalized.phases[0].id;
 }
 
@@ -969,7 +987,6 @@ function handleUnauthorized() {
   hasCheckedCloudBaseline.value = false;
   clearAppPassword();
   passwordError.value = '访问密码错误，请重新输入';
-  cloudSaveError.value = false;
   cloudLoadError.value = false;
 }
 
@@ -1001,251 +1018,281 @@ async function fetchCloudProgress(checkId?: string) {
     return null;
   }
   if (!res.ok) throw new Error(`Cloudflare 读取失败：HTTP ${res.status}`);
-  const { mutationConfirmed, syncRevision, ...source } = await res.json() as Partial<StudyData> & { syncRevision?: number; mutationConfirmed?: boolean };
+  const { confirmedIds, mutationConfirmed, syncRevision, ...source } = await res.json() as Partial<StudyData> & { syncRevision?: number; mutationConfirmed?: boolean; confirmedIds?: string[] };
   if (connection !== connectionVersion || !navigator.onLine) throw new Error('网络连接已变化');
   if (!Number.isSafeInteger(syncRevision) || !syncRevision || syncRevision < 1) throw new Error('云端进度版本缺失');
-  return { progress: normalizeData(source), revision: syncRevision, confirmed: mutationConfirmed === true };
+  if (checkId && !Array.isArray(confirmedIds)) throw new Error('无法核对待同步记录');
+  return { progress: normalizeData(source), revision: syncRevision, confirmedIds: confirmedIds ?? [] };
+}
+
+function cancelManualSaveTimer() {
+  if (manualSaveTimer !== undefined) window.clearTimeout(manualSaveTimer);
+  manualSaveTimer = undefined;
+}
+
+function cancelRetry() {
+  if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+  retryTimer = undefined;
+}
+
+function remember(row: Pending) {
+  void outbox!.update(row).catch(storageFailure);
+}
+
+function requireReview(row: Pending, message: string) {
+  row.review = message;
+  remember(row);
+}
+
+// Rebuild the preview from the acknowledged cloud version and only compatible
+// outstanding operations. A late receipt cannot revert a newer click.
+function rebuildPreview() {
+  if (!cloudBaseline) return;
+  let preview = cloudBaseline;
+  for (const row of queue.value) {
+    if (row.review) continue;
+    if (row.date !== todayIso()) {
+      requireReview(row, '跨日期记录，请核对后手动补录');
+      continue;
+    }
+    const next = project(preview, row);
+    if (!next) {
+      requireReview(row, '云端内容、任务或轮次已变化，请核对');
+      continue;
+    }
+    preview = next;
+  }
+  data.value = normalizeData(preview);
+  persistDirty(queue.value.some(row => !row.review));
+  lastCloudSyncedAt.value = cloudBaseline.updatedAt;
+}
+
+async function acknowledge(ids: string[]) {
+  if (!ids.length) return;
+  await outbox!.remove(ids);
+  const done = new Set(ids);
+  queue.value = queue.value.filter(row => !done.has(row.id));
+}
+
+// Read receipts and progress at the same revision. Repeat the read if a
+// concurrent commit occurred between query chunks.
+async function readConfirmedQueue(rows: Pending[], retries = 2): Promise<{ progress: StudyData; revision: number; receipts: Set<string> } | null> {
+  const ids = rows.map(row => row.id);
+  const receipts = new Set<string>();
+  let latest;
+  for (let i = 0; i < Math.max(ids.length, 1); i += 150) {
+    const result = await fetchCloudProgress(ids.slice(i, i + 150).join(','));
+    if (!result) return null;
+    if (latest && latest.revision !== result.revision) {
+      if (retries) return readConfirmedQueue(rows, retries - 1);
+      throw new Error('同步期间版本发生变化，请重新读取');
+    }
+    latest = result;
+    for (const id of result.confirmedIds) receipts.add(id);
+  }
+  if (!latest) return null;
+  return { ...latest, receipts };
 }
 
 async function loadCloudProgress() {
-  if (IS_LOCAL_DEV || !appPassword.value) return;
-  if (isCloudLoading.value) return;
+  if (IS_LOCAL_DEV || !appPassword.value || isCloudLoading.value) return;
   cancelManualSaveTimer();
+  cancelRetry();
   isCloudLoading.value = true;
   hasCheckedCloudBaseline.value = false;
   cloudLoadError.value = false;
   const connection = connectionVersion;
   try {
     await activeCloudSave;
-    const result = await fetchCloudProgress(manualBatch?.mutationId);
-    if (!result) return;
-    if (!snapshotPending && (manualBatch || waitingSteps.length)
-      && reconcileManual(result.progress, result.revision, result.confirmed)) {
-      cloudLoadedDate = todayIso();
-      recoveryDraftAvailable.value = false;
-      hasCheckedCloudBaseline.value = true;
-      return;
-    }
-    resetManualQueue();
-    if (isDirty.value) preserveUnsavedDraft();
+    await Promise.all(pendingWrites.values());
+    const rows = await outbox!.all().catch(error => {
+      storageFailure();
+      throw error;
+    });
+    const result = await readConfirmedQueue(rows);
+    if (!result || connection !== connectionVersion || !navigator.onLine) return;
+    await outbox!.remove([...result.receipts]);
+    if (connection !== connectionVersion || !navigator.onLine) return;
+    queue.value = rows.filter(row => !result.receipts.has(row.id));
+    lastCreated = queue.value.at(-1)?.created ?? 0;
     cloudRevision = result.revision;
     cloudBaseline = result.progress;
     cloudLoadedDate = todayIso();
     applyRemoteProgress(result.progress);
     checkUnsavedDraftAgainstCloud(result.progress);
+    rebuildPreview();
+    storageError.value = '';
+    readFailures = 0;
+    const focusId = runningPomodoro.value?.entryId;
+    if (focusId && runningPomodoro.value && (rows.some(row => row.id === focusId) || result.progress.studyTimeEntries.some(entry => entry.id === focusId))) {
+      runningPomodoro.value.focusSaved = true;
+      persistRunningPomodoro();
+    }
+    const ended = runningTimer.value?.pendingEntry;
+    if (ended && (rows.some(row => row.id === ended.id) || result.progress.studyTimeEntries.some(entry => entry.id === ended.id))) {
+      finishSavedTimer('计时已记录', ended);
+    }
     await nextTick();
-    hasCheckedCloudBaseline.value = true;
+    hasCheckedCloudBaseline.value = connection === connectionVersion && navigator.onLine;
   } catch {
-    cloudLoadError.value = true;
+    readFailed();
   } finally {
     isCloudLoading.value = false;
     if (connection !== connectionVersion && navigator.onLine) void loadCloudProgress();
-    else if (hasCheckedCloudBaseline.value && isDirty.value && !recoveryDraftAvailable.value) void syncCloudProgress();
+    else if (canEditCloud() && isDirty.value) void syncCloudProgress();
   }
 }
 
-let cloudRefreshNeeded = false;
-function cancelManualSaveTimer() {
-  if (manualSaveTimer !== undefined) window.clearTimeout(manualSaveTimer);
-  manualSaveTimer = undefined;
+function scheduleRetry(row: Pending) {
+  row.error = '未收到云端确认';
+  row.attempts++;
+  remember(row);
+  cancelRetry();
+  if (navigator.onLine && hasCheckedCloudBaseline.value) {
+    retryTimer = window.setTimeout(() => {
+      retryTimer = undefined;
+      void syncCloudProgress();
+    }, retryDelay(row.attempts));
+  }
 }
 
-function syncCloudProgress(): Promise<boolean> {
-  cancelManualSaveTimer();
-  if (activeCloudSave) return activeCloudSave;
-  activeCloudSave = (async () => {
-    let saved = await uploadCloudProgress();
-    while (saved && isDirty.value && manualSaveTimer === undefined) saved = await uploadCloudProgress();
-    return saved;
-  })().finally(() => {
-    activeCloudSave = undefined;
-    if (cloudRefreshNeeded) {
-      cloudRefreshNeeded = false;
-      void loadCloudProgress();
+async function sendPending(batch: Pending[]) {
+  const first = batch[0];
+  await Promise.all(batch.map(row => pendingWrites.get(row.id)));
+  if (!canEditCloud() || !cloudBaseline || storageError.value) return false;
+  if (batch.some(row => row.date !== todayIso()) || !project(cloudBaseline, first)) {
+    rebuildPreview();
+    return true;
+  }
+  const connection = connectionVersion;
+  const base = cloudRevision;
+  const body = JSON.stringify(uploadBody(cloudBaseline, batch, base));
+  let response: Response;
+  let receipt: { ok: boolean; revision: number; confirmedIds: string[]; progress: StudyData; error?: string };
+  try {
+    response = await fetch('/api/progress', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
+      body, keepalive: new TextEncoder().encode(body).length < 60000, signal: AbortSignal.timeout(15000),
+    });
+    if (response.status === 401) { handleUnauthorized(); return false; }
+    if (response.status >= 500 || [408, 429].includes(response.status)) throw new Error();
+    receipt = await response.json();
+    if (response.ok && (receipt.ok !== true || !Number.isSafeInteger(receipt.revision) || receipt.revision < base
+      || !receipt.progress || !Array.isArray(receipt.confirmedIds)
+      || !batch.every(row => receipt.confirmedIds.includes(row.id)))) throw new Error('回执不完整');
+  } catch {
+    if (connection === connectionVersion) scheduleRetry(first);
+    return false;
+  }
+  if (connection !== connectionVersion || !canEditCloud()) return false;
+  if (response.status === 409) {
+    hasCheckedCloudBaseline.value = false;
+    let fresh;
+    try {
+      fresh = await readConfirmedQueue(queue.value);
+    } catch {
+      readFailed();
+      return false;
     }
-  });
-  return activeCloudSave;
-}
-
-// Once sent, a batch keeps its ID and contents even if the response is lost.
-// Clicks during a request belong to the next batch.
-let manualBatch: { mutationId: string; steps: ManualStep[] } | undefined;
-let waitingSteps: ManualStep[] = [];
-let snapshotPending = false;
-
-function resetManualQueue() {
-  manualBatch = undefined;
-  waitingSteps = [];
-  snapshotPending = false;
-}
-
-function reconcileManual(progress: StudyData, revision: number, confirmed: boolean) {
-  if (confirmed) manualBatch = undefined;
-  const steps = [...(manualBatch?.steps ?? []), ...waitingSteps];
-  if (steps.some(step => step.date !== todayIso())) return false;
-  const changes = steps.length ? applyManualSteps(progress, steps) : null;
-  if (steps.length && !changes) return false;
-
-  cloudBaseline = progress;
-  cloudRevision = revision;
-  applyRemoteProgress(progress);
-  if (changes) {
-    data.value = normalizeData({ ...progress, ...changes });
-    persistDirty(true);
-    persistLastCloudSyncState('', '');
-    if (ownsPendingDraft()) storeUnsavedDraft(data.value, pendingMutationId);
-  } else {
-    if (ownsPendingDraft()) clearUnsavedDraft();
-    persistLastCloudSyncState('已保存到云端', '');
+    if (!fresh || connection !== connectionVersion || isCloudLoading.value) return false;
+    if (cloudLoadedDate !== todayIso()) {
+      void loadCloudProgress();
+      return false;
+    }
+    await acknowledge([...fresh.receipts]);
+    cloudBaseline = fresh.progress;
+    cloudRevision = fresh.revision;
+    if (fresh.revision === base && !fresh.receipts.size) requireReview(first, receipt.error || '内容冲突，请核对');
+    rebuildPreview();
+    hasCheckedCloudBaseline.value = connection === connectionVersion && navigator.onLine && !isCloudLoading.value;
+    return true;
   }
+  if (!response.ok) {
+    requireReview(first, receipt.error || '云端未接受操作，请核对');
+  } else {
+    const progress = normalizeData(receipt.progress);
+    const op = first.op;
+    if (op.kind === 'timer' && !progress.studyTimeEntries.some(entry => entry.id === first.id)) {
+      requireReview(first, '云端未返回计时记录，请核对');
+    } else if (op.kind === 'rts' && op.answers.some(answer => !progress.answerEntries.some(entry => entry.id === answer.id))) {
+      requireReview(first, '部分导入记录已变化，请核对答案库');
+    } else if (op.kind === 'di' && !sameDiAnswerContent(progress.answerEntries.find(entry => entry.id === op.entry.id), op.entry)) {
+      requireReview(first, '云端答案已变化，请核对');
+    } else {
+      await acknowledge(batch.map(row => row.id));
+    }
+    cloudBaseline = progress;
+    cloudRevision = receipt.revision;
+  }
+  rebuildPreview();
   return true;
 }
 
-async function uploadManualBatch() {
-  manualBatch ??= { mutationId: crypto.randomUUID(), steps: waitingSteps.splice(0, 512) };
-  const batch = manualBatch;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    if (!navigator.onLine || !hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso()) {
-      throw new Error('需要重新读取云端');
-    }
-    const baseRevision = cloudRevision;
-    const body = JSON.stringify({ mutationId: batch.mutationId, baseRevision, manualSteps: batch.steps });
-    let response: Response | undefined;
-    let saved: { revision: number; progress: StudyData } | undefined;
-    try {
-      response = await fetch('/api/progress', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
-        body,
-        keepalive: new TextEncoder().encode(body).length < 60000,
-        signal: AbortSignal.timeout(12000),
-      });
-      if (response.ok) saved = await response.json();
-    } catch {
-      // A lost or truncated response is ambiguous. Retry with the same ID.
-      response = undefined;
-    }
-    if (saved) {
-      if (!Number.isSafeInteger(saved.revision) || saved.revision <= baseRevision || !saved.progress) {
-        throw new Error('云端保存回执不完整');
-      }
-      if (snapshotPending) {
-        // Unrelated edits cannot be replayed against a different device's snapshot.
-        if (saved.revision !== baseRevision + 1) throw new Error('云端版本已变化');
-        manualBatch = undefined;
-        cloudRevision = saved.revision;
-        cloudBaseline = normalizeData(saved.progress);
-        if (ownsPendingDraft()) storeUnsavedDraft(data.value, pendingMutationId);
-      } else if (!reconcileManual(normalizeData(saved.progress), saved.revision, true)) {
-        throw new Error('任务已变化');
-      }
-      return true;
-    }
-    if (response?.status === 401) {
-      handleUnauthorized();
-      return false;
-    }
-    if (response?.status === 409) {
-      const conflict = await response.json();
-      if (snapshotPending || !hasCheckedCloudBaseline.value || conflict.incompatible) break;
-      hasCheckedCloudBaseline.value = false;
-      const remote = await fetchCloudProgress(batch.mutationId);
-      if (!remote || !navigator.onLine || isCloudLoading.value || cloudLoadedDate !== todayIso()
-        || !reconcileManual(remote.progress, remote.revision, remote.confirmed)) break;
-      hasCheckedCloudBaseline.value = true;
-      if (remote.confirmed) return true;
-      continue;
-    }
-    if (response && response.status < 500 && ![408, 429].includes(response.status)) break;
-    if (attempt < 3 && navigator.onLine && hasCheckedCloudBaseline.value) {
-      await new Promise(resolve => window.setTimeout(resolve, 400 * 2 ** attempt));
-    }
-  }
-  throw new Error('无法确认题量，请核对云端进度');
-}
-
-async function uploadCloudProgress() {
-  if (IS_LOCAL_DEV || !isDirty.value || !appPassword.value || isCloudSaving.value || !hasCheckedCloudBaseline.value || !cloudBaseline) return false;
-  if (!navigator.onLine || cloudLoadedDate !== todayIso()) {
-    hasCheckedCloudBaseline.value = false;
-    preserveUnsavedDraft();
-    cloudRefreshNeeded = navigator.onLine;
-    return false;
-  }
-  const submittingManual = Boolean(manualBatch || waitingSteps.length);
-  const submittedRevision = editRevision;
+async function drainQueue() {
   isCloudSaving.value = true;
-  cloudSaveError.value = false;
   try {
-    if (submittingManual) return await uploadManualBatch();
-    snapshotPending = false;
-    const current = normalizeData(data.value);
-    const changes = Object.fromEntries((Object.keys(current) as (keyof StudyData)[])
-      .filter((name) => name !== 'updatedAt' && JSON.stringify(current[name]) !== JSON.stringify(cloudBaseline![name]))
-      .map((name) => [name, current[name] ?? null]));
-    if (!Object.keys(changes).length) {
-      persistDirty(editRevision !== submittedRevision);
-      if (!isDirty.value && ownsPendingDraft()) clearUnsavedDraft();
-      return true;
+    while (canEditCloud() && isDirty.value && manualSaveTimer === undefined && !storageError.value) {
+      const ready = queue.value.filter(row => !row.review);
+      if (!ready.length) break;
+      const batch = [ready[0]];
+      if (ready[0].op.kind === 'step') {
+        for (const row of ready.slice(1, 150)) {
+          if (row.op.kind !== 'step') break;
+          batch.push(row);
+        }
+      }
+      if (!await sendPending(batch)) return false;
     }
-    const mutationId = pendingMutationId ?? crypto.randomUUID();
-    const res = await fetch('/api/progress', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-app-password': appPassword.value,
-      },
-      body: JSON.stringify({ mutationId, baseRevision: cloudRevision, changes }),
-    });
-    if (res.status === 401) {
-      handleUnauthorized();
-      return false;
-    }
-    if (res.status === 409) {
-      resetManualQueue();
-      preserveUnsavedDraft();
-      hasCheckedCloudBaseline.value = false;
-      cloudRefreshNeeded = true;
-      cloudSaveError.value = true;
-      return false;
-    }
-    if (!res.ok) throw new Error(`Cloudflare 保存失败：HTTP ${res.status}`);
-    const result = await res.json() as { updatedAt: string; revision: number; progress: StudyData };
-    if (!Number.isSafeInteger(result.revision) || !result.progress) throw new Error('云端保存回执不完整');
-    // The server reads back after committing. A later writer may already be included.
-    if (editRevision !== submittedRevision && result.revision !== cloudRevision + 1) {
-      throw new Error('云端版本已变化，请重新读取进度');
-    }
-    cloudRevision = result.revision;
-    cloudBaseline = normalizeData(result.progress);
-    lastCloudSyncedAt.value = result.updatedAt || '';
-    if (editRevision === submittedRevision) {
-      applyRemoteProgress(result.progress);
-      if (ownsPendingDraft()) clearUnsavedDraft();
-    } else {
-      data.value.updatedAt = lastCloudSyncedAt.value;
-      if (ownsPendingDraft()) localStorage.setItem(UNSAVED_DRAFT_REVISION_KEY, String(cloudRevision));
-    }
-    persistDirty(editRevision !== submittedRevision);
-    cloudSaveError.value = false;
-    if (!isDirty.value) {
-      persistLastCloudSyncState('已保存到云端', result.updatedAt
-        ? `最新修改时间：${new Date(result.updatedAt).toLocaleString('zh-CN', { hour12: false })}`
-        : '');
-    }
-    return true;
+    return !isDirty.value;
   } catch {
-    preserveUnsavedDraft();
-    hasCheckedCloudBaseline.value = false;
-    persistDirty(true);
-    cloudSaveError.value = true;
-    // Never replay later clicks independently of a failed settings/reset edit.
-    if (!submittingManual || snapshotPending || (navigator.onLine && !isCloudLoading.value)) resetManualQueue();
-    cloudRefreshNeeded = navigator.onLine && !isCloudLoading.value;
+    storageFailure();
     return false;
   } finally {
     isCloudSaving.value = false;
   }
+}
+
+function syncCloudProgress(): Promise<boolean> {
+  cancelManualSaveTimer();
+  if (activeCloudSave) {
+    drainRequested = true;
+    return activeCloudSave;
+  }
+  if (cloudLoadedDate && cloudLoadedDate !== todayIso()) {
+    void loadCloudProgress();
+    return Promise.resolve(false);
+  }
+  if (!canEditCloud() || retryTimer !== undefined) return Promise.resolve(false);
+  activeCloudSave = (navigator.locks
+    ? navigator.locks.request('pte-progress-sync', drainQueue) : drainQueue()
+  ).finally(() => {
+    activeCloudSave = undefined;
+    const resume = drainRequested && canEditCloud() && isDirty.value && manualSaveTimer === undefined && !storageError.value;
+    drainRequested = false;
+    if (resume) void syncCloudProgress();
+  });
+  return activeCloudSave;
+}
+
+async function retryQueue() {
+  cancelRetry();
+  await loadCloudProgress();
+}
+
+function downloadPending(row: Pending) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(row, null, 2)], { type: 'application/json' }));
+  link.download = 'pte-' + row.date + '-' + row.id + '.json';
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+async function dismissPending(row: Pending) {
+  if (!row.review || !window.confirm('确认已核对或补录这条记录？移除后本机将不再保留它。')) return;
+  try {
+    await acknowledge([row.id]);
+    rebuildPreview();
+  } catch { storageFailure(); }
 }
 
 function tryImmediateCloudSave() {
@@ -1258,7 +1305,7 @@ function tryImmediateCloudSave() {
 async function refreshIdleDevice() {
   const idle = () => !IS_LOCAL_DEV && navigator.onLine && appPassword.value && hasCheckedCloudBaseline.value
     && !isCloudLoading.value && !activeCloudSave && !isDirty.value && !recoveryDraftAvailable.value
-    && !timerSaving.value && cloudLoadedDate === todayIso();
+    && cloudLoadedDate === todayIso();
   if (!idle()) return;
   const revision = cloudRevision;
   const connection = connectionVersion;
@@ -1292,6 +1339,7 @@ function handleVisibilityChange() {
 }
 
 function handleWindowOnline() {
+  online.value = true;
   if (IS_LOCAL_DEV) return;
   connectionVersion++;
   hasCheckedCloudBaseline.value = false;
@@ -1299,10 +1347,11 @@ function handleWindowOnline() {
 }
 
 function handleWindowOffline() {
+  online.value = false;
+  cancelRetry();
   connectionVersion++;
   cancelManualSaveTimer();
   hasCheckedCloudBaseline.value = false;
-  preserveUnsavedDraft();
   cloudLoadError.value = true;
 }
 
@@ -1364,8 +1413,12 @@ function runningTimerIdentity(timer: RunningTimer | null) {
 }
 
 function persistRunningTimer() {
-  if (runningTimer.value) localStorage.setItem(TIMER_KEY, JSON.stringify(runningTimer.value));
-  else localStorage.removeItem(TIMER_KEY);
+  try {
+    if (runningTimer.value) localStorage.setItem(TIMER_KEY, JSON.stringify(runningTimer.value));
+    else localStorage.removeItem(TIMER_KEY);
+  } catch {
+    timerSaveMessage.value = '浏览器无法暂存计时，请检查本机存储空间。';
+  }
 }
 
 function currentTimerSeconds() {
@@ -1419,7 +1472,6 @@ function timerActionLabel() {
 }
 
 function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '') {
-  if (timerSaving.value) return;
   const identity = timerIdentity(type, id);
   if (runningTimerIdentity(runningTimer.value) === identity) {
     nowMs.value = Date.now();
@@ -1436,6 +1488,7 @@ function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '
   nowMs.value = timestamp;
   timerSaveMessage.value = '';
   runningTimer.value = {
+    entryId: crypto.randomUUID(),
     type,
     taskId: type === 'task' ? id : linkedTaskId,
     reviewPlanId: type === 'review' ? id : '',
@@ -1454,7 +1507,7 @@ function openTimer(type: TimeLogType, id: string, name: string, linkedTaskId = '
 
 function toggleActiveTimer() {
   const timer = runningTimer.value;
-  if (!timer || timerSaving.value || timer.pendingEntry) return;
+  if (!timer || timer.pendingEntry) return;
   if (timer.type === 'mock' && !timer.firstStartedAt) {
     const date = todayIso();
     if (!IS_LOCAL_DEV && (!navigator.onLine || !hasCheckedCloudBaseline.value || cloudLoadedDate !== date
@@ -1483,7 +1536,7 @@ function toggleActiveTimer() {
 }
 
 function resetTimer() {
-  if (!runningTimer.value || timerSaving.value || runningTimer.value.pendingEntry) return;
+  if (!runningTimer.value || runningTimer.value.pendingEntry) return;
   timerSaveMessage.value = '';
   const timestamp = Date.now();
   nowMs.value = timestamp;
@@ -1510,13 +1563,13 @@ function closeTimerModal() {
 }
 
 function discardRunningTimer() {
-  if (!runningTimer.value || timerSaving.value || runningTimer.value.pendingEntry) return;
+  if (!runningTimer.value || runningTimer.value.pendingEntry) return;
   if (currentTimerSeconds() > 0 && !window.confirm('确定取消本次计时吗？不会保存任何学习时长。')) return;
   cancelRunningTimer();
 }
 
 function cancelRunningTimer() {
-  if (!runningTimer.value || timerSaving.value || runningTimer.value.pendingEntry) return;
+  if (!runningTimer.value || runningTimer.value.pendingEntry) return;
   finishSavedTimer('本次计时已取消，未保存记录。');
 }
 
@@ -1603,7 +1656,7 @@ function finishSavedTimer(message: string, entry?: StudyTimeEntry) {
 
 async function saveRunningTimer() {
   const timer = runningTimer.value;
-  if (!timer || timerSaving.value) return;
+  if (!timer) return;
   if (timer.type === 'mock' && !timer.firstStartedAt && !timer.pendingEntry) {
     timerSaveMessage.value = '请先开始模考计时。';
     return;
@@ -1628,7 +1681,7 @@ async function saveRunningTimer() {
   const linkedTask = data.value.tasks.find((task) => task.id === linkedTaskId);
   const timeType = timer.type === 'task' ? 'main' : timer.type;
   const entry: StudyTimeEntry = timer.pendingEntry || {
-    id: crypto.randomUUID(),
+    id: timer.entryId || crypto.randomUUID(),
     date,
     taskId: linkedTaskId,
     reviewPlanId: timer.reviewPlanId || '',
@@ -1654,43 +1707,10 @@ async function saveRunningTimer() {
     }
     return;
   }
-  timerSaving.value = true;
-  timerSaveMessage.value = '正在保存本次计时…';
-  try {
-    if (!navigator.onLine) throw new Error('网络已断开，本次计时已暂停保留，请联网后重试。');
-    await activeCloudSave;
-    if (!hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso()) await loadCloudProgress();
-    if (isDirty.value && hasCheckedCloudBaseline.value && !await syncCloudProgress()) {
-      throw new Error('请先返回规划器处理未保存的进度，本次计时已保留。');
-    }
-    if (!hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso() || isCloudLoading.value || recoveryDraftAvailable.value || isDirty.value) {
-      throw new Error('请先返回规划器读取云端并处理未保存的进度，本次计时已保留。');
-    }
-    const response = await fetch('/api/progress', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
-      body: JSON.stringify({ mutationId: entry.id, baseRevision: cloudRevision, timerEntry: entry }),
-    });
-    if (response.status === 409) {
-      await loadCloudProgress();
-      throw new Error('云端进度已变化，已重新读取。请点击重试保存，本次用时已保留。');
-    }
-    if (response.status === 401) handleUnauthorized();
-    if (!response.ok) throw new Error('计时尚未确认保存，请检查网络或返回规划器后重试。');
-    const result = await response.json() as { revision: number; progress: StudyData; updatedAt: string };
-    if (!Number.isSafeInteger(result.revision) || !result.progress?.studyTimeEntries?.some((item) => item.id === entry.id)) {
-      throw new Error('未收到完整的保存回执，本次计时已保留，请重试。');
-    }
-    cloudRevision = result.revision;
-    cloudBaseline = normalizeData(result.progress);
-    applyRemoteProgress(result.progress);
-    lastCloudSyncedAt.value = result.updatedAt;
-    persistLastCloudSyncState('已保存到云端', '本次计时已确认保存。');
-    finishSavedTimer('已保存到云端，可以关闭小窗。', entry);
-  } catch (error) {
-    timerSaveMessage.value = error instanceof Error ? error.message : '保存失败，本次计时已保留，请重试。';
-  } finally {
-    timerSaving.value = false;
+  if (enqueue({ kind: 'timer', entry, scope: timerScope(data.value, entry) }, entry.id)) {
+    finishSavedTimer('计时已暂存，将在后台同步。', entry);
+  } else {
+    timerSaveMessage.value = '未能提交，本次计时已保留，请核对任务和同步状态。';
   }
 }
 
@@ -1933,6 +1953,7 @@ function openPomodoro() {
   const timestamp = Date.now();
   nowMs.value = timestamp;
   runningPomodoro.value = {
+    entryId: crypto.randomUUID(),
     taskId: task.id,
     name: taskDisplayName(task),
     date: todayIso(),
@@ -1990,6 +2011,7 @@ function resetPomodoro() {
   nowMs.value = timestamp;
   runningPomodoro.value = {
     ...pomodoro,
+    entryId: crypto.randomUUID(),
     stage: 'focus',
     focusCompletedAt: undefined,
     focusSaved: false,
@@ -2076,7 +2098,7 @@ function savePomodoro() {
     : data.value.dailyLogs;
   const studyTimeEntries = saveFocusTime
     ? [...studyTimeEntriesFromData(data.value), {
-      id: crypto.randomUUID(),
+      id: pomodoro.entryId || crypto.randomUUID(),
       date: pomodoro.date || todayIso(),
       taskId: pomodoro.taskId,
       reviewPlanId: '',
@@ -2097,6 +2119,13 @@ function savePomodoro() {
     dailyLogs: nextDailyLogs,
     studyTimeEntries,
     timeLogs: entriesToTimeLogs(studyTimeEntries),
+  }, {
+    op: saveFocusTime ? {
+      kind: 'timer', entry: studyTimeEntries[studyTimeEntries.length - 1],
+      scope: timerScope(data.value, studyTimeEntries[studyTimeEntries.length - 1]),
+      step: progressDelta && task ? manualStep(task, progressDate, progressDelta) : undefined,
+    } : undefined,
+    step: !saveFocusTime && progressDelta && task ? manualStep(task, progressDate, progressDelta) : undefined,
   })) return;
   runningPomodoro.value = keepBreakRunning ? { ...pomodoro, focusSaved: true } : null;
   showPomodoroModal.value = false;
@@ -3146,141 +3175,29 @@ function historicalDoneGroups(task: Task) {
 }
 
 function canSaveDiAnswer() {
-  return IS_LOCAL_DEV || (navigator.onLine && Boolean(appPassword.value) && hasCheckedCloudBaseline.value
-    && Boolean(cloudBaseline) && cloudLoadedDate === todayIso() && !isCloudLoading.value && !recoveryDraftAvailable.value);
-}
-
-function isRtsImportBusy() {
-  return timerSaving.value || (!IS_LOCAL_DEV && Boolean(isDirty.value || activeCloudSave));
+  return IS_LOCAL_DEV || canEditCloud();
 }
 
 async function saveRtsImportToCloud(
   answers: Pick<AnswerEntry, 'id' | 'title' | 'answer' | 'platformRefs'>[],
   reportError: (message: string) => void,
 ) {
-  if (!navigator.onLine || !appPassword.value || !hasCheckedCloudBaseline.value
-    || !cloudBaseline || cloudLoadedDate !== todayIso() || isCloudLoading.value || recoveryDraftAvailable.value) {
-    if (navigator.onLine && !recoveryDraftAvailable.value) await loadCloudProgress();
-    reportError('请在云端进度读取成功后，核对预览并重新确认。');
-    return false;
-  }
-
-  rtsImportSaving.value = true;
-  isCloudSaving.value = true;
-  const save = (async () => {
-    try {
-      const response = await fetch('/api/progress', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
-        body: JSON.stringify({ mutationId: crypto.randomUUID(), baseRevision: cloudRevision, rtsAnswers: answers }),
-      });
-      if (response.status === 409) {
-        reportError('云端进度已变化。重新读取后，请核对预览并再次确认。');
-        return false;
-      }
-      if (response.status === 401) handleUnauthorized();
-      if (!response.ok) throw new Error('RTS import was not accepted');
-      const result = await response.json() as { revision: number; progress: StudyData };
-      const savedIds = new Set(result.progress?.answerEntries?.map((entry) => entry.id));
-      if (!Number.isSafeInteger(result.revision) || !answers.every((answer) => savedIds.has(answer.id))) {
-        throw new Error('RTS import receipt was incomplete');
-      }
-      cloudRevision = result.revision;
-      cloudBaseline = normalizeData(result.progress);
-      applyRemoteProgress(result.progress);
-      persistLastCloudSyncState('已保存到云端', '本次 RTS 批量导入已确认保存。');
-      return true;
-    } catch {
-      reportError('尚未收到保存确认。重新读取云端后，请核对预览。');
-      return false;
-    }
-  })();
-  activeCloudSave = save;
-  const saved = await save;
-  activeCloudSave = undefined;
-  if (!saved) hasCheckedCloudBaseline.value = false;
-  isCloudSaving.value = false;
-  rtsImportSaving.value = false;
-  if (saved) return true;
-  if (!navigator.onLine) return false;
-  await loadCloudProgress();
-  if (!hasCheckedCloudBaseline.value || !cloudBaseline) return false;
-  const confirmedIds = new Set(cloudBaseline.answerEntries.map((entry) => entry.id));
-  return answers.every((answer) => confirmedIds.has(answer.id));
-}
-
-function sameDiAnswerContent(a: AnswerEntry | undefined, b: AnswerEntry) {
-  return a?.title === b.title && a.answer === b.answer && a.imageVersion === b.imageVersion
-    && JSON.stringify(a.platformRefs) === JSON.stringify(b.platformRefs);
+  const ok = enqueue({ kind: 'rts', answers }, crypto.randomUUID());
+  if (!ok) reportError('未能暂存，请检查同步状态后重试。');
+  return ok;
 }
 
 async function saveDiAnswerToCloud(
   entry: AnswerEntry,
   original: AnswerEntry | undefined,
-  draft: string | null | undefined,
+  image: string | null | undefined,
   reportError: (message: string) => void,
 ) {
-  reportError('');
-  if (timerSaving.value || rtsImportSaving.value || isDirty.value || activeCloudSave) {
-    reportError('请等当前进度保存完成，再保存这条 DI 答案。');
-    return false;
-  }
-  if (!canSaveDiAnswer()) {
-    if (navigator.onLine && appPassword.value && !recoveryDraftAvailable.value) await loadCloudProgress();
-    reportError('请在云端进度读取成功后，再保存这条 DI 答案。');
-    return false;
-  }
-  const latest = cloudBaseline?.answerEntries.find((item) => item.id === entry.id);
-  if (original ? !sameDiAnswerContent(latest, original) : latest) {
-    reportError('这条答案已在云端更新。请保留当前录入内容，再打开云端答案核对。');
-    return false;
-  }
-
-  const mutationId = crypto.randomUUID();
-  const expected = { ...entry, imageVersion: draft ? mutationId : draft === null ? undefined : original?.imageVersion };
-  const diAnswer = {
-    id: entry.id, title: entry.title, answer: entry.answer, platformRefs: entry.platformRefs,
-    edit: Boolean(original), image: typeof draft === 'string' ? draft.split(',')[1] : draft,
-  };
-  const confirmed = (progress: StudyData | null) => sameDiAnswerContent(progress?.answerEntries.find((item) => item.id === entry.id), expected);
-  answerEditorSaving.value = true;
-  isCloudSaving.value = true;
-  const save = (async () => {
-    try {
-      const response = await fetch('/api/progress', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
-        body: JSON.stringify({ mutationId, baseRevision: cloudRevision, diAnswer }),
-      });
-      if (response.status === 401) handleUnauthorized();
-      if (!response.ok) {
-        reportError(response.status === 409
-          ? '云端进度已变化。请在重新读取后核对内容，再点保存。' : '未能确认保存，请重新读取云端后再试。');
-        return false;
-      }
-      const result = await response.json() as { revision: number; progress: StudyData };
-      if (!Number.isSafeInteger(result.revision) || !result.progress || !confirmed(result.progress)) {
-        throw new Error('DI answer receipt was incomplete');
-      }
-      cloudRevision = result.revision;
-      cloudBaseline = normalizeData(result.progress);
-      applyRemoteProgress(result.progress);
-      persistLastCloudSyncState('已保存到云端', '本次 DI 答案已确认保存。');
-      return true;
-    } catch {
-      reportError('未能确认保存，请重新读取云端后再试。');
-      return false;
-    }
-  })();
-  activeCloudSave = save;
-  const saved = await save;
-  activeCloudSave = undefined;
-  isCloudSaving.value = false;
-  answerEditorSaving.value = false;
-  if (saved) return true;
-  hasCheckedCloudBaseline.value = false;
-  if (navigator.onLine && appPassword.value) await loadCloudProgress();
-  return hasCheckedCloudBaseline.value && confirmed(cloudBaseline);
+  const id = crypto.randomUUID();
+  const imageVersion = image ? id : image === null ? undefined : original?.imageVersion;
+  const ok = enqueue({ kind: 'di', entry: { ...entry, imageVersion }, original, image }, id);
+  if (!ok) reportError('答案可能已变化或无法暂存，请核对当前内容与同步状态。');
+  return ok;
 }
 
 function openImportModal(taskId: string) {
@@ -3548,16 +3465,13 @@ const settingsCallbacks = {
       :paused="runningTimer?.paused ?? true"
       :active="Boolean(runningTimer)"
       :pending="Boolean(runningTimer?.pendingEntry)"
-      :saving="timerSaving"
+      :saving="false"
       :message="timerSaveMessage"
       @tick="nowMs = Date.now()"
       @toggle="toggleActiveTimer"
       @save="saveRunningTimer"
       @cancel="cancelRunningTimer"
     />
-    <div v-if="timerSaving" class="cloud-refresh-guard" role="status" aria-live="polite">
-      <div><span class="cloud-refresh-spinner" aria-hidden="true"></span><strong>正在保存本次计时</strong><p>收到云端确认后即可继续操作。</p></div>
-    </div>
     <header class="topbar">
       <div class="brand">
         <span class="brand-mark"><img src="/favicon.svg" alt="" /></span>
@@ -3578,14 +3492,13 @@ const settingsCallbacks = {
           <span>{{ item.label }}</span>
         </button>
       </nav>
-      <div class="cloud-save-status" :class="saveStatusClass">
+      <button type="button" class="cloud-save-status" :class="saveStatusClass" @click="syncDialog?.showModal()" aria-haspopup="dialog">
         <span class="cloud-save-dot" aria-hidden="true"></span>
         <div>
           <strong>{{ saveStatusText }}</strong>
           <p>{{ syncStatusDetail }}</p>
-          <button v-if="cloudSaveError && hasCheckedCloudBaseline && !recoveryDraftAvailable" type="button" @click="syncCloudProgress">重试保存</button>
         </div>
-      </div>
+      </button>
       <div class="sidebar-note">
         <strong>今日格言</strong>
         <p>{{ todayMotto }}</p>
@@ -3595,8 +3508,9 @@ const settingsCallbacks = {
     <div v-if="!IS_LOCAL_DEV && appPassword && (!hasCheckedCloudBaseline || isCloudLoading || recoveryDraftAvailable)" class="cloud-refresh-guard" role="status" aria-live="polite">
       <div>
         <span v-if="isCloudLoading" class="cloud-refresh-spinner" aria-hidden="true"></span>
-        <strong>{{ isCloudLoading ? '正在加载最新进度' : recoveryDraftAvailable ? '有未保存的本机记录' : cloudLoadError ? '读取失败' : '正在加载最新进度' }}</strong>
-        <p>{{ recoveryDraftAvailable ? recoveryDraftMessage : '从云端读取最新数据后即可编辑。' }}</p>
+        <strong>{{ !online ? '网络已断开' : isCloudLoading ? '正在加载最新进度' : recoveryDraftAvailable ? '有未保存的本机记录' : cloudLoadError ? '读取失败' : '正在加载最新进度' }}</strong>
+        <p>{{ !online ? '联网后会先核对云端进度，再继续同步。' : storageError || (recoveryDraftAvailable ? recoveryDraftMessage : '从云端读取最新数据后即可编辑。') }}</p>
+        <button v-if="queue.length" type="button" @click="syncDialog?.showModal()">查看待同步记录</button>
         <button v-if="recoveryDraftCanRetry" type="button" @click="retryUnsavedDraft">重试保存本机记录</button>
         <button v-if="recoveryDraftAvailable" type="button" @click="downloadUnsavedDraft">下载备份</button>
         <button v-if="recoveryDraftAvailable" type="button" @click="dismissUnsavedDraft">放弃本机记录，使用云端进度</button>
@@ -3604,6 +3518,26 @@ const settingsCallbacks = {
       </div>
     </div>
 
+    <dialog ref="syncDialog" class="sync-details" aria-label="同步详情" @click.self="syncDialog?.close()">
+      <section>
+        <header><h2>同步详情</h2><button type="button" aria-label="关闭" @click="syncDialog?.close()"><X :size="18" /></button></header>
+        <p>{{ storageError || syncStatusDetail }}</p>
+        <p v-if="!queue.length && !storageError">当前没有待同步记录</p>
+        <article v-for="row in queue" :key="row.id">
+          <strong>{{ row.label }}</strong>
+          <small>{{ new Date(row.created).toLocaleString('zh-CN', { hour12: false }) }} · {{ row.review || (row.error ? row.error + '，已尝试 ' + row.attempts + ' 次' : '待确认') }}</small>
+          <details v-if="row.review">
+            <summary>查看本机操作</summary>
+            <pre>{{ JSON.stringify(row.op, (key, value) => key === 'image' && value ? '图片已随记录保存' : value, 2) }}</pre>
+          </details>
+          <div>
+            <button type="button" @click="downloadPending(row)">下载记录</button>
+            <button v-if="row.review" type="button" @click="dismissPending(row)">已核对，移除</button>
+          </div>
+        </article>
+        <button v-if="isDirty || storageError" class="primary" type="button" :disabled="!online || isCloudLoading || isCloudSaving" @click="retryQueue">重新核对并同步</button>
+      </section>
+    </dialog>
     <RecallPage v-show="tab === 'recall'" :data="data" :active="tab === 'recall'" :today-task-ids="activeTodayTaskRows.map(task => task.id)" :save-progress="saveLocal" :review-target="recallReviewTarget" @advance-review="advanceRecallReview" @return-review="tab = 'today'" />
 
     <section v-if="tab === 'today'" class="page dashboard-page">
@@ -4219,10 +4153,8 @@ const settingsCallbacks = {
       :task-type-color="taskTypeColor"
       :app-password="appPassword"
       :is-cloud-loading="isCloudLoading"
-      :answer-editor-saving="answerEditorSaving"
-      :rts-import-saving="rtsImportSaving"
       :can-save-di-answer="canSaveDiAnswer"
-      :is-rts-import-busy="isRtsImportBusy"
+      :pending-images="pendingImages"
       :save-di-answer-to-cloud="saveDiAnswerToCloud"
       :save-rts-import-to-cloud="saveRtsImportToCloud"
     />
@@ -4304,7 +4236,7 @@ const settingsCallbacks = {
                   min="0"
                   :value="timerEditPartValue('hours')"
                   aria-label="小时"
-                  :disabled="Boolean(runningTimer.pendingEntry) || timerSaving"
+                  :disabled="Boolean(runningTimer.pendingEntry)"
                   @input="updateTimerEditPart('hours', ($event.target as HTMLInputElement).value)"
                 >
                 <small>时</small>
@@ -4319,7 +4251,7 @@ const settingsCallbacks = {
                   max="59"
                   :value="timerEditPartValue('minutes')"
                   aria-label="分钟"
-                  :disabled="Boolean(runningTimer.pendingEntry) || timerSaving"
+                  :disabled="Boolean(runningTimer.pendingEntry)"
                   @input="updateTimerEditPart('minutes', ($event.target as HTMLInputElement).value)"
                 >
                 <small>分</small>
@@ -4334,7 +4266,7 @@ const settingsCallbacks = {
                   max="59"
                   :value="timerEditPartValue('seconds')"
                   aria-label="秒"
-                  :disabled="Boolean(runningTimer.pendingEntry) || timerSaving"
+                  :disabled="Boolean(runningTimer.pendingEntry)"
                   @input="updateTimerEditPart('seconds', ($event.target as HTMLInputElement).value)"
                 >
                 <small>秒</small>
@@ -4342,7 +4274,7 @@ const settingsCallbacks = {
             </div>
           </div>
           <div class="timer-control-row">
-            <button class="timer-start-button" type="button" :disabled="Boolean(runningTimer.pendingEntry) || timerSaving" @click="toggleActiveTimer">
+            <button class="timer-start-button" type="button" :disabled="Boolean(runningTimer.pendingEntry)" @click="toggleActiveTimer">
               <span class="timer-start-icon">
                 <Pause v-if="!runningTimer.paused" :size="25" fill="currentColor" stroke-width="0" aria-hidden="true" />
                 <Play v-else :size="25" fill="currentColor" stroke-width="0" aria-hidden="true" />
@@ -4350,7 +4282,7 @@ const settingsCallbacks = {
               <span>{{ timerActionLabel() }}</span>
               <small v-if="!runningTimer.firstStartedAt">（点击开始后记录起点）</small>
             </button>
-            <button class="timer-restart-button" type="button" :disabled="Boolean(runningTimer.pendingEntry) || timerSaving" @click="resetTimer">
+            <button class="timer-restart-button" type="button" :disabled="Boolean(runningTimer.pendingEntry)" @click="resetTimer">
               <RotateCcw :size="25" stroke-width="2.5" aria-hidden="true" />
               <span>重新计时</span>
               <small>清零并重新开始</small>
@@ -4358,17 +4290,17 @@ const settingsCallbacks = {
           </div>
         </div>
         <div class="timer-footer-actions">
-          <button class="timer-discard-button" type="button" :disabled="Boolean(runningTimer.pendingEntry) || timerSaving" @click="discardRunningTimer">
+          <button class="timer-discard-button" type="button" :disabled="Boolean(runningTimer.pendingEntry)" @click="discardRunningTimer">
             <span class="timer-footer-title">
               <Trash2 :size="26" stroke-width="2.4" aria-hidden="true" />
               <span>取消计时</span>
             </span>
             <small>放弃此次计时，不保存记录</small>
           </button>
-          <button class="timer-save-button primary" type="button" :disabled="timerSaving" @click="saveRunningTimer">
+          <button class="timer-save-button primary" type="button" @click="saveRunningTimer">
             <span class="timer-footer-title">
               <Save :size="27" stroke-width="2.4" aria-hidden="true" />
-              <span>{{ timerSaving ? '正在保存…' : runningTimer.pendingEntry ? '重试保存' : '保存时长' }}</span>
+              <span>{{ runningTimer.pendingEntry ? '重试保存' : '保存时长' }}</span>
             </span>
             <small>保存当前时长记录</small>
           </button>
@@ -4782,7 +4714,7 @@ const settingsCallbacks = {
     <div v-if="!IS_LOCAL_DEV && !appPassword" class="modal password-modal">
       <form class="modal-box password-modal-box" @submit.prevent="submitPassword">
         <h3>输入访问密码</h3>
-        <p>密码会保存在本机浏览器，用于读取和保存 Cloudflare KV 中的学习进度。</p>
+        <p>密码会保存在本机浏览器，用于读取和保存 Cloudflare D1 中的学习进度。</p>
         <input v-model="passwordInput" name="app-password" type="password" autocomplete="current-password" placeholder="访问密码">
         <p v-if="passwordError" class="password-error">{{ passwordError }}</p>
         <div class="actions">

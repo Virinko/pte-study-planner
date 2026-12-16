@@ -17,10 +17,8 @@ const props = defineProps<{
   taskTypeColor: (type: string, index: number) => string;
   appPassword: string;
   isCloudLoading: boolean;
-  answerEditorSaving: boolean;
-  rtsImportSaving: boolean;
   canSaveDiAnswer: () => boolean;
-  isRtsImportBusy: () => boolean;
+  pendingImages: Record<string, string>;
   saveDiAnswerToCloud: (entry: AnswerEntry, original: AnswerEntry | undefined, draft: string | null | undefined, reportError: ReportError) => Promise<boolean>;
   saveRtsImportToCloud: (answers: RtsAnswer[], reportError: ReportError) => Promise<boolean>;
 }>();
@@ -61,9 +59,9 @@ const answerTitle = ref('');
 const answerQuestion = ref('');
 const answerContent = ref('');
 const editingAnswerId = ref('');
-const editingDiAnswer = ref<AnswerEntry>();
+const editingOriginal = ref<AnswerEntry>();
 const answerImageDraft = ref<string | null>();
-const answerImageVersion = computed(() => answerImageDraft.value === undefined ? editingDiAnswer.value?.imageVersion : undefined);
+const answerImageVersion = computed(() => answerImageDraft.value === undefined ? editingOriginal.value?.imageVersion : undefined);
 const diImageFile = ref<HTMLInputElement | null>(null);
 const answerImageBusy = ref(false);
 const answerImageError = ref('');
@@ -136,7 +134,7 @@ function resetAnswerDraft(preserveExamType = false) {
   answerQuestion.value = '';
   answerContent.value = '';
   editingAnswerId.value = '';
-  editingDiAnswer.value = undefined;
+  editingOriginal.value = undefined;
   answerDraftId = '';
   answerImageDraft.value = undefined;
   answerImageJob += 1;
@@ -181,13 +179,12 @@ function openAnswerEditor() {
 }
 
 function closeAnswerEditor() {
-  if (props.answerEditorSaving) return;
   answerEditorOpen.value = false;
   resetAnswerDraft(true);
 }
 
 async function setAnswerImage(file: File) {
-  if (props.answerEditorSaving || !props.canSaveDiAnswer()) return;
+  if (!props.canSaveDiAnswer()) return;
   const job = ++answerImageJob;
   answerImageError.value = '';
   answerImageBusy.value = true;
@@ -231,7 +228,7 @@ function pickAnswerImage(event: Event) {
 }
 
 function removeAnswerImage() {
-  if (props.answerEditorSaving || !props.canSaveDiAnswer()) return;
+  if (!props.canSaveDiAnswer()) return;
   answerImageDraft.value = null;
   answerImageError.value = '';
 }
@@ -253,7 +250,6 @@ function openRtsImport() {
 }
 
 function closeRtsImport() {
-  if (props.rtsImportSaving) return;
   rtsImportOpen.value = false;
   nextTick(() => rtsImportButton.value?.focus());
 }
@@ -264,13 +260,8 @@ function showRtsImportPreview() {
 }
 
 async function saveRtsImport() {
-  if (selectedAnswerType.value !== 'RTS' || !rtsImportOpen.value || props.rtsImportSaving || !validRtsImportRows.value.length) return;
+  if (selectedAnswerType.value !== 'RTS' || !rtsImportOpen.value || !validRtsImportRows.value.length) return;
   rtsImportError.value = '';
-  if (props.isRtsImportBusy()) {
-    rtsImportError.value = '请等当前进度保存完成后再导入。';
-    return;
-  }
-
   const rows = validRtsImportRows.value;
   const skipped = rtsImportRows.value.length - rows.length;
   const answers = rows.map(({ title, answer, platformRefs }) => ({ id: crypto.randomUUID(), title, answer, platformRefs }));
@@ -284,7 +275,7 @@ async function saveRtsImport() {
   })) {
     return;
   }
-  rtsImportNotice.value = `已导入 ${answers.length} 条 RTS 答案${skipped ? `，跳过 ${skipped} 条` : ''}。`;
+  rtsImportNotice.value = `已暂存 ${answers.length} 条 RTS 答案${skipped ? `，跳过 ${skipped} 条` : ''}。`;
   closeRtsImport();
 }
 
@@ -402,7 +393,7 @@ function optimizeAnswerText() {
 }
 
 async function saveAnswer() {
-  if (props.answerEditorSaving || answerImageBusy.value) return;
+  if (answerImageBusy.value) return;
   const platformRefs = answerPlatformRefs.value
     .map((ref) => ({ platform: ref.platform, questionNumber: ref.questionNumber.trim() }))
     .filter((ref) => ref.questionNumber);
@@ -428,12 +419,21 @@ async function saveAnswer() {
     ...(editingAnswerId.value ? {} : { sortOrder: nextAnswerSortOrder(answerExamType.value.trim() || 'DI') }),
   };
   if (entry.examType === 'DI' && !IS_LOCAL_DEV) {
-    if (await props.saveDiAnswerToCloud(entry, editingDiAnswer.value, answerImageDraft.value, (message) => {
+    if (await props.saveDiAnswerToCloud(entry, editingOriginal.value, answerImageDraft.value, (message) => {
       answerEditorError.value = message;
     })) closeAnswerEditor();
     return;
   }
-  const previousImage = editingDiAnswer.value?.imageVersion;
+  if (editingOriginal.value) {
+    const latest = props.data.answerEntries.find(item => item.id === entry.id);
+    const original = editingOriginal.value;
+    if (!latest || latest.answer !== original.answer || latest.title !== original.title || latest.question !== original.question
+      || JSON.stringify(latest.platformRefs) !== JSON.stringify(original.platformRefs)) {
+      answerEditorError.value = '这条答案已变化，请保留输入内容并核对最新答案。';
+      return;
+    }
+  }
+  const previousImage = editingOriginal.value?.imageVersion;
   const newImage = IS_LOCAL_DEV && typeof answerImageDraft.value === 'string' ? answerImageDraft.value : undefined;
   if (entry.examType === 'DI') {
     entry.imageVersion = newImage ? crypto.randomUUID() : answerImageDraft.value === null ? undefined : previousImage;
@@ -463,7 +463,7 @@ function editAnswer(entry: AnswerEntry) {
   answerQuestion.value = entry.question || '';
   answerContent.value = entry.answer;
   editingAnswerId.value = entry.id;
-  if (entry.examType === 'DI') editingDiAnswer.value = entry;
+  editingOriginal.value = entry;
   answerEditorOpen.value = true;
   nextTick(() => answerTitleInput.value?.focus());
 }
@@ -729,7 +729,7 @@ async function exportAnswersToPdf() {
                 <span v-for="ref in entry.platformRefs" :key="ref.platform + '-' + ref.questionNumber" class="answer-row-platform">{{ ref.platform }} #{{ ref.questionNumber }}</span>
               </div>
               <p v-if="entry.question" class="answer-row-question">题目：{{ entry.question }}</p>
-              <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :password="appPassword" />
+              <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :draft="pendingImages[entry.imageVersion]" :password="appPassword" />
               <p class="answer-row-preview">{{ entry.answer }}</p>
               <time v-if="entry.updatedAt">更新于 {{ new Date(entry.updatedAt).toLocaleString('zh-CN', { hour12: false }) }}</time>
             </div>
@@ -752,22 +752,22 @@ async function exportAnswersToPdf() {
     </section>
 
     <div v-if="answerEditorOpen" class="answer-editor-overlay" :style="answerTypeStyle(selectedAnswerType)" role="dialog" aria-modal="true" aria-labelledby="answer-editor-title" @click.self="closeAnswerEditor" @keydown.esc="closeAnswerEditor">
-      <form class="answer-editor-dialog" @submit.prevent="saveAnswer" @paste="pasteAnswerImage" :aria-busy="answerEditorSaving">
+      <form class="answer-editor-dialog" @submit.prevent="saveAnswer" @paste="pasteAnswerImage">
         <div class="answer-editor-heading">
           <div>
             <h2 id="answer-editor-title">{{ editingAnswerId ? '编辑' : '录入' }} {{ selectedAnswerType }} 答案</h2>
             <p>保存后将显示在当前题型的答案列表中。</p>
           </div>
-          <button type="button" aria-label="关闭" :disabled="answerEditorSaving" @click="closeAnswerEditor"><X :size="20" /></button>
+          <button type="button" aria-label="关闭" @click="closeAnswerEditor"><X :size="20" /></button>
         </div>
         <label class="answer-editor-field">
           <span>答案标题</span>
-          <input ref="answerTitleInput" v-model="answerTitle" type="text" required :disabled="answerEditorSaving" placeholder="例如：城市交通图表">
+          <input ref="answerTitleInput" v-model="answerTitle" type="text" required placeholder="例如：城市交通图表">
         </label>
         <div class="answer-editor-ref-grid">
           <label v-for="ref in answerPlatformRefs" :key="ref.platform" class="answer-editor-field">
             <span>{{ ref.platform }}题号</span>
-            <input v-model="ref.questionNumber" type="text" :disabled="answerEditorSaving" :placeholder="ref.platform + '题号'">
+            <input v-model="ref.questionNumber" type="text" :placeholder="ref.platform + '题号'">
           </label>
         </div>
         <label v-if="selectedAnswerType === 'WE'" class="answer-editor-field">
@@ -780,25 +780,25 @@ async function exportAnswersToPdf() {
             <div class="di-image-controls">
               <p>{{ answerImageBusy ? '正在处理图片…' : '复制图片后，回到这里按 ⌘V 或 Ctrl+V。' }}</p>
               <div>
-                <button type="button" :disabled="answerEditorSaving || !canSaveDiAnswer()" @click="diImageFile?.click()">{{ answerImageDraft || answerImageVersion ? '替换图片' : '选择图片' }}</button>
+                <button type="button" :disabled="!canSaveDiAnswer()" @click="diImageFile?.click()">{{ answerImageDraft || answerImageVersion ? '替换图片' : '选择图片' }}</button>
                 <input ref="diImageFile" type="file" accept="image/*" aria-label="选择题目图片" hidden @change="pickAnswerImage">
-                <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || answerEditorSaving || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
+                <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
               </div>
             </div>
-            <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || undefined" :version="answerImageVersion" :password="appPassword" />
+            <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || (answerImageVersion ? pendingImages[answerImageVersion] : undefined)" :version="answerImageVersion" :password="appPassword" />
           </div>
           <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
         </section>
         <label class="answer-editor-field">
           <span>答案内容</span>
-          <textarea v-model="answerContent" required :disabled="answerEditorSaving" placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
+          <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
         </label>
         <p v-if="answerEditorError" class="rts-import-error" role="alert">{{ answerEditorError }}</p>
         <div class="answer-editor-footer">
-          <button type="button" :disabled="!answerContent.trim() || answerEditorSaving" @click="optimizeAnswerText"><Sparkles :size="16" />文本优化</button>
+          <button type="button" :disabled="!answerContent.trim()" @click="optimizeAnswerText"><Sparkles :size="16" />文本优化</button>
           <div>
-            <button type="button" :disabled="answerEditorSaving" @click="closeAnswerEditor">取消</button>
-            <button class="answer-primary-button" type="submit" :disabled="answerImageBusy || answerEditorSaving"><Save :size="16" />{{ answerEditorSaving ? '保存中…' : editingAnswerId ? '更新答案' : '保存答案' }}</button>
+            <button type="button" @click="closeAnswerEditor">取消</button>
+            <button class="answer-primary-button" type="submit" :disabled="answerImageBusy"><Save :size="16" />{{ editingAnswerId ? '更新答案' : '保存答案' }}</button>
           </div>
         </div>
       </form>
@@ -811,11 +811,11 @@ async function exportAnswersToPdf() {
             <h2 id="rts-import-title">批量导入 RTS 答案</h2>
             <p id="rts-import-format">可直接粘贴以「第 1 题：」或「1.」开头的完整版，系统会提取标题、平台题号和英文答案。简版可用 --- 分隔。</p>
           </div>
-          <button type="button" aria-label="关闭" :disabled="rtsImportSaving" @click="closeRtsImport"><X :size="20" /></button>
+          <button type="button" aria-label="关闭" @click="closeRtsImport"><X :size="20" /></button>
         </div>
         <label class="answer-editor-field">
           <span>粘贴答案</span>
-          <textarea ref="rtsImportInput" v-model="rtsImportText" :disabled="rtsImportSaving" aria-describedby="rts-import-format" :placeholder="'第 1 题：Don’t Understand the Assignment Either / 我也不明白作业内容\n多墨：11057\n英文答案：\nMaybe we can talk to the tutor together.'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
+          <textarea ref="rtsImportInput" v-model="rtsImportText" aria-describedby="rts-import-format" :placeholder="'第 1 题：Don’t Understand the Assignment Either / 我也不明白作业内容\n多墨：11057\n英文答案：\nMaybe we can talk to the tutor together.'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
         </label>
         <p v-if="rtsImportError" class="rts-import-error" role="alert">{{ rtsImportError }}</p>
         <section v-if="rtsImportRows.length" class="rts-import-preview" aria-label="导入预览">
@@ -832,10 +832,10 @@ async function exportAnswersToPdf() {
           </ol>
         </section>
         <div class="answer-editor-footer">
-          <button type="button" :disabled="!rtsImportText.trim() || rtsImportSaving" @click="showRtsImportPreview">预览</button>
+          <button type="button" :disabled="!rtsImportText.trim()" @click="showRtsImportPreview">预览</button>
           <div>
-            <button type="button" :disabled="rtsImportSaving" @click="closeRtsImport">取消</button>
-            <button class="answer-primary-button" type="submit" :disabled="!validRtsImportRows.length || rtsImportSaving || isCloudLoading"><Save :size="16" />{{ rtsImportSaving ? '保存中…' : isCloudLoading ? '读取云端中…' : '确认导入' }}</button>
+            <button type="button" @click="closeRtsImport">取消</button>
+            <button class="answer-primary-button" type="submit" :disabled="!validRtsImportRows.length || isCloudLoading"><Save :size="16" />{{ isCloudLoading ? '读取云端中…' : '确认导入' }}</button>
           </div>
         </div>
       </form>
