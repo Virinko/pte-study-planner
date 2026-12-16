@@ -4194,6 +4194,9 @@ const settingsCallbacks = {
     />
 
     <SettingsPage
+      :task-type-color="taskTypeColor"
+      :task-type-soft-color="taskTypeSoftColor"
+      :badge-ink="badgeInk"
       :active="tab === 'settings'"
       :data="data"
       :current-date="currentDate"
@@ -4490,258 +4493,286 @@ const settingsCallbacks = {
       </section>
     </div>
 
-    <dialog ref="dailyAmountDialog" class="modal-box daily-amount-dialog" aria-labelledby="daily-amount-title" @close="dailyAmountTaskId = ''">
+    <dialog ref="dailyAmountDialog" class="modal-box settings-dialog daily-amount-dialog" aria-labelledby="daily-amount-title" @close="dailyAmountTaskId = ''">
       <form v-if="dailyAmountTask" @submit.prevent="saveDailyAmount">
         <header>
+          <button class="modal-close-button" type="button" aria-label="关闭弹窗" @click="dailyAmountDialog?.close()">×</button>
+          <span class="settings-eyebrow">计划设置</span>
           <h3 id="daily-amount-title">设置每日题量</h3>
           <p>{{ dailyAmountTask.platform }} · {{ taskDisplayName(dailyAmountTask) }}</p>
         </header>
-        <label class="daily-amount-field">
-          <span>题量模式</span>
-          <select v-model="dailyAmountMode" autofocus>
-            <option value="auto">自动均摊</option>
-            <option value="manual">手动设置</option>
-          </select>
-        </label>
-        <label v-if="dailyAmountMode === 'manual'" class="daily-amount-field">
-          <span>每天做多少{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
-          <input v-model="dailyAmountInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 7" required>
-        </label>
-        <div v-if="dailyAmountMode === 'manual'" class="daily-amount-preview" aria-live="polite">
-          <template v-if="dailyAmountPreview">
-            <span>{{ dailyAmountTask.roundModeEnabled ? '预计本轮完成日期' : '预计完成日期' }}</span>
-            <strong>{{ formatForecastDate(dailyAmountPreview.finishDate, true) }}</strong>
-            <span>还剩 {{ dailyAmountPreview.remaining }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }} · 需 {{ dailyAmountPreview.studyDays }} 个学习日 · 最后一天做 {{ dailyAmountPreview.finishDayAmount }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
-            <span v-if="dailyAmountPreview.daysLate" class="daily-amount-late">比原{{ dailyAmountTask.roundModeEnabled ? '轮次' : '计划' }}截止日晚 {{ dailyAmountPreview.daysLate }} 天</span>
-          </template>
-          <span v-else-if="parsedDailyAmount === undefined">填写正整数后预览日期。</span>
-          <span v-else-if="taskTotalTarget(dailyAmountTask) === 0 && !dailyAmountTask.roundCleared">设置题库量后可估算日期。</span>
-          <span v-else>{{ dailyAmountTask.roundModeEnabled && !dailyAmountTask.roundCleared ? '本轮题量已完成。' : '任务已完成。' }}</span>
-          <small>按每天练习估算，包含周末。{{ dailyAmountTask.roundModeEnabled ? '下轮题量确定后会重新估算。' : '' }}</small>
+        <div class="settings-dialog-body">
+          <div class="amount-mode" role="group" aria-label="题量模式">
+            <button type="button" autofocus :aria-pressed="dailyAmountMode === 'auto'" @click="dailyAmountMode = 'auto'">自动均摊</button>
+            <button type="button" :aria-pressed="dailyAmountMode === 'manual'" @click="dailyAmountMode = 'manual'">手动设置</button>
+          </div>
+          <label v-if="dailyAmountMode === 'manual'" class="daily-amount-field">
+            <span>每天做多少{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
+            <input v-model="dailyAmountInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 7" required>
+          </label>
+          <div v-if="dailyAmountMode === 'manual'" class="daily-amount-preview" aria-live="polite">
+            <template v-if="dailyAmountPreview">
+              <span>{{ dailyAmountTask.roundModeEnabled ? '预计本轮完成日期' : '预计完成日期' }}</span>
+              <strong>{{ formatForecastDate(dailyAmountPreview.finishDate, true) }}</strong>
+              <span>还剩 {{ dailyAmountPreview.remaining }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }} · 需 {{ dailyAmountPreview.studyDays }} 个学习日 · 最后一天做 {{ dailyAmountPreview.finishDayAmount }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
+              <span v-if="dailyAmountPreview.daysLate" class="daily-amount-late">比原{{ dailyAmountTask.roundModeEnabled ? '轮次' : '计划' }}截止日晚 {{ dailyAmountPreview.daysLate }} 天</span>
+            </template>
+            <span v-else-if="parsedDailyAmount === undefined">填写正整数后预览日期。</span>
+            <span v-else-if="taskTotalTarget(dailyAmountTask) === 0 && !dailyAmountTask.roundCleared">设置题库量后可估算日期。</span>
+            <span v-else>{{ dailyAmountTask.roundModeEnabled && !dailyAmountTask.roundCleared ? '本轮题量已完成。' : '任务已完成。' }}</span>
+            <small>按每天练习估算，包含周末。{{ dailyAmountTask.roundModeEnabled ? '下轮题量确定后会重新估算。' : '' }}</small>
+          </div>
+          <p v-else class="daily-amount-auto-hint">
+            根据剩余{{ dailyAmountTask.trackingMode === 'itemized' ? '篇目' : '题量' }}和计划截止日计算。当前建议每天 {{ plannedDailyTarget(dailyAmountTask, dailyAmountPhase) }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
+          </p>
+          <p v-if="dailyAmountError" class="correction-error" role="alert">{{ dailyAmountError }}</p>
         </div>
-        <p v-else class="daily-amount-auto-hint">
-          根据剩余{{ dailyAmountTask.trackingMode === 'itemized' ? '篇目' : '题量' }}和计划截止日计算。当前建议每天 {{ plannedDailyTarget(dailyAmountTask, dailyAmountPhase) }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
-        </p>
-        <p v-if="dailyAmountError" class="correction-error" role="alert">{{ dailyAmountError }}</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="dailyAmountDialog?.close()">取消</button>
           <button class="primary" type="submit" :disabled="dailyAmountMode === 'manual' && parsedDailyAmount === undefined">保存</button>
         </div>
       </form>
     </dialog>
 
-    <div v-if="roundSetupTask" class="modal">
-      <form class="modal-box round-flow-modal" @submit.prevent="submitRoundSetup">
-        <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRoundSetup">×</button>
-        <span class="timer-type">手动开启错题轮刷</span>
-        <div class="modal-title">
+    <div v-if="roundSetupTask" class="modal settings-overlay">
+      <form class="modal-box settings-dialog round-flow-modal" @submit.prevent="submitRoundSetup">
+        <header>
+          <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRoundSetup">×</button>
+          <span class="settings-eyebrow">手动开启错题轮刷</span>
           <h3>{{ roundSetupTask.platform }} · {{ taskDisplayName(roundSetupTask) }}</h3>
           <p>选择你当前要开始的轮次。系统只记录每轮题量，不记录颜色或具体题目。</p>
-        </div>
-        <div class="round-stage-picker">
-          <span>从第几轮开始</span>
-          <div>
-            <button v-for="stage in ([1, 2, 3, 4] as TaskRoundStage[])" :key="stage" type="button" :class="[`round-stage-${stage}`, { active: roundSetupStage === stage }]" @click="selectRoundSetupStage(stage)">第 {{ stage }} 轮</button>
+        </header>
+        <div class="settings-dialog-body">
+          <div class="round-stage-picker">
+            <span>从第几轮开始</span>
+            <div>
+              <button v-for="stage in ([1, 2, 3, 4] as TaskRoundStage[])" :key="stage" type="button" :class="[`round-stage-${stage}`, { active: roundSetupStage === stage }]" @click="selectRoundSetupStage(stage)">第 {{ stage }} 轮</button>
+            </div>
           </div>
+          <div class="round-amounts">
+            <label class="round-flow-field">
+              <span>完整题库总量</span>
+              <input v-model="roundSetupTargetInput" type="number" min="1" inputmode="numeric" placeholder="例如 200" @input="roundSetupError = ''">
+            </label>
+            <label v-if="roundSetupStage > 1" class="round-flow-field">
+              <span>第 {{ roundSetupStage }} 轮当前题量</span>
+              <input v-model="roundSetupCurrentTargetInput" type="number" min="1" :max="roundSetupTargetInput || undefined" inputmode="numeric" placeholder="填写平台当前标记数" @input="roundSetupError = ''">
+            </label>
+          </div>
+          <div class="round-flow-explainer">
+            <span><b>第 1 轮 · 30%</b>完整题库</span>
+            <span><b>第 2 轮 · 20%</b>第一轮标记数</span>
+            <span><b>第 3、4 轮 · 各 15%</b>第二轮标记数</span>
+            <span><b>最后 20%</b>错题缓冲</span>
+          </div>
+          <p v-if="roundSetupTask.completed > 0 && roundSetupStage === 1" class="round-flow-note">现有进度会继承到第 1 轮，开启后从 {{ Math.min(Math.max(0, Number(roundSetupTargetInput) || 0), taskRoundCompleted(roundSetupTask)) }} / {{ Math.max(0, Number(roundSetupTargetInput) || 0) }} 继续。</p>
+          <p v-else-if="roundSetupTask.completed > 0" class="round-flow-note">现有 {{ roundSetupTask.completed }} 题进度会保留在累计练习量中，第 {{ roundSetupStage }} 轮从 0 开始。</p>
+          <p v-if="roundSetupStage > 1" class="round-flow-note">完整题库总量用于以后重新全量开始；本次进度按第 {{ roundSetupStage }} 轮当前题量计算。</p>
+          <p v-if="roundSetupError" class="correction-error">{{ roundSetupError }}</p>
         </div>
-        <label class="round-flow-field">
-          <span>完整题库总量</span>
-          <input v-model="roundSetupTargetInput" type="number" min="1" inputmode="numeric" placeholder="例如 200" @input="roundSetupError = ''">
-        </label>
-        <label v-if="roundSetupStage > 1" class="round-flow-field">
-          <span>第 {{ roundSetupStage }} 轮当前题量</span>
-          <input v-model="roundSetupCurrentTargetInput" type="number" min="1" :max="roundSetupTargetInput || undefined" inputmode="numeric" placeholder="填写平台当前标记数" @input="roundSetupError = ''">
-        </label>
-        <div class="round-flow-explainer">
-          <span>第 1 轮：全量（30%）</span><span>第 2 轮：第一轮标记数（20%）</span><span>第 3、4 轮：第二轮标记数（各 15%）</span><span>最后 20%：错题缓冲</span>
-        </div>
-        <p v-if="roundSetupTask.completed > 0 && roundSetupStage === 1" class="round-flow-note">现有进度会继承到第 1 轮，开启后从 {{ Math.min(Math.max(0, Number(roundSetupTargetInput) || 0), taskRoundCompleted(roundSetupTask)) }} / {{ Math.max(0, Number(roundSetupTargetInput) || 0) }} 继续。</p>
-        <p v-else-if="roundSetupTask.completed > 0" class="round-flow-note">现有 {{ roundSetupTask.completed }} 题进度会保留在累计练习量中，第 {{ roundSetupStage }} 轮从 0 开始。</p>
-        <p v-if="roundSetupStage > 1" class="round-flow-note">完整题库总量用于以后重新全量开始；本次进度按第 {{ roundSetupStage }} 轮当前题量计算。</p>
-        <p v-if="roundSetupError" class="correction-error">{{ roundSetupError }}</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="closeRoundSetup">取消</button>
           <button class="primary" type="submit">开启第 {{ roundSetupStage }} 轮</button>
         </div>
       </form>
     </div>
 
-    <dialog ref="roundTargetDialog" class="modal-box round-target-dialog" aria-labelledby="round-target-title" @close="roundTargetDraftTask = undefined">
+    <dialog ref="roundTargetDialog" class="modal-box settings-dialog round-target-dialog" aria-labelledby="round-target-title" @close="roundTargetDraftTask = undefined">
       <form v-if="roundTargetDraftTask" novalidate @submit.prevent="saveRoundTarget">
         <header>
+          <button class="modal-close-button" type="button" aria-label="关闭弹窗" @click="roundTargetDialog?.close()">×</button>
+          <span class="settings-eyebrow">错题轮刷</span>
           <h3 id="round-target-title">修改本轮题量</h3>
           <p>{{ roundTargetDraftTask.platform }} · {{ taskDisplayName(roundTargetDraftTask) }}</p>
           <p>{{ roundStageLabel(roundTargetDraftTask) }}</p>
         </header>
-        <label class="daily-amount-field">
-          <span>本轮总题量（含已完成）</span>
-          <input v-model="roundTargetInput" type="number" :min="Math.max(1, roundTargetDraftTask.roundCompleted)" :max="roundTargetDraftTask.target" step="1" inputmode="numeric" required autofocus @input="roundTargetError = ''">
-        </label>
-        <div class="daily-amount-preview" aria-live="polite">
-          <span>本轮进度</span>
-          <strong>{{ roundTargetDraftTask.roundCompleted }} / {{ roundTargetDraftTask.roundTarget }}<template v-if="parsedRoundTarget !== undefined && parsedRoundTarget !== roundTargetDraftTask.roundTarget"> → {{ roundTargetDraftTask.roundCompleted }} / {{ parsedRoundTarget }}</template></strong>
+        <div class="settings-dialog-body">
+          <label class="daily-amount-field">
+            <span>本轮总题量（含已完成）</span>
+            <input v-model="roundTargetInput" type="number" :min="Math.max(1, roundTargetDraftTask.roundCompleted)" :max="roundTargetDraftTask.target" step="1" inputmode="numeric" required autofocus @input="roundTargetError = ''">
+          </label>
+          <div class="daily-amount-preview" aria-live="polite">
+            <span>本轮进度</span>
+            <strong>{{ roundTargetDraftTask.roundCompleted }} / {{ roundTargetDraftTask.roundTarget }}<template v-if="parsedRoundTarget !== undefined && parsedRoundTarget !== roundTargetDraftTask.roundTarget"> → {{ roundTargetDraftTask.roundCompleted }} / {{ parsedRoundTarget }}</template></strong>
+          </div>
+          <p v-if="roundTargetError" class="correction-error" role="alert">{{ roundTargetError }}</p>
         </div>
-        <p v-if="roundTargetError" class="correction-error" role="alert">{{ roundTargetError }}</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="roundTargetDialog?.close()">取消</button>
           <button class="primary" type="submit">保存</button>
         </div>
       </form>
     </dialog>
 
-    <div v-if="pendingPassTask" class="modal">
-      <form class="modal-box round-flow-modal" @submit.prevent="startNextPass" @keydown.esc="passDialogId = ''">
-        <button type="button" class="modal-close-button" title="稍后开始" @click="passDialogId = ''">×</button>
-        <span class="timer-type">第 {{ taskCurrentRound(pendingPassTask) }} 遍已完成</span>
-        <div class="modal-title">
+    <div v-if="pendingPassTask" class="modal settings-overlay">
+      <form class="modal-box settings-dialog round-flow-modal" @submit.prevent="startNextPass" @keydown.esc="passDialogId = ''">
+        <header>
+          <button type="button" class="modal-close-button" title="稍后开始" @click="passDialogId = ''">×</button>
+          <span class="settings-eyebrow">第 {{ taskCurrentRound(pendingPassTask) }} 遍已完成</span>
           <h3>{{ pendingPassTask.platform }} · {{ taskDisplayName(pendingPassTask) }}</h3>
           <p v-for="(size, index) in pendingPassTask.passTargets?.slice(0, taskCurrentRound(pendingPassTask))" :key="index">第 {{ index + 1 }} 遍　{{ size }} / {{ size }} 题</p>
+        </header>
+        <div class="settings-dialog-body">
+          <label class="round-flow-field">
+            <span>下一遍题库总数</span>
+            <input v-model.number="nextBankSize" type="number" required min="1" step="1" inputmode="numeric">
+          </label>
+          <p class="round-flow-note">题库有变化时可直接修改。下一遍从 0 开始，今天已刷的题仍计入今日进度。</p>
         </div>
-        <label class="round-flow-field">
-          <span>下一遍题库总数</span>
-          <input v-model.number="nextBankSize" type="number" required min="1" step="1" inputmode="numeric">
-        </label>
-        <p class="round-flow-note">题库有变化时可直接修改。下一遍从 0 开始，今天已刷的题仍计入今日进度。</p>
-        <div class="timer-modal-actions correction-actions">
-          <button type="button" class="ghost" @click="passDialogId = ''">稍后开始</button>
+        <div class="settings-actions">
+          <button type="button" class="ghost" @click="passDialogId = ''">取消</button>
           <button type="submit" class="primary">开始第 {{ taskCurrentRound(pendingPassTask) + 1 }} 遍</button>
         </div>
       </form>
     </div>
 
-    <div v-if="roundAdvanceTask" class="modal">
-      <form class="modal-box round-flow-modal" @submit.prevent="submitRoundAdvance">
-        <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRoundAdvance">×</button>
-        <span class="timer-type">完成{{ roundAdvanceTask.roundStage === 4 ? '本遍巩固' : `第 ${roundAdvanceTask.roundStage} 轮` }}</span>
-        <div class="modal-title">
+    <div v-if="roundAdvanceTask" class="modal settings-overlay">
+      <form class="modal-box settings-dialog round-flow-modal" @submit.prevent="submitRoundAdvance">
+        <header>
+          <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRoundAdvance">×</button>
+          <span class="settings-eyebrow">完成{{ roundAdvanceTask.roundStage === 4 ? '本遍巩固' : `第 ${roundAdvanceTask.roundStage} 轮` }}</span>
           <h3>{{ roundAdvanceTask.platform }} · {{ taskDisplayName(roundAdvanceTask) }}</h3>
           <p>本轮 {{ roundAdvanceTask.roundCompleted }} / {{ roundAdvanceTask.roundTarget }} 已完成，请填写刷题平台当前剩余的标记题数量。</p>
+        </header>
+        <div class="settings-dialog-body">
+          <label class="round-flow-field">
+            <span>平台剩余标记数</span>
+            <input v-model="roundRemainingInput" type="number" min="0" :max="roundAdvanceTask.roundTarget" inputmode="numeric" placeholder="输入 0 表示清零" @input="roundAdvanceError = ''">
+          </label>
+          <p class="round-flow-note">{{ roundAdvanceTask.roundStage === 4 ? '大于 0 将进入错题缓冲，每天建议刷剩余题量的一半；若剩余天数不足，会提高推荐量。等于 0 后停止。' : '系统会把这个数字作为下一轮的目标题量。' }}</p>
+          <p v-if="roundAdvanceError" class="correction-error">{{ roundAdvanceError }}</p>
         </div>
-        <label class="round-flow-field">
-          <span>平台剩余标记数</span>
-          <input v-model="roundRemainingInput" type="number" min="0" :max="roundAdvanceTask.roundTarget" inputmode="numeric" placeholder="输入 0 表示清零" @input="roundAdvanceError = ''">
-        </label>
-        <p class="round-flow-note">{{ roundAdvanceTask.roundStage === 4 ? '大于 0 将进入错题缓冲，每天建议刷剩余题量的一半；若剩余天数不足，会提高推荐量。等于 0 后停止。' : '系统会把这个数字作为下一轮的目标题量。' }}</p>
-        <p v-if="roundAdvanceError" class="correction-error">{{ roundAdvanceError }}</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="closeRoundAdvance">取消</button>
           <button class="primary" type="submit">{{ Number(roundRemainingInput) === 0 && roundRemainingInput !== '' ? '确认清零' : '进入下一轮' }}</button>
         </div>
       </form>
     </div>
 
-    <div v-if="importTaskId" class="modal">
-      <form class="modal-box import-modal" @submit.prevent="applyImportSubItems">
-        <h3>批量导入篇目</h3>
-        <p>每行一个篇目名称，保存后会追加到当前任务的子项目列表。</p>
-        <textarea v-model="importText" rows="10" placeholder="WE01 - Education&#10;WE02 - Technology&#10;WE03 - Environment"></textarea>
-        <div class="actions">
-          <button type="submit">导入</button>
+    <div v-if="importTaskId" class="modal settings-overlay">
+      <form class="modal-box settings-dialog import-modal" @submit.prevent="applyImportSubItems">
+        <header>
+          <button class="modal-close-button" type="button" aria-label="关闭弹窗" @click="closeImportModal">×</button>
+          <span class="settings-eyebrow">篇目管理</span>
+          <h3>批量导入篇目</h3>
+          <p>每行一个篇目名称，保存后会追加到当前任务的子项目列表。</p>
+        </header>
+        <div class="settings-dialog-body">
+          <textarea v-model="importText" rows="10" placeholder="WE01 - Education&#10;WE02 - Technology&#10;WE03 - Environment"></textarea>
+        </div>
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="closeImportModal">取消</button>
+          <button class="primary" type="submit">导入</button>
         </div>
       </form>
     </div>
 
-    <div v-if="correctionTask" class="modal">
-      <form class="modal-box correction-modal" @submit.prevent="submitCorrection">
-        <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeCorrectionModal">×</button>
-        <span class="timer-type">修正{{ correctionTask.roundModeEnabled ? '当前轮' : '总' }}进度</span>
-        <div class="modal-title">
+    <div v-if="correctionTask" class="modal settings-overlay">
+      <form class="modal-box settings-dialog correction-modal" @submit.prevent="submitCorrection">
+        <header>
+          <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeCorrectionModal">×</button>
+          <span class="settings-eyebrow">修正{{ correctionTask.roundModeEnabled ? '当前轮' : '总' }}进度</span>
           <h3>{{ taskDisplayName(correctionTask) }}</h3>
           <p>请输入截至今天{{ correctionTask.roundModeEnabled ? '当前轮' : '总' }}进度的真实完成数量，不是今天新增完成量。</p>
+        </header>
+        <div class="settings-dialog-body">
+          <div class="correction-summary">
+            <span>当前记录</span>
+            <strong>{{ taskProgressCompleted(correctionTask) }} / {{ taskTotalTarget(correctionTask) }} {{ correctionTask.trackingMode === 'itemized' ? '篇' : '题' }}</strong>
+          </div>
+          <label class="correction-field">
+            <span>截至今天{{ correctionTask.roundModeEnabled ? '当前轮' : '总' }}进度的真实完成数量</span>
+            <input
+              ref="correctionField"
+              v-model="correctionAmountInput"
+              type="number"
+              inputmode="numeric"
+              min="0"
+              :max="taskTotalTarget(correctionTask)"
+              :aria-label="`${taskDisplayName(correctionTask)} 截至今天进度的真实完成数量`"
+              @input="correctionError = ''"
+            >
+          </label>
+          <p v-if="correctionError" class="correction-error">{{ correctionError }}</p>
         </div>
-        <div class="correction-summary">
-          <span>当前记录</span>
-          <strong>{{ taskProgressCompleted(correctionTask) }} / {{ taskTotalTarget(correctionTask) }} {{ correctionTask.trackingMode === 'itemized' ? '篇' : '题' }}</strong>
-        </div>
-        <label class="correction-field">
-          <span>截至今天{{ correctionTask.roundModeEnabled ? '当前轮' : '总' }}进度的真实完成数量</span>
-          <input
-            ref="correctionField"
-            v-model="correctionAmountInput"
-            type="number"
-            inputmode="numeric"
-            min="0"
-            :max="taskTotalTarget(correctionTask)"
-            :aria-label="`${taskDisplayName(correctionTask)} 截至今天进度的真实完成数量`"
-            @input="correctionError = ''"
-          >
-        </label>
-        <p v-if="correctionError" class="correction-error">{{ correctionError }}</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="closeCorrectionModal">取消</button>
           <button class="primary" type="submit">保存修正</button>
         </div>
       </form>
     </div>
 
-    <div v-if="platformSwitchTask" class="modal">
-      <form class="modal-box platform-switch-modal" @submit.prevent="submitPlatformSwitch">
-        <button class="modal-close-button" type="button" title="关闭弹窗" @click="closePlatformSwitchModal">×</button>
-        <span class="timer-type">切换学习平台</span>
-        <div class="modal-title">
+    <div v-if="platformSwitchTask" class="modal settings-overlay">
+      <form class="modal-box settings-dialog platform-switch-modal" @submit.prevent="submitPlatformSwitch">
+        <header>
+          <button class="modal-close-button" type="button" title="关闭弹窗" @click="closePlatformSwitchModal">×</button>
+          <span class="settings-eyebrow">切换学习平台</span>
           <h3>切换 {{ platformSwitchTask.name }} 学习平台</h3>
           <p>原任务会进入“暂不安排”，已有进度和学习记录不会被覆盖。</p>
-        </div>
-        <div class="platform-switch-source">
-          <div>
-            <span>当前任务</span>
-            <strong>{{ platformSwitchTask.platform }} · {{ platformSwitchTask.frequencyType }}</strong>
+        </header>
+        <div class="settings-dialog-body">
+          <div class="platform-switch-source">
+            <div>
+              <span>当前任务</span>
+              <strong>{{ platformSwitchTask.platform }} · {{ platformSwitchTask.frequencyType }}</strong>
+            </div>
+            <b>{{ platformSwitchTask.completed }} / {{ taskTotalTarget(platformSwitchTask) }}</b>
           </div>
-          <b>{{ platformSwitchTask.completed }} / {{ taskTotalTarget(platformSwitchTask) }}</b>
+          <div class="platform-switch-fields">
+            <label>切换到
+              <span class="select-control">
+                <select v-model="platformSwitchTarget" @change="platformSwitchError = ''">
+                  <option v-for="platform in practicePlatforms" :key="platform" :value="platform" :disabled="platform === platformSwitchTask.platform">{{ platform }}</option>
+                </select>
+                <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
+              </span>
+            </label>
+            <label>题库类型
+              <span class="select-control">
+                <select v-model="platformSwitchFrequency" @change="platformSwitchError = ''">
+                  <option v-for="frequencyType in frequencyTypes" :key="frequencyType" :value="frequencyType">{{ frequencyType }}</option>
+                </select>
+                <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
+              </span>
+            </label>
+            <label v-if="!platformSwitchExistingTask">题库量
+              <input v-model.number="platformSwitchTargetCount" type="number" min="1" inputmode="numeric" placeholder="请输入题库数量" @input="platformSwitchError = ''">
+            </label>
+          </div>
+          <div v-if="platformSwitchExistingTask" class="platform-switch-existing" :class="{ active: platformSwitchExistingTask.planStatus === 'active' }">
+            <strong>{{ platformSwitchExistingTask.planStatus === 'shelved' ? '找到之前暂不安排的任务' : '当前计划已存在相同任务' }}</strong>
+            <p>{{ platformSwitchExistingTask.platform }} · {{ taskDisplayName(platformSwitchExistingTask) }}，已完成 {{ platformSwitchExistingTask.completed }} / {{ taskTotalTarget(platformSwitchExistingTask) }}。</p>
+            <span v-if="platformSwitchExistingTask.planStatus === 'shelved'">确认后会继续这项已有任务，不会重复创建。</span>
+          </div>
+          <div class="platform-switch-impact">
+            <p><Check :size="15" />{{ platformSwitchTask.platform }}进度保留为 {{ platformSwitchTask.completed }} / {{ taskTotalTarget(platformSwitchTask) }}</p>
+            <p><Check :size="15" />原任务不再生成每日学习量，也不会计算逾期</p>
+          </div>
+          <p v-if="platformSwitchError" class="correction-error">{{ platformSwitchError }}</p>
         </div>
-        <div class="platform-switch-fields">
-          <label>切换到
-            <span class="select-control">
-              <select v-model="platformSwitchTarget" @change="platformSwitchError = ''">
-                <option v-for="platform in practicePlatforms" :key="platform" :value="platform" :disabled="platform === platformSwitchTask.platform">{{ platform }}</option>
-              </select>
-              <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
-            </span>
-          </label>
-          <label>题库类型
-            <span class="select-control">
-              <select v-model="platformSwitchFrequency" @change="platformSwitchError = ''">
-                <option v-for="frequencyType in frequencyTypes" :key="frequencyType" :value="frequencyType">{{ frequencyType }}</option>
-              </select>
-              <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
-            </span>
-          </label>
-          <label v-if="!platformSwitchExistingTask">题库量
-            <input v-model.number="platformSwitchTargetCount" type="number" min="1" inputmode="numeric" placeholder="请输入题库数量" @input="platformSwitchError = ''">
-          </label>
-        </div>
-        <div v-if="platformSwitchExistingTask" class="platform-switch-existing" :class="{ active: platformSwitchExistingTask.planStatus === 'active' }">
-          <strong>{{ platformSwitchExistingTask.planStatus === 'shelved' ? '找到之前暂不安排的任务' : '当前计划已存在相同任务' }}</strong>
-          <p>{{ platformSwitchExistingTask.platform }} · {{ taskDisplayName(platformSwitchExistingTask) }}，已完成 {{ platformSwitchExistingTask.completed }} / {{ taskTotalTarget(platformSwitchExistingTask) }}。</p>
-          <span v-if="platformSwitchExistingTask.planStatus === 'shelved'">确认后会继续这项已有任务，不会重复创建。</span>
-        </div>
-        <div class="platform-switch-impact">
-          <p><Check :size="15" />{{ platformSwitchTask.platform }}进度保留为 {{ platformSwitchTask.completed }} / {{ taskTotalTarget(platformSwitchTask) }}</p>
-          <p><Check :size="15" />原任务不再生成每日学习量，也不会计算逾期</p>
-        </div>
-        <p v-if="platformSwitchError" class="correction-error">{{ platformSwitchError }}</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="closePlatformSwitchModal">取消</button>
           <button class="primary" type="submit">{{ platformSwitchExistingTask?.planStatus === 'shelved' ? `暂不安排${platformSwitchTask.platform}，继续${platformSwitchTarget}` : `暂不安排${platformSwitchTask.platform}，开始${platformSwitchTarget}` }}</button>
         </div>
       </form>
     </div>
 
-    <div v-if="restoreTask" class="modal">
-      <form class="modal-box restore-task-modal" @submit.prevent="submitRestoreTask">
-        <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRestoreTaskModal">×</button>
-        <span class="timer-type">重新纳入计划</span>
-        <div class="modal-title">
+    <div v-if="restoreTask" class="modal settings-overlay">
+      <form class="modal-box settings-dialog restore-task-modal" @submit.prevent="submitRestoreTask">
+        <header>
+          <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRestoreTaskModal">×</button>
+          <span class="settings-eyebrow">重新纳入计划</span>
           <h3>{{ restoreTask.platform }} · {{ taskDisplayName(restoreTask) }}</h3>
           <p>已有进度 {{ restoreTask.completed }} / {{ taskTotalTarget(restoreTask) }}，重新安排后将从现有进度继续。</p>
+        </header>
+        <div class="settings-dialog-body">
+          <div v-if="restoreConflictTask" class="restore-conflict-warning">
+            <strong>{{ restoreConflictTask.platform }} · {{ taskDisplayName(restoreConflictTask) }} 仍在进行中</strong>
+            <p>同一题型一次只安排一个未完成的平台任务。请先完成或暂不安排当前 {{ restoreConflictTask.name }} 任务。</p>
+          </div>
+          <p class="restore-task-note">任务日期将重新跟随总计划，今日建议量会按剩余数量重新计算。</p>
         </div>
-        <div v-if="restoreConflictTask" class="restore-conflict-warning">
-          <strong>{{ restoreConflictTask.platform }} · {{ taskDisplayName(restoreConflictTask) }} 仍在进行中</strong>
-          <p>同一题型一次只安排一个未完成的平台任务。请先完成或暂不安排当前 {{ restoreConflictTask.name }} 任务。</p>
-        </div>
-        <p class="restore-task-note">任务日期将重新跟随总计划，今日建议量会按剩余数量重新计算。</p>
-        <div class="timer-modal-actions correction-actions">
+        <div class="settings-actions">
           <button class="ghost" type="button" @click="closeRestoreTaskModal">取消</button>
           <button class="primary" type="submit" :disabled="Boolean(restoreConflictTask)">加入计划</button>
         </div>

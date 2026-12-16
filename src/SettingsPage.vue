@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { CalendarDays, Check, ChevronDown, ClipboardList, Ellipsis, Flag, Hourglass, Pause, RotateCcw, Trash2, TrendingUp } from '@lucide/vue';
+import { CalendarDays, Check, ChevronDown, ClipboardList, Ellipsis, Flag, Pause, RotateCcw, Trash2 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
 import { examTypeOptions, frequencyTypes, normalizeSubItem, normalizeTask, practicePlatforms, taskInitials, taskPriorityOptions } from './normalize';
-import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, pct, taskCompletionForecast, taskCurrentRound, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskTotalTarget, todayIso } from './planner';
+import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, pct, taskCompletionForecast, taskCurrentRound, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskTotalTarget } from './planner';
 import type { FrequencyType, Phase, PhaseSchedule, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
 
 type TodayTargetDiffRow = { task: Task; current: number; latest: number };
@@ -39,6 +39,9 @@ const props = defineProps<{
   taskSummaryTarget: (task: Task) => number;
   taskSummaryCompleted: (task: Task) => number;
   taskDisplayName: (task: Task) => string;
+  taskTypeColor: (type: string) => string;
+  taskTypeSoftColor: (type: string) => string;
+  badgeInk: Record<string, string>;
   taskPriorityScore: (name: string) => number;
   taskPriorityRank: (name: string) => number;
   roundStageClass: (task: Task) => string;
@@ -54,6 +57,33 @@ const trackingModes: { value: TrackingMode; label: string }[] = [
 ];
 const mockExamDateDrafts = ref<Record<string, string>>({});
 const mockExamNameDrafts = ref<Record<string, string>>({});
+
+const priorityExpanded = ref(true);
+const priorities = computed(() => taskPriorityOptions.map(item => ({
+  ...item,
+  colors: {
+    '--taccent': props.taskTypeColor(item.name),
+    '--tsoft': item.name === 'SGD' ? '#ECFCCB' : props.taskTypeSoftColor(item.name),
+    '--tink': props.badgeInk[item.name],
+  },
+})));
+
+const mockSchedules = computed(() => props.phaseProgress.map(phase => {
+  const exams = phase.mockExams ?? [];
+  const nextDate = exams.filter(exam => !exam.completed && exam.date > props.currentDate)
+    .map(exam => exam.date).sort()[0];
+  return {
+    phase,
+    cards: exams.map(exam => {
+      // ISO date-only strings parse at UTC midnight, independent of daylight saving.
+      const days = (Date.parse(exam.date) - Date.parse(props.currentDate)) / 86400000;
+      const status = exam.completed ? 'done' : days === 0 ? 'today' : days < 0 ? 'past'
+        : exam.date === nextDate ? 'next' : 'later';
+      const label = exam.completed ? '已完成' : days === 0 ? '就是今天' : days < 0 ? '已过日期' : `${days} 天后`;
+      return { ...exam, status, label };
+    }),
+  };
+}));
 
 const taskMenu = ref<{ id: string; trigger: HTMLButtonElement; above: boolean } | null>(null);
 
@@ -98,7 +128,7 @@ const shelvedTasks = computed(() => props.data.tasks
 
 const planTotalDays = computed(() => daysBetweenInclusive(props.data.settings.startDate, props.data.settings.deadline));
 const planRemainingDays = computed(() => {
-  const today = todayIso();
+  const today = props.currentDate;
   if (today < props.data.settings.startDate) return planTotalDays.value;
   if (today > props.data.settings.deadline) return 0;
   return daysBetweenInclusive(today, props.data.settings.deadline);
@@ -535,68 +565,85 @@ function taskLastStudyDate(task: Task) {
         <CalendarDays :size="18" stroke-width="2.4" aria-hidden="true" />
         <h3>计划周期</h3>
       </div>
-      <div class="settings-cycle-card">
-        <label class="settings-date-field">开始日期
-          <span class="settings-input-shell">
-            <CalendarDays :size="16" stroke-width="2.4" aria-hidden="true" />
-            <input type="date" :value="data.settings.startDate" @input="updateSettings({ startDate: ($event.target as HTMLInputElement).value })">
-          </span>
-        </label>
-        <label class="settings-date-field">结束日期
-          <span class="settings-input-shell">
-            <CalendarDays :size="16" stroke-width="2.4" aria-hidden="true" />
-            <input type="date" :value="data.settings.deadline" @input="updateSettings({ deadline: ($event.target as HTMLInputElement).value })">
-          </span>
-        </label>
-        <div class="settings-stat-card">
-          <span class="settings-stat-icon purple"><CalendarDays :size="23" stroke-width="2.4" aria-hidden="true" /></span>
-          <div>
-            <span>计划总天数</span>
-            <strong>{{ planTotalDays }} <small>天</small></strong>
+      <div class="cycle-shell">
+        <div class="cycle-main">
+          <div class="cycle-col">
+            <div class="cycle-eyebrow">起止日期</div>
+            <div class="date-range-row">
+              <label class="date-field">
+                <span>开始日期</span>
+                <input class="clean-date" type="date" :value="data.settings.startDate" @input="updateSettings({ startDate: ($event.target as HTMLInputElement).value })">
+              </label>
+              <span class="range-arrow">→</span>
+              <label class="date-field">
+                <span>结束日期</span>
+                <input class="clean-date" type="date" :value="data.settings.deadline" @input="updateSettings({ deadline: ($event.target as HTMLInputElement).value })">
+              </label>
+            </div>
+          </div>
+          <div class="cycle-col">
+            <div class="cycle-eyebrow">时间概览</div>
+            <div class="kpi-pair">
+              <div class="mini-kpi">
+                <span>计划总天数</span>
+                <strong>{{ planTotalDays }} <small>天</small></strong>
+              </div>
+              <div class="mini-kpi accent">
+                <span>距离截止还剩</span>
+                <strong>{{ planRemainingDays }} <small>天</small></strong>
+              </div>
+            </div>
+          </div>
+          <div class="cycle-col">
+            <div class="cycle-eyebrow">周期推进</div>
+            <div class="prog-box">
+              <div class="prog-top">
+                <span>时间进度</span>
+                <strong>{{ planTimePercent }}%</strong>
+              </div>
+              <div class="prog-track"><i :style="{ width: planTimePercent + '%' }" /></div>
+              <div class="prog-sub">
+                <span>已学习 {{ planElapsedDays }} 天</span>
+                <span>剩余 {{ planRemainingDays }} 天</span>
+              </div>
+            </div>
           </div>
         </div>
-        <div class="settings-stat-card">
-          <span class="settings-stat-icon teal"><Hourglass :size="24" stroke-width="2.4" aria-hidden="true" /></span>
-          <div>
-            <span>剩余天数</span>
-            <strong>{{ planRemainingDays }} <small>天</small></strong>
+        <div v-if="activeRoundTaskCount" class="recalc-strip">
+          <div class="left">
+            <span class="recalc-dot"></span>
+            <span><strong>轮刷日期需要手动重算</strong>调整周期后请重算，末尾 20% 留作错题缓冲。</span>
           </div>
+          <button class="recalc-btn" type="button" @click="recalculateRoundPlanDates">重新计算轮刷日期</button>
         </div>
-        <div class="settings-progress-stat">
-          <div>
-            <span>完成进度</span>
-            <strong>{{ planTimePercent }}%</strong>
-          </div>
-          <span class="settings-progress-track"><i :style="{ width: `${planTimePercent}%` }" /></span>
-          <p><span>已学习 {{ planElapsedDays }} 天</span><span>剩余 {{ planRemainingDays }} 天</span></p>
-        </div>
-      </div>
-      <div v-if="activeRoundTaskCount" class="today-target-refresh round-plan-recalculate">
-        <div>
-          <strong>轮刷日期需要手动重算</strong>
-          <p>按 30% / 20% / 15% / 15% 重新安排前四轮，并把最后 20% 留给错题缓冲；修改计划周期后可重新计算日期。</p>
-        </div>
-        <button type="button" @click="recalculateRoundPlanDates">重新计算轮刷日期</button>
       </div>
 
-      <div class="section-heading settings-phase-heading">
-        <div class="settings-subheading">
-          <Flag :size="18" stroke-width="2.4" aria-hidden="true" />
-          <h3>模考安排</h3>
+      <div v-for="{ phase: item, cards } in mockSchedules" :key="item.id" class="mock-block">
+        <div class="mock-head">
+          <div class="settings-subheading">
+            <Flag :size="18" aria-hidden="true" />
+            <h3>模考安排</h3>
+            <span class="count-chip">已安排 {{ cards.length }} 次</span>
+          </div>
+          <div class="mock-form">
+            <input v-model="mockExamDateDrafts[item.id]" class="clean-date" type="date" :min="item.startDate" aria-label="模考日期">
+            <input v-model="mockExamNameDrafts[item.id]" class="mock-name-input" type="text" placeholder="模考名称（可选）" aria-label="模考名称">
+            <button class="btn-add-mock" type="button" @click="addMockExam(item)">+ 添加模考</button>
+          </div>
         </div>
-      </div>
-      <div v-for="item in phaseProgress" :key="item.id" class="phase-mock-exams">
-        <div class="phase-mock-exam-form">
-          <input v-model="mockExamDateDrafts[item.id]" type="date" :min="item.startDate" aria-label="模考日期">
-          <input v-model="mockExamNameDrafts[item.id]" type="text" placeholder="模考名称（可选）" aria-label="模考名称">
-          <button type="button" @click="addMockExam(item)">+ 添加</button>
-          <span class="mock-exam-count">已安排 {{ item.mockExams?.length || 0 }} 次</span>
-        </div>
-        <div v-if="item.mockExams?.length" class="phase-mock-exam-list">
-          <article v-for="exam in item.mockExams" :key="exam.id" :class="{ completed: exam.completed }">
-            <button class="mock-exam-check" type="button" :title="exam.completed ? '标记未完成' : '标记完成'" @click="toggleMockExam(item.id, exam.id)">{{ exam.completed ? '✓' : '' }}</button>
-            <time>{{ exam.date }}</time><strong>{{ exam.name }}</strong>
-            <button class="mock-exam-delete" type="button" title="删除模考安排" @click="deleteMockExam(item.id, exam.id)"><Trash2 :size="14" /></button>
+        <div v-if="cards.length" class="mock-list">
+          <article v-for="exam in cards" :key="exam.id" class="mock-card" :class="exam.status">
+            <button class="mock-check" type="button" :title="exam.completed ? '标记未完成' : '标记完成'" @click="toggleMockExam(item.id, exam.id)">
+              <Check v-if="exam.completed" :size="14" />
+            </button>
+            <div class="mock-info">
+              <div class="top">
+                <strong :title="exam.name">{{ exam.name }}</strong>
+                <span class="mock-badge">{{ exam.label }}</span>
+              </div>
+              <time>{{ exam.date }}</time>
+            </div>
+            <button class="mock-del" type="button" title="删除模考安排" @click="deleteMockExam(item.id, exam.id)"><Trash2 :size="14" /></button>
           </article>
         </div>
       </div>
@@ -613,15 +660,28 @@ function taskLastStudyDate(task: Task) {
             <h3>题型优先级</h3>
             <p>按跨科目贡分合并排序，新增任务时会按这个列表选择。</p>
           </div>
-          <span><TrendingUp :size="16" stroke-width="2.4" aria-hidden="true" /> 交叉贡分</span>
+          <button class="collapse-btn" type="button" :aria-expanded="priorityExpanded" @click="priorityExpanded = !priorityExpanded">
+            {{ priorityExpanded ? '收起矩阵' : '展开 4×4 矩阵' }}
+            <ChevronDown :size="14" aria-hidden="true" />
+          </button>
         </div>
-        <div class="task-priority-list">
-          <article v-for="(item, index) in taskPriorityOptions" :key="item.name">
-            <b>{{ index + 1 }}</b>
-            <strong>{{ item.name }}</strong>
-            <em>{{ item.score }}%</em>
-            <small>{{ taskPrioritySourceText(item.sources) }}</small>
+        <div v-if="priorityExpanded" class="priority-grid-4x4">
+          <article v-for="(item, index) in priorities" :key="item.name" class="prio-card"
+            :class="{ 'tier-top': index < 4, 'tier-low': index >= priorities.length - 4 }" :style="item.colors">
+            <div class="prio-top">
+              <b class="prio-rank">{{ index + 1 }}</b>
+              <strong class="prio-code">{{ item.name }}</strong>
+              <span class="prio-pct">{{ item.score }}%</span>
+            </div>
+            <small class="prio-sources">{{ taskPrioritySourceText(item.sources) }}</small>
           </article>
+        </div>
+        <div v-else class="priority-collapsed-bar">
+          核心梯队
+          <span v-for="(item, index) in priorities.slice(0, 4)" :key="item.name" class="prio-code" :style="item.colors">
+            {{ index + 1 }} {{ item.name }} {{ item.score }}%
+          </span>
+          共 {{ priorities.length }} 个题型，点击右侧展开完整 4×4 矩阵
         </div>
       </div>
       <div v-for="group in taskGroups" :key="group.phase.id" class="phase-task-block">
