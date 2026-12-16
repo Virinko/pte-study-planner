@@ -1634,7 +1634,7 @@ function reviewFamiliarity(task?: Task) {
                 </div>
                 <div v-if="group.details.length" class="practice-report-entries">
                   <div v-for="(detail, index) in group.details" :key="`${group.type}-${index}`" class="practice-report-entry">
-                    <span v-if="detail.kind">{{ detail.kind }}</span>
+                    <span v-if="detail.kind" :class="{ 'is-review': detail.kind === '复习' }">{{ detail.kind }}</span>
                     <div class="practice-report-entry-copy">
                       <strong>{{ detail.title || detail.text }}</strong>
                       <small v-if="detail.dueDate">原定完成日期 {{ detail.dueDate }}</small>

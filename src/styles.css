@@ -8428,6 +8428,11 @@ nav button:focus-visible {
   line-height: 1.6;
 }
 
+.practice-report-entry > span.is-review {
+  color: #b45309;
+  background: #fef3c7;
+}
+
 .practice-report-entry-copy {
   min-width: 0;
   display: grid;
