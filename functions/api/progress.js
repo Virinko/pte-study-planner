@@ -1,3 +1,5 @@
+import { applyManualSteps, validManualSteps } from '../../src/manualProgress.ts';
+
 const PROGRESS_KEY = 'progress';
 const PART_NAMES = new Set([
   'version', 'settings', 'phases', 'tasks', 'dailyLogs', 'dailyTargets', 'dailyNotes',
@@ -153,17 +155,18 @@ async function ensureSchema(db) {
   ]);
 }
 
-async function readProgress(db) {
-  const [metaResult, partsResult, imagesResult] = await db.batch([
+async function readProgress(db, checkId) {
+  const [metaResult, partsResult, imagesResult, receipt] = await db.batch([
     db.prepare('SELECT revision, updated_at FROM progress_meta WHERE id = 1'),
     db.prepare('SELECT name, value FROM progress_parts'),
     db.prepare('SELECT answer_id, version FROM di_answer_images'),
+    ...(checkId ? [db.prepare('SELECT revision FROM progress_mutations WHERE id = ?').bind(checkId)] : []),
   ]);
   const meta = metaResult.results[0];
   if (!meta) return null;
   const progress = Object.fromEntries(partsResult.results.map(({ name, value }) => [name, JSON.parse(value)]));
   const images = new Map(imagesResult.results.map(({ answer_id, version }) => [answer_id, version]));
-  return { revision: meta.revision, progress: { ...progress, updatedAt: meta.updated_at }, images };
+  return { confirmed: Boolean(receipt?.results.length), revision: meta.revision, progress: { ...progress, updatedAt: meta.updated_at }, images };
 }
 
 function progressWithImages({ progress, images }) {
@@ -211,9 +214,11 @@ export async function onRequestGet({ request, env }) {
     await ensureSchema(env.PROGRESS_DB);
     const image = new URL(request.url).searchParams.get('diImage');
     if (image !== null) return await readDiImage(env.PROGRESS_DB, image);
-    const state = await initializeFromVerifiedBackup(env);
+    const checkId = new URL(request.url).searchParams.get('checkMutation');
+    if (checkId !== null && !UUID_PATTERN.test(checkId)) return json({ error: 'Invalid mutation ID' }, 400);
+    const state = checkId ? await readProgress(env.PROGRESS_DB, checkId) : await initializeFromVerifiedBackup(env);
     if (!state) return json({ ok: false, error: '迁移校验尚未通过，进度保持只读' }, 503);
-    return json({ ...progressWithImages(state), syncRevision: state.revision });
+    return json({ ...progressWithImages(state), syncRevision: state.revision, ...(checkId ? { mutationConfirmed: state.confirmed } : {}) });
   } catch {
     return json({ ok: false, error: '读取云端进度失败' }, 503);
   }
@@ -228,12 +233,13 @@ export async function onRequestPost({ request, env }) {
   } catch {
     return json({ ok: false, error: 'Invalid JSON' }, 400);
   }
-  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers, diAnswer } = mutation || {};
+  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers, diAnswer, manualSteps } = mutation || {};
   const validChanges = changes && typeof changes === 'object' && !Array.isArray(changes)
     && Object.keys(changes).length && Object.keys(changes).every((name) => PART_NAMES.has(name));
   if (typeof mutationId !== 'string' || !UUID_PATTERN.test(mutationId)
     || !Number.isSafeInteger(baseRevision) || baseRevision < 1
-    || [changes, timerEntry, rtsAnswers, diAnswer].filter((operation) => operation !== undefined).length !== 1
+    || [changes, timerEntry, rtsAnswers, diAnswer, manualSteps].filter((operation) => operation !== undefined).length !== 1
+    || (manualSteps !== undefined && !validManualSteps(manualSteps))
     || (changes !== undefined && !validChanges)
     || (timerEntry !== undefined && !isTimerEntry(timerEntry, mutationId))
     || (rtsAnswers !== undefined && (!Array.isArray(rtsAnswers) || !rtsAnswers.length || !rtsAnswers.every(isRtsAnswer)))
@@ -242,15 +248,17 @@ export async function onRequestPost({ request, env }) {
   }
   try {
     await ensureSchema(env.PROGRESS_DB);
-    const current = await readProgress(env.PROGRESS_DB);
+    const current = await readProgress(env.PROGRESS_DB, mutationId);
     if (!current) return json({ ok: false, error: '进度尚未迁移' }, 503);
-    const prior = await env.PROGRESS_DB.prepare('SELECT revision FROM progress_mutations WHERE id = ?').bind(mutationId).first();
-    if (prior) return json({ ok: true, revision: current.revision, progress: progressWithImages(current), updatedAt: current.progress.updatedAt });
+    if (current.confirmed) return json({ ok: true, revision: current.revision, progress: progressWithImages(current), updatedAt: current.progress.updatedAt });
     if (baseRevision !== current.revision) return json({ ok: false, error: '云端进度已更新，请重新拉取', revision: current.revision }, 409);
 
     const updatedAt = new Date().toISOString();
     let confirmedChanges = changes;
-    if (rtsAnswers) {
+    if (manualSteps) {
+      confirmedChanges = applyManualSteps(current.progress, manualSteps);
+      if (!confirmedChanges) return json({ ok: false, error: '任务或可调整题量已变化，请核对进度', incompatible: true }, 409);
+    } else if (rtsAnswers) {
       confirmedChanges = appendRtsAnswers(current.progress, rtsAnswers, updatedAt);
       if (!confirmedChanges) return json({ ok: false, error: 'RTS 题号或记录已存在，请重新核对预览' }, 409);
     } else if (timerEntry) {

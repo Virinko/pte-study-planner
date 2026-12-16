@@ -14,7 +14,8 @@ import {
   normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, taskInitials,
   taskPriorityOptions, timerTypeLabels,
 } from './normalize';
-import { resizePasses, withPassProgress, buildSchedule, currentPhase, isCurrentTaskProgressLog, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
+import { applyManualSteps, manualStep, roundLogMetadata, taskWithProgressDelta, type ManualStep } from './manualProgress';
+import { resizePasses, buildSchedule, currentPhase, isCurrentTaskProgressLog, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
 import type { AnswerEntry, DailyLogEntry, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundHistoryEntry, TaskRoundStage, TimeLogType } from './types';
 
 const KEY = 'pte_progress_backup';
@@ -329,6 +330,9 @@ let cloudRevision = 0;
 let cloudBaseline: StudyData | null = null;
 let cloudLoadedDate = '';
 let editRevision = 0;
+let connectionVersion = 0;
+let pendingMutationId: string | undefined;
+let manualSaveTimer: number | undefined;
 let activeCloudSave: Promise<boolean> | undefined;
 const showTimerModal = ref(false);
 const floatingTimer = ref<InstanceType<typeof FloatingTimer> | null>(null);
@@ -771,6 +775,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelManualSaveTimer();
   if (timerInterval) window.clearInterval(timerInterval);
   if (pomodoroAudioContext) void pomodoroAudioContext.close();
   stopPomodoroTitleFlash();
@@ -833,6 +838,10 @@ function clearUnsavedDraft() {
   recoveryDraftAvailable.value = false;
 }
 
+function ownsPendingDraft() {
+  return localStorage.getItem(UNSAVED_DRAFT_MUTATION_KEY) === pendingMutationId;
+}
+
 function sameProgressContent(a: StudyData, b: StudyData) {
   const first = normalizeData(a);
   const second = normalizeData(b);
@@ -888,20 +897,30 @@ function retryUnsavedDraft() {
   }
 }
 
-function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync?: boolean; mutationId?: string } = {}) {
+function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync?: boolean; mutationId?: string; step?: ManualStep } = {}) {
   if (timerSaving.value || rtsImportSaving.value || answerEditorSaving.value) return false;
   if (!IS_LOCAL_DEV && !navigator.onLine) {
     handleWindowOffline();
     return false;
   }
   if (!IS_LOCAL_DEV && (!hasCheckedCloudBaseline.value || isCloudLoading.value || recoveryDraftAvailable.value)) return false;
+  if (!IS_LOCAL_DEV && cloudLoadedDate !== todayIso()) {
+    void loadCloudProgress();
+    return false;
+  }
   const { markDirty = true, scheduleSync = true, mutationId } = options;
   const normalized = normalizeData(next);
   const stamped = {
     ...normalized,
     updatedAt: normalized.updatedAt || data.value.updatedAt || '',
   };
-  if (markDirty) storeUnsavedDraft(stamped, mutationId);
+  if (markDirty && !IS_LOCAL_DEV) {
+    if (options.step && !snapshotPending) waitingSteps.push(options.step);
+    else snapshotPending = true;
+    // Another tab can replace the shared draft before our delayed upload.
+    pendingMutationId = mutationId ?? crypto.randomUUID();
+    storeUnsavedDraft(stamped, pendingMutationId);
+  }
   const pending = markDirty && stamped.tasks.find(task => task.awaitingNextPass &&
     !data.value.tasks.find(previous => previous.id === task.id)?.awaitingNextPass);
   data.value = stamped;
@@ -913,7 +932,14 @@ function saveLocal(next: StudyData, options: { markDirty?: boolean; scheduleSync
     persistLastCloudSyncState('', '');
     persistDirty(true);
     cloudSaveError.value = false;
-    if (scheduleSync) void syncCloudProgress();
+    if (scheduleSync && !IS_LOCAL_DEV) {
+      if (options.step) {
+        cancelManualSaveTimer();
+        manualSaveTimer = window.setTimeout(() => void syncCloudProgress(), 800);
+      } else {
+        void syncCloudProgress();
+      }
+    }
   }
   return true;
 }
@@ -940,6 +966,7 @@ function clearAppPassword() {
 }
 
 function handleUnauthorized() {
+  hasCheckedCloudBaseline.value = false;
   clearAppPassword();
   passwordError.value = '访问密码错误，请重新输入';
   cloudSaveError.value = false;
@@ -960,9 +987,12 @@ function submitPassword() {
   void loadCloudProgress();
 }
 
-async function fetchCloudProgress(): Promise<{ progress: StudyData; revision: number } | null> {
+async function fetchCloudProgress(checkId?: string) {
   if (IS_LOCAL_DEV) return null;
-  const res = await fetch('/api/progress', {
+  const connection = connectionVersion;
+  const url = checkId ? '/api/progress?checkMutation=' + encodeURIComponent(checkId) : '/api/progress';
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(12000),
     headers: { 'x-app-password': appPassword.value },
     cache: 'no-store',
   });
@@ -971,21 +1001,32 @@ async function fetchCloudProgress(): Promise<{ progress: StudyData; revision: nu
     return null;
   }
   if (!res.ok) throw new Error(`Cloudflare 读取失败：HTTP ${res.status}`);
-  const source = await res.json() as Partial<StudyData> & { syncRevision?: number };
-  if (!Number.isSafeInteger(source.syncRevision) || !source.syncRevision || source.syncRevision < 1) throw new Error('云端进度版本缺失');
-  return { progress: normalizeData(source), revision: source.syncRevision };
+  const { mutationConfirmed, syncRevision, ...source } = await res.json() as Partial<StudyData> & { syncRevision?: number; mutationConfirmed?: boolean };
+  if (connection !== connectionVersion || !navigator.onLine) throw new Error('网络连接已变化');
+  if (!Number.isSafeInteger(syncRevision) || !syncRevision || syncRevision < 1) throw new Error('云端进度版本缺失');
+  return { progress: normalizeData(source), revision: syncRevision, confirmed: mutationConfirmed === true };
 }
 
 async function loadCloudProgress() {
   if (IS_LOCAL_DEV || !appPassword.value) return;
   if (isCloudLoading.value) return;
+  cancelManualSaveTimer();
   isCloudLoading.value = true;
   hasCheckedCloudBaseline.value = false;
   cloudLoadError.value = false;
+  const connection = connectionVersion;
   try {
     await activeCloudSave;
-    const result = await fetchCloudProgress();
+    const result = await fetchCloudProgress(manualBatch?.mutationId);
     if (!result) return;
+    if (!snapshotPending && (manualBatch || waitingSteps.length)
+      && reconcileManual(result.progress, result.revision, result.confirmed)) {
+      cloudLoadedDate = todayIso();
+      recoveryDraftAvailable.value = false;
+      hasCheckedCloudBaseline.value = true;
+      return;
+    }
+    resetManualQueue();
     if (isDirty.value) preserveUnsavedDraft();
     cloudRevision = result.revision;
     cloudBaseline = result.progress;
@@ -998,15 +1039,23 @@ async function loadCloudProgress() {
     cloudLoadError.value = true;
   } finally {
     isCloudLoading.value = false;
+    if (connection !== connectionVersion && navigator.onLine) void loadCloudProgress();
+    else if (hasCheckedCloudBaseline.value && isDirty.value && !recoveryDraftAvailable.value) void syncCloudProgress();
   }
 }
 
 let cloudRefreshNeeded = false;
+function cancelManualSaveTimer() {
+  if (manualSaveTimer !== undefined) window.clearTimeout(manualSaveTimer);
+  manualSaveTimer = undefined;
+}
+
 function syncCloudProgress(): Promise<boolean> {
+  cancelManualSaveTimer();
   if (activeCloudSave) return activeCloudSave;
   activeCloudSave = (async () => {
     let saved = await uploadCloudProgress();
-    while (saved && isDirty.value) saved = await uploadCloudProgress();
+    while (saved && isDirty.value && manualSaveTimer === undefined) saved = await uploadCloudProgress();
     return saved;
   })().finally(() => {
     activeCloudSave = undefined;
@@ -1018,22 +1067,128 @@ function syncCloudProgress(): Promise<boolean> {
   return activeCloudSave;
 }
 
+// Once sent, a batch keeps its ID and contents even if the response is lost.
+// Clicks during a request belong to the next batch.
+let manualBatch: { mutationId: string; steps: ManualStep[] } | undefined;
+let waitingSteps: ManualStep[] = [];
+let snapshotPending = false;
+
+function resetManualQueue() {
+  manualBatch = undefined;
+  waitingSteps = [];
+  snapshotPending = false;
+}
+
+function reconcileManual(progress: StudyData, revision: number, confirmed: boolean) {
+  if (confirmed) manualBatch = undefined;
+  const steps = [...(manualBatch?.steps ?? []), ...waitingSteps];
+  if (steps.some(step => step.date !== todayIso())) return false;
+  const changes = steps.length ? applyManualSteps(progress, steps) : null;
+  if (steps.length && !changes) return false;
+
+  cloudBaseline = progress;
+  cloudRevision = revision;
+  applyRemoteProgress(progress);
+  if (changes) {
+    data.value = normalizeData({ ...progress, ...changes });
+    persistDirty(true);
+    persistLastCloudSyncState('', '');
+    if (ownsPendingDraft()) storeUnsavedDraft(data.value, pendingMutationId);
+  } else {
+    if (ownsPendingDraft()) clearUnsavedDraft();
+    persistLastCloudSyncState('已保存到云端', '');
+  }
+  return true;
+}
+
+async function uploadManualBatch() {
+  manualBatch ??= { mutationId: crypto.randomUUID(), steps: waitingSteps.splice(0, 512) };
+  const batch = manualBatch;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!navigator.onLine || !hasCheckedCloudBaseline.value || cloudLoadedDate !== todayIso()) {
+      throw new Error('需要重新读取云端');
+    }
+    const baseRevision = cloudRevision;
+    const body = JSON.stringify({ mutationId: batch.mutationId, baseRevision, manualSteps: batch.steps });
+    let response: Response | undefined;
+    let saved: { revision: number; progress: StudyData } | undefined;
+    try {
+      response = await fetch('/api/progress', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword.value },
+        body,
+        keepalive: new TextEncoder().encode(body).length < 60000,
+        signal: AbortSignal.timeout(12000),
+      });
+      if (response.ok) saved = await response.json();
+    } catch {
+      // A lost or truncated response is ambiguous. Retry with the same ID.
+      response = undefined;
+    }
+    if (saved) {
+      if (!Number.isSafeInteger(saved.revision) || saved.revision <= baseRevision || !saved.progress) {
+        throw new Error('云端保存回执不完整');
+      }
+      if (snapshotPending) {
+        // Unrelated edits cannot be replayed against a different device's snapshot.
+        if (saved.revision !== baseRevision + 1) throw new Error('云端版本已变化');
+        manualBatch = undefined;
+        cloudRevision = saved.revision;
+        cloudBaseline = normalizeData(saved.progress);
+        if (ownsPendingDraft()) storeUnsavedDraft(data.value, pendingMutationId);
+      } else if (!reconcileManual(normalizeData(saved.progress), saved.revision, true)) {
+        throw new Error('任务已变化');
+      }
+      return true;
+    }
+    if (response?.status === 401) {
+      handleUnauthorized();
+      return false;
+    }
+    if (response?.status === 409) {
+      const conflict = await response.json();
+      if (snapshotPending || !hasCheckedCloudBaseline.value || conflict.incompatible) break;
+      hasCheckedCloudBaseline.value = false;
+      const remote = await fetchCloudProgress(batch.mutationId);
+      if (!remote || !navigator.onLine || isCloudLoading.value || cloudLoadedDate !== todayIso()
+        || !reconcileManual(remote.progress, remote.revision, remote.confirmed)) break;
+      hasCheckedCloudBaseline.value = true;
+      if (remote.confirmed) return true;
+      continue;
+    }
+    if (response && response.status < 500 && ![408, 429].includes(response.status)) break;
+    if (attempt < 3 && navigator.onLine && hasCheckedCloudBaseline.value) {
+      await new Promise(resolve => window.setTimeout(resolve, 400 * 2 ** attempt));
+    }
+  }
+  throw new Error('无法确认题量，请核对云端进度');
+}
+
 async function uploadCloudProgress() {
   if (IS_LOCAL_DEV || !isDirty.value || !appPassword.value || isCloudSaving.value || !hasCheckedCloudBaseline.value || !cloudBaseline) return false;
+  if (!navigator.onLine || cloudLoadedDate !== todayIso()) {
+    hasCheckedCloudBaseline.value = false;
+    preserveUnsavedDraft();
+    cloudRefreshNeeded = navigator.onLine;
+    return false;
+  }
+  const submittingManual = Boolean(manualBatch || waitingSteps.length);
   const submittedRevision = editRevision;
   isCloudSaving.value = true;
   cloudSaveError.value = false;
   try {
+    if (submittingManual) return await uploadManualBatch();
+    snapshotPending = false;
     const current = normalizeData(data.value);
     const changes = Object.fromEntries((Object.keys(current) as (keyof StudyData)[])
       .filter((name) => name !== 'updatedAt' && JSON.stringify(current[name]) !== JSON.stringify(cloudBaseline![name]))
       .map((name) => [name, current[name] ?? null]));
     if (!Object.keys(changes).length) {
       persistDirty(editRevision !== submittedRevision);
-      if (!isDirty.value) clearUnsavedDraft();
+      if (!isDirty.value && ownsPendingDraft()) clearUnsavedDraft();
       return true;
     }
-    const mutationId = localStorage.getItem(UNSAVED_DRAFT_MUTATION_KEY) || crypto.randomUUID();
+    const mutationId = pendingMutationId ?? crypto.randomUUID();
     const res = await fetch('/api/progress', {
       method: 'POST',
       headers: {
@@ -1047,6 +1202,7 @@ async function uploadCloudProgress() {
       return false;
     }
     if (res.status === 409) {
+      resetManualQueue();
       preserveUnsavedDraft();
       hasCheckedCloudBaseline.value = false;
       cloudRefreshNeeded = true;
@@ -1056,15 +1212,19 @@ async function uploadCloudProgress() {
     if (!res.ok) throw new Error(`Cloudflare 保存失败：HTTP ${res.status}`);
     const result = await res.json() as { updatedAt: string; revision: number; progress: StudyData };
     if (!Number.isSafeInteger(result.revision) || !result.progress) throw new Error('云端保存回执不完整');
+    // The server reads back after committing. A later writer may already be included.
+    if (editRevision !== submittedRevision && result.revision !== cloudRevision + 1) {
+      throw new Error('云端版本已变化，请重新读取进度');
+    }
     cloudRevision = result.revision;
     cloudBaseline = normalizeData(result.progress);
     lastCloudSyncedAt.value = result.updatedAt || '';
     if (editRevision === submittedRevision) {
       applyRemoteProgress(result.progress);
-      clearUnsavedDraft();
+      if (ownsPendingDraft()) clearUnsavedDraft();
     } else {
       data.value.updatedAt = lastCloudSyncedAt.value;
-      localStorage.setItem(UNSAVED_DRAFT_REVISION_KEY, String(cloudRevision));
+      if (ownsPendingDraft()) localStorage.setItem(UNSAVED_DRAFT_REVISION_KEY, String(cloudRevision));
     }
     persistDirty(editRevision !== submittedRevision);
     cloudSaveError.value = false;
@@ -1079,7 +1239,9 @@ async function uploadCloudProgress() {
     hasCheckedCloudBaseline.value = false;
     persistDirty(true);
     cloudSaveError.value = true;
-    cloudRefreshNeeded = true;
+    // Never replay later clicks independently of a failed settings/reset edit.
+    if (!submittingManual || snapshotPending || (navigator.onLine && !isCloudLoading.value)) resetManualQueue();
+    cloudRefreshNeeded = navigator.onLine && !isCloudLoading.value;
     return false;
   } finally {
     isCloudSaving.value = false;
@@ -1091,6 +1253,29 @@ function tryImmediateCloudSave() {
   void syncCloudProgress();
 }
 
+// A resumed device may have missed edits. Never replace work started while
+// this optional read was in flight, or disturb the independent running timer.
+async function refreshIdleDevice() {
+  const idle = () => !IS_LOCAL_DEV && navigator.onLine && appPassword.value && hasCheckedCloudBaseline.value
+    && !isCloudLoading.value && !activeCloudSave && !isDirty.value && !recoveryDraftAvailable.value
+    && !timerSaving.value && cloudLoadedDate === todayIso();
+  if (!idle()) return;
+  const revision = cloudRevision;
+  const connection = connectionVersion;
+  const edits = editRevision;
+  try {
+    const remote = await fetchCloudProgress();
+    if (!remote || !idle() || revision !== cloudRevision || edits !== editRevision || remote.revision <= revision) return;
+    cloudRevision = remote.revision;
+    cloudBaseline = remote.progress;
+    applyRemoteProgress(remote.progress);
+  } catch {
+    if (!idle() || connectionVersion !== connection || revision !== cloudRevision || edits !== editRevision) return;
+    hasCheckedCloudBaseline.value = false;
+    void loadCloudProgress();
+  }
+}
+
 function handleVisibilityChange() {
   if (!IS_LOCAL_DEV && document.visibilityState === 'visible' && cloudLoadedDate && todayIso() !== cloudLoadedDate) {
     hasCheckedCloudBaseline.value = false;
@@ -1100,26 +1285,25 @@ function handleVisibilityChange() {
   finishPomodoroIfNeeded();
   if (document.visibilityState === 'visible') {
     stopPomodoroTitleFlash();
+    void refreshIdleDevice();
   } else {
     tryImmediateCloudSave();
   }
 }
 
 function handleWindowOnline() {
-  if (document.visibilityState === 'visible') {
-    hasCheckedCloudBaseline.value = false;
-    void refreshCloudProgress();
-  }
+  if (IS_LOCAL_DEV) return;
+  connectionVersion++;
+  hasCheckedCloudBaseline.value = false;
+  void loadCloudProgress();
 }
 
 function handleWindowOffline() {
+  connectionVersion++;
+  cancelManualSaveTimer();
   hasCheckedCloudBaseline.value = false;
   preserveUnsavedDraft();
   cloudLoadError.value = true;
-}
-
-async function refreshCloudProgress() {
-  await loadCloudProgress();
 }
 
 function handlePageHide() {
@@ -1345,28 +1529,6 @@ function clearTimerEditDraft() {
 function taskQuestionProgress(task: Task) {
   if (task.roundModeEnabled) return taskProgressCompleted(task);
   return task.repeatCount > 1 ? taskRoundCompleted(task) : Math.min(task.completed, task.target);
-}
-
-function taskWithProgressDelta(task: Task, delta: number): Task {
-  if (!task.roundModeEnabled) {
-    const completed = Math.max(0, Math.min(taskTotalTarget(task), task.completed + delta));
-    return task.passTargets && delta ? withPassProgress(task, completed) : { ...task, completed };
-  }
-  const nextRoundCompleted = Math.max(0, Math.min(task.roundTarget, task.roundCompleted + delta));
-  const actualDelta = nextRoundCompleted - task.roundCompleted;
-  return {
-    ...task,
-    roundCompleted: nextRoundCompleted,
-    roundPracticeTotal: Math.max(0, task.roundPracticeTotal + actualDelta),
-  };
-}
-
-function roundLogMetadata(task: Task) {
-  return {
-    taskName: task.name,
-    progressCycle: task.progressCycle || 0,
-    ...(task.roundModeEnabled ? { roundCycle: task.roundCycle, roundStage: task.roundStage, roundPass: task.roundPass } : {}),
-  };
 }
 
 function durationParts(seconds: number) {
@@ -2460,7 +2622,7 @@ function addAmount(task: Task, amount: number, quickAction?: DailyLogEntry['quic
       ...data.value.dailyLogs,
       [date]: [...log, { taskId: task.id, count: delta, ...(quickAction && delta === amount ? { quickAction } : {}), ...roundLogMetadata(task) }],
     },
-  });
+  }, { step: quickAction ? undefined : manualStep(task, date, delta) });
 }
 
 function manualAmount(id: string) {
