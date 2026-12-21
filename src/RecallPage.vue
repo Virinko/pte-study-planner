@@ -4,6 +4,7 @@ import { isCurrentTaskProgressLog, todayIso } from './planner';
 import { ArrowLeft, ArrowRight, Clock, Eye, EyeOff, Search } from '@lucide/vue';
 import FamiliarityPill from './FamiliarityPill.vue';
 import { familiarityOptions as levels, isFamiliarity } from './normalize';
+import { matchRecallEntries, matchesRecallSearch } from './recallMatching';
 import { recommendFamiliarity } from './recallRecommendation';
 import { extractTemplateSlots } from './recallTemplate';
 import type { AnswerEntry, Familiarity, RecallReviewTarget, RecallTemplates, StudyData, StudyTimeEntry } from './types';
@@ -136,9 +137,17 @@ const countByKind = computed(() => ({
   wrong: details.value.filter((item) => item.kind === 'wrong').length,
   extra: details.value.filter((item) => item.kind === 'extra').length,
 }));
-const linkOptions = computed(() => props.data.tasks
-  .filter((task) => task.name.trim().toUpperCase().startsWith(current.value?.examType || '____'))
-  .flatMap((task) => task.subItems.map((item) => ({ key: `${task.id}:${item.id}`, taskId: task.id, subItemId: item.id, title: item.title, label: `${task.name} · ${item.title}` }))));
+const planItems = computed(() => props.data.tasks.flatMap(task => {
+  const examType = task.name.trim().split(/\s+/)[0].toUpperCase();
+  if (!recallTypes.some(type => type === examType)) return [];
+  return task.subItems.map(item => ({
+    key: `${task.id}:${item.id}`, taskId: task.id, subItemId: item.id,
+    examType, platform: task.platform, title: item.title, level: item.familiarity,
+    label: `${task.name} · ${task.platform} · ${item.title}`,
+  }));
+}));
+const matches = computed(() => matchRecallEntries(entries.value, planItems.value));
+const linkOptions = computed(() => planItems.value.filter(item => item.examType === current.value?.examType));
 const reviewAssignment = computed(() => {
   const target = props.reviewTarget;
   if (!target) return null;
@@ -147,32 +156,19 @@ const reviewAssignment = computed(() => {
   const item = task?.subItems.find((entry) => entry.id === target.subItemId);
   return plan && task && item && plan.subItemIds?.includes(item.id) ? { plan, task, item } : null;
 });
-// Display ratings only. Never create a task link from a title match.
+const reviewEntries = computed(() => {
+  const review = reviewAssignment.value;
+  return review ? matches.value.answersByItem.get(`${review.task.id}:${review.item.id}`) ?? [] : [];
+});
+const reviewEntryKeys = computed(() => new Set(reviewEntries.value.map(entry => entry.key)));
 const entryLevels = computed(() => {
   const ratings = new Map<string, Familiarity>();
-  const todayIds = new Set(props.todayTaskIds);
-  const items = props.data.tasks.flatMap(task => task.subItems.map(item => ({
-    key: task.id + ':' + item.id, type: task.name.trim().split(/\s+/)[0].toUpperCase(),
-    title: normalizeTitle(item.title), today: todayIds.has(task.id), level: item.familiarity,
-  })));
-  const byKey = new Map(items.map(item => [item.key, item]));
-  const byTitle = new Map<string, typeof items>();
-  for (const item of items) {
-    const key = item.type + ':' + item.title;
-    const group = byTitle.get(key) || [];
-    group.push(item);
-    byTitle.set(key, group);
-  }
   for (const entry of entries.value) {
     const saved = familiarity.value[entry.key];
-    const title = normalizeTitle(entry.title);
-    const matches = byTitle.get(entry.examType + ':' + title) || [];
-    const today = matches.filter(item => item.today);
-    const linked = saved?.linkedKey ? byKey.get(saved.linkedKey) : undefined;
-    const inferred = today.length === 1 ? today[0] : matches.length === 1 ? matches[0] : undefined;
-    const review = reviewAssignment.value;
-    const level = review && entry.examType === type.value && normalizeTitle(review.item.title) === title
-      ? review.item.familiarity : linked?.level ?? inferred?.level ?? saved?.level;
+    const candidates = matches.value.itemsFor(entry.key);
+    const linked = candidates.length === 1 ? candidates[0] : candidates.find(item => item.key === saved?.linkedKey);
+    const level = reviewEntryKeys.value.has(entry.key)
+      ? reviewAssignment.value?.item.familiarity : linked?.level ?? saved?.level;
     if (isFamiliarity(level)) ratings.set(entry.key, level);
   }
   return ratings;
@@ -183,12 +179,12 @@ const typeSummaries = computed(() => recallTypes.map(key => {
   return { key, counts, total: rows.length, unrated: rows.length - counts.reduce((sum, n) => sum + n, 0) };
 }));
 const currentLevel = computed(() => current.value && entryLevels.value.get(current.value.key));
-const articles = computed(() => entries.value.filter(entry => entry.examType === type.value)
-  .filter(entry => !reviewAssignment.value || normalizeTitle(entry.title) === normalizeTitle(reviewAssignment.value.item.title))
+const articles = computed(() => (reviewAssignment.value ? reviewEntries.value : entries.value)
+  .filter(entry => entry.examType === type.value)
   .map(entry => ({ ...entry, level: entryLevels.value.get(entry.key) })));
 const visibleEntries = computed(() => articles.value
   .filter(entry => filterLevel.value === '全部' || (entry.level || '未练') === filterLevel.value)
-  .filter(entry => !search.value.trim() || `${entry.title} ${entry.question || ''} ${entry.answer}`.toLocaleLowerCase().includes(search.value.trim().toLocaleLowerCase())));
+  .filter(entry => matchesRecallSearch(entry, search.value)));
 function selectType(key: TemplateType) {
   if (type.value !== key) {
     current.value = null;
@@ -213,10 +209,6 @@ const unassignedRecallEntries = computed(() => props.data.studyTimeEntries.filte
 function taskOptionLabel(task: StudyData['tasks'][number]) {
   const name = task.name.includes(task.frequencyType) ? task.name : `${task.name} ${task.frequencyType}`;
   return `${name} · ${task.platform}`;
-}
-
-function normalizeTitle(value: string) {
-  return value.trim().replace(/\s+/g, ' ').toLocaleLowerCase();
 }
 
 function formatDuration(seconds: number) {
@@ -246,7 +238,7 @@ function goTo(next: View) {
   resumeTimer();
 }
 function startPractice(entry: RecallEntry) {
-  if (reviewAssignment.value && (entry.examType !== type.value || normalizeTitle(entry.title) !== normalizeTitle(reviewAssignment.value.item.title))) return;
+  if (props.reviewTarget && !reviewEntryKeys.value.has(entry.key)) return;
   current.value = entry;
   editingEntryTemplateKey.value = '';
   if (props.reviewTarget) checkTimer.value = true;
@@ -385,10 +377,7 @@ watch(() => props.reviewTarget, (target, previous) => {
   if (!assignment) { pauseTimer(); current.value = null; view.value = 'choose'; return; }
   type.value = assignment.task.name.trim().split(/\s+/)[0].toUpperCase();
   search.value = '';
-  const title = normalizeTitle(assignment.item.title);
-  const matching = entries.value.find((entry) => entry.source === 'library' && entry.examType === type.value && normalizeTitle(entry.title) === title)
-    || entries.value.find((entry) => entry.examType === type.value && normalizeTitle(entry.title) === title);
-  if (matching) startPractice(matching);
+  if (reviewEntries.value.length === 1) startPractice(reviewEntries.value[0]);
   else { pauseTimer(); current.value = null; view.value = 'choose'; }
 }, { immediate: true });
 watch(() => props.data.recallTemplates, (templates) => {
@@ -574,13 +563,10 @@ function submitPractice() {
   durationSeconds.value = checkTimer.value ? Math.max(1, Math.ceil(timerAccumulated.value / 1000)) : 0;
   saveDuration.value = durationSeconds.value > 0;
   selectedLevel.value = recommendFamiliarity(answerViewCount.value, edits, referenceLength);
-  const exactLinks = linkOptions.value.filter((option) => normalizeTitle(option.title) === normalizeTitle(current.value!.title));
-  const todayLinks = exactLinks.filter((option) => props.todayTaskIds.includes(option.taskId));
+  const candidates = matches.value.itemsFor(current.value.key);
   selectedLinkedKey.value = reviewAssignment.value
     ? `${reviewAssignment.value.task.id}:${reviewAssignment.value.item.id}`
-    : todayLinks.length === 1 ? todayLinks[0].key
-      : exactLinks.length === 1 ? exactLinks[0].key
-        : familiarity.value[current.value.key]?.linkedKey || '';
+    : candidates.length === 1 ? candidates[0].key : '';
   const savedTaskId = familiarity.value[current.value.key]?.taskId;
   const linkedTaskId = linkOptions.value.find((option) => option.key === selectedLinkedKey.value)?.taskId;
   selectedTaskId.value = matchingTodayTasks.value.some((task) => task.id === linkedTaskId)
@@ -785,7 +771,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
         </div>
       </div>
       <div class="recall-toolbar">
-        <label><Search :size="16" aria-hidden="true" /><input v-model="search" type="search" placeholder="搜索标题、题目或答案内容" aria-label="搜索答案"></label>
+        <label><Search :size="16" aria-hidden="true" /><input v-model="search" type="search" placeholder="搜索标题、题号、题目或答案内容" aria-label="搜索答案"></label>
         <div class="level-filters" aria-label="熟练度筛选">
           <button type="button" :aria-pressed="filterLevel === '全部'" @click="filterLevel = '全部'">全部</button>
           <button v-for="level in levels" :key="level" type="button" :aria-pressed="filterLevel === level" @click="filterLevel = level"><FamiliarityPill :value="level" /></button>
@@ -793,6 +779,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
         </div>
         <span>共 {{ visibleEntries.length }} 篇</span>
       </div>
+      <p v-if="reviewEntries.length > 1" role="status">有多篇答案匹配当前复习篇目，请核对题号和内容后选择。</p>
       <div v-if="visibleEntries.length" class="recall-list">
         <article v-for="entry in visibleEntries" :key="entry.key" class="recall-entry">
           <div class="recall-entry-title">
@@ -816,7 +803,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
           </div>
         </article>
       </div>
-      <div v-else class="recall-empty">{{ reviewAssignment ? '未找到符合搜索条件的同名答案。请清空搜索，或先在答案库录入同名答案。' : '没有匹配的文章，请调整筛选条件或在答案库录入答案。' }}</div>
+      <div v-else class="recall-empty">{{ reviewAssignment && !reviewEntries.length ? `未找到匹配的 ${type} 答案，请核对答案库中的${reviewAssignment.task.platform}题号和标题。` : '没有匹配的文章，请调整筛选条件或在答案库录入答案。' }}</div>
       <section v-if="unassignedRecallEntries.length" class="recall-unassigned">
         <h3>待归属的默写用时</h3>
         <p>今天已保存的这些用时还没有对应任务。选择平台后，可补到“今日任务”的相应行。</p>
