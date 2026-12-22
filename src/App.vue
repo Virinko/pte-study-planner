@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
+import { BookOpen, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
 import FamiliarityPill from './FamiliarityPill.vue';
@@ -3818,7 +3818,7 @@ const settingsCallbacks = {
                 <span class="task-accent-bar" aria-hidden="true" />
                 <div class="task-identity">
                   <div>
-                    <b :style="{ color: badgeInk[task.initials] || '#1E2433', background: task.initials === 'SGD' ? '#ECFCCB' : task.softColor }">{{ task.initials }}</b>
+                    <b :style="{ color: '#ffffff', background: task.accent }">{{ task.initials }}</b>
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
                     <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">{{ task.scheduleChipLabel }}</span>
                   </div>
@@ -3826,7 +3826,7 @@ const settingsCallbacks = {
                     <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
                     <b v-if="task.roundModeEnabled" class="round-chip" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b>
                     <b v-else-if="task.repeatCount > 1" class="round-chip">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
-                    <b v-if="task.trackingMode === 'itemized'" class="itemized-tag">背诵型</b>
+                    <b v-if="task.trackingMode === 'itemized'" class="itemized-tag"><BookOpen :size="11" :stroke-width="2.2" aria-hidden="true" />背诵型</b>
                   </small>
                 </div>
                 <div class="task-status-col">
@@ -4025,7 +4025,7 @@ const settingsCallbacks = {
                 <span class="task-accent-bar" aria-hidden="true" />
                 <div class="task-identity">
                   <div>
-                    <b :style="{ color: badgeInk[task.initials] || '#1E2433', background: task.initials === 'SGD' ? '#ECFCCB' : task.softColor }">{{ task.initials }}</b>
+                    <b :style="{ color: '#ffffff', background: task.accent }">{{ task.initials }}</b>
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
                     <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">{{ task.scheduleChipLabel }}</span>
                   </div>
@@ -4033,7 +4033,7 @@ const settingsCallbacks = {
                     <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
                     <b v-if="task.roundModeEnabled" class="round-chip" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b>
                     <b v-else-if="task.repeatCount > 1" class="round-chip">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
-                    <b v-if="task.trackingMode === 'itemized'" class="itemized-tag">背诵型</b>
+                    <b v-if="task.trackingMode === 'itemized'" class="itemized-tag"><BookOpen :size="11" :stroke-width="2.2" aria-hidden="true" />背诵型</b>
                   </small>
                 </div>
                 <div class="task-status-col">
