@@ -6,7 +6,7 @@ import FamiliarityPill from './FamiliarityPill.vue';
 import { familiarityOptions as levels, isFamiliarity } from './normalize';
 import { matchRecallEntries, matchesRecallSearch } from './recallMatching';
 import { recommendFamiliarity } from './recallRecommendation';
-import { extractTemplateSlots } from './recallTemplate';
+import { extractTemplateSlots, splitAnswerParagraphs, splitTemplateParagraphs } from './recallTemplate';
 import type { AnswerEntry, Familiarity, RecallReviewTarget, RecallTemplates, StudyData, StudyTimeEntry } from './types';
 
 type ExamType = string;
@@ -80,11 +80,15 @@ const view = ref<View>('types');
 const search = ref('');
 const current = ref<RecallEntry | null>(null);
 const written = ref('');
+const paragraphWritten = ref<Record<number, string>>({});
+const selectedParagraphIndices = ref<number[]>([]);
 const answerVisible = ref(false);
 const answerViewCount = ref(0);
 const checkCase = ref(true);
 const compareNonTemplate = ref(false);
 const resultMode = ref<'full' | 'slots'>('full');
+const resultPartial = ref(false);
+const resultScopeLabel = ref('全部段落');
 const slotValues = ref<string[]>([]);
 const slotBlankRefs = ref<(HTMLElement | null)[]>([]);
 const slotEditorKey = ref(0);
@@ -131,12 +135,57 @@ const templatePreview = computed(() => {
     .replace(/\{\{[^{}]*\}\}|【[^【】]*】/g, () => `【${++index}】`);
 });
 const templateMatch = computed(() => extractTemplateSlots(activeTemplate.value, current.value?.answer || ''));
-const slotTextAll = computed(() =>
-  templateMatch.value.slots.map((_, index) => slotValues.value[index] || '').join(' '),
+const answerParagraphs = computed(() => splitAnswerParagraphs(current.value?.answer || ''));
+const canSelectParagraphs = computed(() => !reviewAssignment.value && answerParagraphs.value.length > 1);
+const isPartialPractice = computed(() =>
+  canSelectParagraphs.value
+  && selectedParagraphIndices.value.length > 0
+  && selectedParagraphIndices.value.length < answerParagraphs.value.length,
 );
-const wordCount = computed(() => (compareNonTemplate.value ? slotTextAll.value : written.value).trim().match(/\S+/g)?.length || 0);
+const activeParagraphSet = computed(() => new Set(
+  isPartialPractice.value ? selectedParagraphIndices.value : answerParagraphs.value.map((_, index) => index),
+));
+const activeParagraphIndices = computed(() =>
+  answerParagraphs.value.map((_, index) => index).filter((index) => activeParagraphSet.value.has(index)),
+);
+const selectedScopeLabel = computed(() =>
+  isPartialPractice.value ? `第 ${activeParagraphIndices.value.map((index) => index + 1).join('、')} 段` : '全部段落',
+);
+const templateParagraphMatch = computed(() => splitTemplateParagraphs(templateMatch.value, current.value?.answer || ''));
+const partialTemplateError = computed(() =>
+  isPartialPractice.value && compareNonTemplate.value && !templateMatch.value.error
+    ? templateParagraphMatch.value.error
+    : '',
+);
+const activeSlotIndices = computed(() => {
+  if (templateMatch.value.error) return [];
+  if (!isPartialPractice.value) return templateMatch.value.slots.map((_, index) => index);
+  if (partialTemplateError.value) return [];
+  return templateParagraphMatch.value.paragraphs
+    .filter((para) => activeParagraphSet.value.has(para.index))
+    .flatMap((para) => para.slots.map((slot) => slot.globalIndex));
+});
+const noPartialSlotsNotice = computed(() =>
+  compareNonTemplate.value
+  && isPartialPractice.value
+  && !templateMatch.value.error
+  && !partialTemplateError.value
+  && activeSlotIndices.value.length === 0
+    ? `所选${selectedScopeLabel.value}均为固定模板文字，没有需要填写的非模板空位；请多选其他段落或关闭“仅对比非模板部分”。`
+    : '',
+);
+const activeTemplateError = computed(() => templateMatch.value.error || partialTemplateError.value || noPartialSlotsNotice.value);
+const slotTextAll = computed(() =>
+  activeSlotIndices.value.map((index) => slotValues.value[index] || '').join(' '),
+);
+const fullTextAll = computed(() =>
+  isPartialPractice.value
+    ? activeParagraphIndices.value.map((index) => paragraphWritten.value[index] || '').join(' ')
+    : written.value,
+);
+const wordCount = computed(() => (compareNonTemplate.value ? slotTextAll.value : fullTextAll.value).trim().match(/\S+/g)?.length || 0);
 const filledSlotCount = computed(() =>
-  templateMatch.value.slots.filter((_, index) => Boolean((slotValues.value[index] || '').trim())).length,
+  activeSlotIndices.value.filter((index) => Boolean((slotValues.value[index] || '').trim())).length,
 );
 const elapsedMs = computed(() => timerAccumulated.value + (timerStartedAt.value === null ? 0 : Math.max(0, clock.value - timerStartedAt.value)));
 const timerText = computed(() => checkTimer.value ? formatDuration(Math.floor(elapsedMs.value / 1000)) : '已关闭');
@@ -250,25 +299,51 @@ function resetSlotInputs() {
   slotBlankRefs.value = [];
   slotEditorKey.value += 1;
 }
-function placeCaretAtEnd(el: HTMLElement) {
+function placeCaretAtEnd(el: HTMLElement, scroll = false) {
   el.focus();
   const range = document.createRange();
   range.selectNodeContents(el);
   range.collapse(false);
   const selection = window.getSelection();
-  if (!selection) return;
-  selection.removeAllRanges();
-  selection.addRange(range);
-}
-function focusFirstUnfilledSlot() {
-  const count = templateMatch.value.slots.length;
-  if (!count) return;
-  let target = count - 1;
-  for (let i = 0; i < count; i++) {
-    if (!(slotValues.value[i] || '').trim()) { target = i; break; }
+  if (selection) {
+    selection.removeAllRanges();
+    selection.addRange(range);
   }
+  if (scroll) el.scrollIntoView({ block: 'nearest' });
+}
+function focusFirstUnfilledSlot(scroll = false) {
+  const active = activeSlotIndices.value;
+  if (!active.length) return;
+  const target = active.find((index) => !(slotValues.value[index] || '').trim()) ?? active[active.length - 1];
   const el = slotBlankRefs.value[target];
-  if (el) placeCaretAtEnd(el);
+  if (el) placeCaretAtEnd(el, scroll);
+}
+async function selectAllParagraphs() {
+  selectedParagraphIndices.value = [];
+  resultReady.value = false;
+  if (compareNonTemplate.value && !activeTemplateError.value) {
+    await nextTick();
+    focusFirstUnfilledSlot(true);
+  }
+}
+async function toggleParagraph(index: number) {
+  if (!canSelectParagraphs.value) return;
+  const total = answerParagraphs.value.length;
+  if (!isPartialPractice.value) {
+    selectedParagraphIndices.value = [index];
+  } else if (selectedParagraphIndices.value.includes(index)) {
+    selectedParagraphIndices.value = selectedParagraphIndices.value.length === 1
+      ? []
+      : selectedParagraphIndices.value.filter((item) => item !== index);
+  } else {
+    const next = [...selectedParagraphIndices.value, index].sort((a, b) => a - b);
+    selectedParagraphIndices.value = next.length >= total ? [] : next;
+  }
+  resultReady.value = false;
+  if (compareNonTemplate.value && !activeTemplateError.value) {
+    await nextTick();
+    focusFirstUnfilledSlot(true);
+  }
 }
 function setSlotBlankRef(index: number, el: unknown) {
   if (el instanceof HTMLElement) {
@@ -301,13 +376,15 @@ function onSlotKeydown(index: number, event: KeyboardEvent) {
     return;
   }
   if (event.key === 'Tab') {
-    const count = templateMatch.value.slots.length;
-    const nextIndex = event.shiftKey ? index - 1 : index + 1;
-    if (nextIndex >= 0 && nextIndex < count) {
+    const active = activeSlotIndices.value;
+    const pos = active.indexOf(index);
+    if (pos < 0) return;
+    const nextPos = event.shiftKey ? pos - 1 : pos + 1;
+    if (nextPos >= 0 && nextPos < active.length) {
       event.preventDefault();
-      const target = slotBlankRefs.value[nextIndex];
-      if (target) placeCaretAtEnd(target);
-    } else if (!event.shiftKey && nextIndex === count) {
+      const target = slotBlankRefs.value[active[nextPos]];
+      if (target) placeCaretAtEnd(target, true);
+    } else if (!event.shiftKey && nextPos === active.length) {
       event.preventDefault();
       submitButtonRef.value?.focus();
     }
@@ -339,23 +416,33 @@ function onSlotEditorClick(event: MouseEvent) {
   if (target?.closest('.recall-inline-blank')) return;
   focusFirstUnfilledSlot();
 }
-function startPractice(entry: RecallEntry) {
+function startPractice(entry: RecallEntry, keepPartialSelection = false) {
   if (props.reviewTarget && !reviewEntryKeys.value.has(entry.key)) return;
+  const keepMode = keepPartialSelection && current.value?.key === entry.key;
   current.value = entry;
   editingEntryTemplateKey.value = '';
   if (props.reviewTarget) checkTimer.value = true;
   written.value = '';
+  paragraphWritten.value = {};
+  if (!keepMode) {
+    selectedParagraphIndices.value = [];
+    compareNonTemplate.value = false;
+  }
   answerVisible.value = false;
   answerViewCount.value = 0;
-  compareNonTemplate.value = false;
   resetSlotInputs();
   resultReady.value = false;
+  resultPartial.value = false;
+  resultScopeLabel.value = '全部段落';
   sessionSaved.value = false;
   durationSeconds.value = 0;
   timerAccumulated.value = 0;
   timerStartedAt.value = null;
   clock.value = Date.now();
   goTo('write');
+  if (keepMode && compareNonTemplate.value && !activeTemplateError.value) {
+    nextTick().then(() => focusFirstUnfilledSlot(true));
+  }
 }
 function saveTemplate(examType: TemplateType) {
   if (!templateDirty[examType]) return true;
@@ -500,9 +587,9 @@ watch(activeTemplate, (value) => {
   if (!value.trim()) compareNonTemplate.value = false;
 });
 watch(compareNonTemplate, async (enabled) => {
-  if (!enabled || view.value !== 'write' || templateMatch.value.error) return;
+  if (!enabled || view.value !== 'write' || activeTemplateError.value) return;
   await nextTick();
-  focusFirstUnfilledSlot();
+  focusFirstUnfilledSlot(true);
 });
 watch(selectedLinkedKey, (key) => {
   const linkedTaskId = linkOptions.value.find((option) => option.key === key)?.taskId;
@@ -640,29 +727,77 @@ function submitPractice() {
     referenceLength += diff.left.length;
     return diff;
   }
+  const partial = isPartialPractice.value;
+  const scope = selectedScopeLabel.value;
   try {
     if (compareNonTemplate.value) {
       const match = templateMatch.value;
       if (match.error) throw new Error(match.error);
+      if (partialTemplateError.value) throw new Error(partialTemplateError.value);
+      if (noPartialSlotsNotice.value) throw new Error(noPartialSlotsNotice.value);
       const referenceSegments: Segment[] = [];
       const writtenSegments: Segment[] = [];
       const slotDetails: Detail[] = [];
-      match.literals.forEach((literal, index) => {
-        if (literal) {
-          referenceSegments.push({ text: literal, mark: 'template' });
-          writtenSegments.push({ text: literal, mark: 'template' });
-        }
-        const slot = match.slots[index];
-        if (!slot) return;
-        const text = (slotValues.value[index] || '').trim();
-        const result = comparePart(slot.reference, text);
-        referenceSegments.push(...makeSegments(slot.reference, result.left, result.leftMarks));
-        writtenSegments.push(...makeSegments(text, result.right, result.rightMarks, result.missingInsertions));
-        slotDetails.push(...result.details.map((detail) => ({ ...detail, text: `${slot.label}：${detail.text}` })));
-      });
+      if (partial) {
+        const selectedParas = templateParagraphMatch.value.paragraphs.filter((para) => activeParagraphSet.value.has(para.index));
+        selectedParas.forEach((para, order) => {
+          if (order > 0) {
+            referenceSegments.push({ text: '\n\n', mark: 'template' });
+            writtenSegments.push({ text: '\n\n', mark: 'template' });
+          }
+          para.literals.forEach((literal, index) => {
+            if (literal) {
+              referenceSegments.push({ text: literal, mark: 'template' });
+              writtenSegments.push({ text: literal, mark: 'template' });
+            }
+            const slot = para.slots[index];
+            if (!slot) return;
+            const text = (slotValues.value[slot.globalIndex] || '').trim();
+            const result = comparePart(slot.reference, text);
+            referenceSegments.push(...makeSegments(slot.reference, result.left, result.leftMarks));
+            writtenSegments.push(...makeSegments(text, result.right, result.rightMarks, result.missingInsertions));
+            slotDetails.push(...result.details.map((detail) => ({ ...detail, text: `${slot.label}：${detail.text}` })));
+          });
+        });
+      } else {
+        match.literals.forEach((literal, index) => {
+          if (literal) {
+            referenceSegments.push({ text: literal, mark: 'template' });
+            writtenSegments.push({ text: literal, mark: 'template' });
+          }
+          const slot = match.slots[index];
+          if (!slot) return;
+          const text = (slotValues.value[index] || '').trim();
+          const result = comparePart(slot.reference, text);
+          referenceSegments.push(...makeSegments(slot.reference, result.left, result.leftMarks));
+          writtenSegments.push(...makeSegments(text, result.right, result.rightMarks, result.missingInsertions));
+          slotDetails.push(...result.details.map((detail) => ({ ...detail, text: `${slot.label}：${detail.text}` })));
+        });
+      }
       resultParts.value = [{ label: '', referenceSegments, writtenSegments }];
       details.value = slotDetails;
       resultMode.value = 'slots';
+    } else if (partial) {
+      const referenceSegments: Segment[] = [];
+      const writtenSegments: Segment[] = [];
+      const paraDetails: Detail[] = [];
+      const indices = activeParagraphIndices.value;
+      indices.forEach((pIdx, order) => {
+        if (order > 0) {
+          referenceSegments.push({ text: '\n\n', mark: '' });
+          writtenSegments.push({ text: '\n\n', mark: '' });
+        }
+        const expected = answerParagraphs.value[pIdx] || '';
+        const actual = (paragraphWritten.value[pIdx] || '').trim();
+        const result = comparePart(expected, actual);
+        referenceSegments.push(...makeSegments(expected, result.left, result.leftMarks));
+        writtenSegments.push(...makeSegments(actual, result.right, result.rightMarks, result.missingInsertions));
+        const prefix = indices.length > 1 ? `第 ${pIdx + 1} 段：` : '';
+        paraDetails.push(...result.details.map((detail) => ({ ...detail, text: `${prefix}${detail.text}` })));
+      });
+      resultParts.value = [{ label: '', referenceSegments, writtenSegments }];
+      details.value = paraDetails;
+      resultMode.value = 'full';
     } else {
       const result = comparePart(reference, submitted);
       resultParts.value = [{ label: '', referenceSegments: makeSegments(reference, result.left, result.leftMarks), writtenSegments: makeSegments(submitted, result.right, result.rightMarks, result.missingInsertions) }];
@@ -670,35 +805,81 @@ function submitPractice() {
       resultMode.value = 'full';
     }
   } catch (error) { alert(error instanceof Error ? error.message : '对比失败。'); return; }
+  resultPartial.value = partial;
+  resultScopeLabel.value = scope;
   answerVisible.value = false;
   pauseTimer();
   durationSeconds.value = checkTimer.value ? Math.max(1, Math.ceil(timerAccumulated.value / 1000)) : 0;
   saveDuration.value = durationSeconds.value > 0;
   selectedLevel.value = recommendFamiliarity(answerViewCount.value, edits, referenceLength);
   const candidates = matches.value.itemsFor(current.value.key);
-  selectedLinkedKey.value = reviewAssignment.value
-    ? `${reviewAssignment.value.task.id}:${reviewAssignment.value.item.id}`
-    : candidates.length === 1 ? candidates[0].key : '';
+  selectedLinkedKey.value = partial
+    ? ''
+    : reviewAssignment.value
+      ? `${reviewAssignment.value.task.id}:${reviewAssignment.value.item.id}`
+      : candidates.length === 1 ? candidates[0].key : '';
   const savedTaskId = familiarity.value[current.value.key]?.taskId;
   const linkedTaskId = linkOptions.value.find((option) => option.key === selectedLinkedKey.value)?.taskId;
+  const candidateTaskId = candidates.length === 1 ? candidates[0].taskId : '';
   selectedTaskId.value = matchingTodayTasks.value.some((task) => task.id === linkedTaskId)
     ? linkedTaskId! : matchingTodayTasks.value.some((task) => task.id === savedTaskId)
-      ? savedTaskId!
-      : matchingTodayTasks.value.length === 1 ? matchingTodayTasks.value[0].id : '';
+      ? savedTaskId! : matchingTodayTasks.value.some((task) => task.id === candidateTaskId)
+        ? candidateTaskId!
+        : matchingTodayTasks.value.length === 1 ? matchingTodayTasks.value[0].id : '';
   resultReady.value = true;
   sessionSaved.value = false;
-  saveStatus.value = reviewAssignment.value ? '保存后将完成当前复习篇目、记录复习用时并更新熟练度。' : '选择熟练度后，可保存本次练习。';
+  saveStatus.value = partial
+    ? durationSeconds.value > 0
+      ? '局部练习保存后仅记录本次学习用时，不更新整篇熟练度或计划完成状态。'
+      : '本次未开启默写计时，无需保存用时；局部练习不更新整篇熟练度。'
+    : reviewAssignment.value
+      ? '保存后将完成当前复习篇目、记录复习用时并更新熟练度。'
+      : '选择熟练度后，可保存本次练习。';
   saveError.value = false;
   goTo('result');
 }
 function saveSession() {
   if (!current.value || sessionSaved.value) return;
   const savedAt = new Date().toISOString();
+  const selectedTask = matchingTodayTasks.value.find((task) => task.id === selectedTaskId.value);
+  if (resultPartial.value) {
+    const seconds = durationSeconds.value;
+    if (seconds <= 0) {
+      saveStatus.value = '本次未开启默写计时，无需保存用时；局部练习不更新整篇熟练度。';
+      saveError.value = false;
+      return;
+    }
+    if (matchingTodayTasks.value.length > 0 && !selectedTask) {
+      saveStatus.value = '请先选择本次用时归属的今日任务。';
+      saveError.value = true;
+      return;
+    }
+    try {
+      const date = todayIso();
+      const startAt = new Date(new Date(savedAt).getTime() - seconds * 1000).toISOString();
+      const entry: StudyTimeEntry = {
+        id: crypto.randomUUID(), date, taskId: selectedTask?.id || '', reviewPlanId: '',
+        taskName: selectedTask ? taskOptionLabel(selectedTask) : `${current.value.examType} 默写检查`,
+        examType: current.value.examType, durationSeconds: seconds, timeType: 'main', source: 'timer',
+        note: `默写检查：${current.value.title}（${resultScopeLabel.value}）`,
+        startAt, endAt: savedAt, createdAt: savedAt,
+      };
+      saveProgressChecked({ ...props.data, studyTimeEntries: [...props.data.studyTimeEntries, entry] });
+      sessionSaved.value = true;
+      saveStatus.value = selectedTask
+        ? `已记录 ${formatDuration(seconds)} 局部练习用时到「${taskOptionLabel(selectedTask)}」，未改动整篇熟练度。`
+        : `已记录 ${formatDuration(seconds)} 局部练习用时到题型统计，未改动整篇熟练度。`;
+      saveError.value = false;
+    } catch {
+      saveStatus.value = '保存失败，请检查浏览器存储空间后重试。';
+      saveError.value = true;
+    }
+    return;
+  }
   const review = reviewAssignment.value;
   const linked = review ? null : linkOptions.value.find((item) => item.key === selectedLinkedKey.value);
   const seconds = review ? Math.max(1, durationSeconds.value) : saveDuration.value ? durationSeconds.value : 0;
   const level = selectedLevel.value;
-  const selectedTask = matchingTodayTasks.value.find((task) => task.id === selectedTaskId.value);
   if (props.reviewTarget && !review) {
     saveStatus.value = '这条复习计划或篇目已不存在，请返回今日任务重新选择。';
     saveError.value = true;
@@ -959,43 +1140,140 @@ function assignExistingTime(entry: StudyTimeEntry) {
             {{ answerVisible ? '收起标准答案' : '偷看标准答案' }} (已查看 {{ answerViewCount }} 次)
           </button>
         </div>
-        <div v-show="answerVisible" id="recall-answer-preview" class="recall-answer-preview" role="region" aria-label="标准答案"><strong>标准答案</strong><p>{{ current.answer }}</p></div>
+        <div v-if="canSelectParagraphs" class="recall-paragraph-bar" role="group" aria-label="选择练习段落">
+          <span class="recall-paragraph-label">练习范围：</span>
+          <button type="button" class="recall-para-pill" :aria-pressed="!isPartialPractice" @click="selectAllParagraphs">全部</button>
+          <button
+            v-for="(_, index) in answerParagraphs"
+            :key="index"
+            type="button"
+            class="recall-para-pill"
+            :aria-pressed="isPartialPractice && activeParagraphSet.has(index)"
+            @click="toggleParagraph(index)"
+          >
+            第 {{ index + 1 }} 段
+          </button>
+          <span v-if="isPartialPractice" class="recall-para-note">局部强化 · 仅记录用时，不更新熟练度</span>
+        </div>
+        <div v-show="answerVisible" id="recall-answer-preview" class="recall-answer-preview" role="region" aria-label="标准答案">
+          <div class="recall-answer-preview-head">
+            <strong>标准答案</strong>
+            <span v-if="isPartialPractice">已高亮当前练习的{{ selectedScopeLabel }}，其余段落淡化显示</span>
+          </div>
+          <div v-if="isPartialPractice" class="recall-answer-para-list">
+            <div
+              v-for="(paragraph, index) in answerParagraphs"
+              :key="index"
+              class="recall-answer-para-item"
+              :class="activeParagraphSet.has(index) ? 'is-highlighted' : 'is-dimmed'"
+            >
+              <span class="recall-answer-para-badge">{{ activeParagraphSet.has(index) ? `第 ${index + 1} 段 · 练习中` : `第 ${index + 1} 段` }}</span>
+              <span>{{ paragraph }}</span>
+            </div>
+          </div>
+          <p v-else>{{ current.answer }}</p>
+        </div>
         <template v-if="compareNonTemplate">
-          <p class="recall-template-status" :class="{ error: templateMatch.error }" role="status">{{ templateMatch.error || `已载入${activeTemplateSource}，共 ${templateMatch.slots.length} 处空位；直接点击空白下划线填写，按 Tab 切换到下一处。` }}</p>
-          <button v-if="templateMatch.error" class="recall-secondary" type="button" @click="returnToTemplateEditor">返回第二步修改{{ activeTemplateSource }}</button>
-          <div v-if="!templateMatch.error" class="recall-slot-editor">
+          <p class="recall-template-status" :class="{ error: Boolean(activeTemplateError) }" role="status">
+            {{
+              activeTemplateError
+                || (isPartialPractice
+                  ? `已选中${selectedScopeLabel}（共 ${activeSlotIndices.length} 处空位）；其余段落已以淡灰只读显示，按 Tab 仅在所选段落空位间切换。`
+                  : `已载入${activeTemplateSource}，共 ${templateMatch.slots.length} 处空位；直接点击空白下划线填写，按 Tab 切换到下一处。`)
+            }}
+          </p>
+          <button v-if="templateMatch.error || partialTemplateError" class="recall-secondary" type="button" @click="returnToTemplateEditor">返回第二步修改{{ activeTemplateSource }}</button>
+          <div v-if="!activeTemplateError" class="recall-slot-editor">
             <div class="recall-editor-head">
-              <span class="recall-inline-heading" @click="focusFirstUnfilledSlot">在模板空白下划线处填写非模板内容</span>
-              <span>已填 {{ filledSlotCount }} / {{ templateMatch.slots.length }} 处</span>
+              <span class="recall-inline-heading" @click="focusFirstUnfilledSlot(true)">在模板空白下划线处填写非模板内容</span>
+              <span>已填 {{ filledSlotCount }} / {{ activeSlotIndices.length }} 处</span>
             </div>
             <div :key="`${current.key}-${slotEditorKey}`" class="recall-inline-editor" role="group" aria-label="模板填空编辑区" aria-describedby="recall-slot-hint" @click="onSlotEditorClick">
-              <template v-for="(literal, index) in templateMatch.literals" :key="index">
-                <span v-if="literal" class="recall-inline-literal">{{ literal }}</span>
-                <span
-                  v-if="index < templateMatch.slots.length"
-                  :ref="(el) => setSlotBlankRef(index, el)"
-                  class="recall-inline-blank"
-                  :class="{ 'is-empty': !(slotValues[index] || '').length }"
-                  contenteditable="true"
-                  spellcheck="false"
-                  role="textbox"
-                  :aria-label="`第 ${index + 1} 处空位`"
-                  @input="onSlotInput(index, $event)"
-                  @keydown="onSlotKeydown(index, $event)"
-                  @paste="onSlotPaste(index, $event)"
-                ></span>
+              <template v-if="isPartialPractice">
+                <div
+                  v-for="para in templateParagraphMatch.paragraphs"
+                  :key="para.index"
+                  class="recall-inline-para"
+                  :class="{ 'is-readonly': !activeParagraphSet.has(para.index) }"
+                >
+                  <template v-if="!activeParagraphSet.has(para.index)">{{ para.answer }}</template>
+                  <template v-else>
+                    <template v-for="(literal, idx) in para.literals" :key="idx">
+                      <span v-if="literal" class="recall-inline-literal">{{ literal }}</span>
+                      <span
+                        v-if="idx < para.slots.length"
+                        :ref="(el) => setSlotBlankRef(para.slots[idx].globalIndex, el)"
+                        class="recall-inline-blank"
+                        :class="{ 'is-empty': !(slotValues[para.slots[idx].globalIndex] || '').length }"
+                        contenteditable="true"
+                        spellcheck="false"
+                        role="textbox"
+                        :aria-label="`第 ${para.index + 1} 段第 ${idx + 1} 处空位`"
+                        @input="onSlotInput(para.slots[idx].globalIndex, $event)"
+                        @keydown="onSlotKeydown(para.slots[idx].globalIndex, $event)"
+                        @paste="onSlotPaste(para.slots[idx].globalIndex, $event)"
+                      ></span>
+                    </template>
+                  </template>
+                </div>
+              </template>
+              <template v-else>
+                <template v-for="(literal, index) in templateMatch.literals" :key="index">
+                  <span v-if="literal" class="recall-inline-literal">{{ literal }}</span>
+                  <span
+                    v-if="index < templateMatch.slots.length"
+                    :ref="(el) => setSlotBlankRef(index, el)"
+                    class="recall-inline-blank"
+                    :class="{ 'is-empty': !(slotValues[index] || '').length }"
+                    contenteditable="true"
+                    spellcheck="false"
+                    role="textbox"
+                    :aria-label="`第 ${index + 1} 处空位`"
+                    @input="onSlotInput(index, $event)"
+                    @keydown="onSlotKeydown(index, $event)"
+                    @paste="onSlotPaste(index, $event)"
+                  ></span>
+                </template>
               </template>
             </div>
             <p id="recall-slot-hint">按 <kbd class="recall-kbd">Tab</kbd> 下一空 · <kbd class="recall-kbd">Shift</kbd>+<kbd class="recall-kbd">Tab</kbd> 上一空 · <kbd class="recall-kbd">Enter</kbd> 已屏蔽，长句会自动折行。</p>
           </div>
         </template>
+        <template v-else-if="isPartialPractice">
+          <p class="recall-template-status" role="status">当前仅练习{{ selectedScopeLabel }}；其余段落以淡灰只读显示上下文，提交时只对比选中段落。</p>
+          <div class="recall-editor-head"><span>在下方输入框中默写{{ selectedScopeLabel }}</span></div>
+          <div class="recall-full-mixed">
+            <template v-for="(paragraph, index) in answerParagraphs" :key="index">
+              <p v-if="!activeParagraphSet.has(index)" class="recall-full-para-readonly">{{ paragraph }}</p>
+              <textarea
+                v-else
+                v-model="paragraphWritten[index]"
+                class="recall-full-para-input"
+                :aria-label="`默写第 ${index + 1} 段`"
+                :placeholder="`默写第 ${index + 1} 段内容…`"
+                spellcheck="false"
+                @input="resultReady = false"
+              ></textarea>
+            </template>
+          </div>
+        </template>
         <template v-else><div class="recall-editor-head"><label for="recall-written">请默写完整答案</label></div><textarea id="recall-written" v-model="written" class="recall-editor" placeholder="从记忆中写出这篇文章；需要提示时可打开上方的查看答案。" spellcheck="false" @input="resultReady = false"></textarea></template>
-        <div class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 重新选题</button><button ref="submitButtonRef" class="recall-primary" type="button" :disabled="compareNonTemplate && !!templateMatch.error" @click="submitPractice">提交并对比答案 →</button></div>
+        <div class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 重新选题</button><button ref="submitButtonRef" class="recall-primary" type="button" :disabled="compareNonTemplate && Boolean(activeTemplateError)" @click="submitPractice">提交并对比答案 →</button></div>
       </div>
       <aside class="recall-card recall-help">
         <h3>专注默写提示</h3>
-        <p>{{ compareNonTemplate ? '直接在左侧模板的空白下划线处填写，提交时只对比空位中的非模板内容。' : '提交后会标出遗漏、错写和多写。每次打开标准答案都会计入查看次数。' }}</p>
-        <div v-if="compareNonTemplate && !templateMatch.error" class="recall-inline-tips">
+        <p>
+          {{
+            compareNonTemplate
+              ? isPartialPractice
+                ? `未练习段落以淡灰只读显示上下文；提交时只对比${selectedScopeLabel}中的非模板内容。`
+                : '直接在左侧模板的空白下划线处填写，提交时只对比空位中的非模板内容。'
+              : isPartialPractice
+                ? `未练习段落以淡灰只读显示上下文；提交时只对比${selectedScopeLabel}。`
+                : '提交后会标出遗漏、错写和多写。每次打开标准答案都会计入查看次数。'
+          }}
+        </p>
+        <div v-if="compareNonTemplate && !activeTemplateError" class="recall-inline-tips">
           <strong>快捷操作</strong>
           <p>模板固定文字已锁定，不会误删；按 Tab 跳至下一空，Shift + Tab 返回上一空；输入较长句子会自动随段落折行。</p>
         </div>
@@ -1003,12 +1281,20 @@ function assignExistingTime(entry: StudyTimeEntry) {
           <strong>当前使用{{ activeTemplateSource }}</strong><p>{{ templatePreview }}</p>
         </div>
         <p v-else>可在「选择文章」中设置通用模板或专属模板。</p>
-        <p>{{ reviewAssignment ? '保存后将记录复习用时，完成当前复习篇目。' : '保存时可将用时归属到今日任务，并同步完成计划篇目。' }}</p>
+        <p>
+          {{
+            isPartialPractice
+              ? '当前为指定段落强化练习，保存时仅记录学习用时，不会改变整篇熟练度或计划完成状态。'
+              : reviewAssignment
+                ? '保存后将记录复习用时，完成当前复习篇目。'
+                : '保存时可将用时归属到今日任务，并同步完成计划篇目。'
+          }}
+        </p>
       </aside>
     </div>
 
     <div v-else-if="view === 'result' && current" class="recall-result">
-      <div class="recall-card recall-result-head"><div><h3>{{ current.title }} · 对比结果</h3><p>{{ resultMode === 'slots' ? '仅对比非模板部分；' : '对比完整答案；' }}忽略空白差异；{{ checkCase ? '验证大小写' : '忽略大小写' }}，标点按原文检查。</p></div><div class="recall-counts"><span class="missing">遗漏 {{ countByKind.missing }}</span><span class="wrong">错误 {{ countByKind.wrong }}</span><span class="extra">多写 {{ countByKind.extra }}</span><span v-if="!details.length" class="correct">{{ resultMode === 'slots' ? '检查部分完全一致' : '完全一致' }}</span></div></div>
+      <div class="recall-card recall-result-head"><div><h3>{{ current.title }} · 对比结果</h3><p>{{ resultPartial ? (resultMode === 'slots' ? `仅对比${resultScopeLabel}的非模板部分；` : `仅对比${resultScopeLabel}；`) : (resultMode === 'slots' ? '仅对比非模板部分；' : '对比完整答案；') }}忽略空白差异；{{ checkCase ? '验证大小写' : '忽略大小写' }}，标点按原文检查。</p></div><div class="recall-counts"><span class="missing">遗漏 {{ countByKind.missing }}</span><span class="wrong">错误 {{ countByKind.wrong }}</span><span class="extra">多写 {{ countByKind.extra }}</span><span v-if="!details.length" class="correct">{{ resultMode === 'slots' || resultPartial ? '检查部分完全一致' : '完全一致' }}</span></div></div>
       <div v-for="(part, partIndex) in resultParts" :key="partIndex" class="recall-result-part">
         <h3 v-if="part.label">{{ part.label }}</h3>
         <div class="recall-compare">
@@ -1029,10 +1315,28 @@ function assignExistingTime(entry: StudyTimeEntry) {
         </div>
       </div>
       <div class="recall-card recall-details"><h3>需要回看的地方</h3><div v-if="details.length"><span v-for="(detail, index) in details" :key="index" :class="detail.kind">{{ detail.kind === 'missing' ? '遗漏' : detail.kind === 'wrong' ? '错误' : '多写' }}：{{ detail.text }}</span></div><p v-else>没有发现遗漏或错误。</p></div>
-      <div class="recall-card recall-save"><div class="recall-save-head"><div><h3>保存本次练习</h3><p>{{ reviewAssignment ? '保存时完成当前复习篇目，并自动记录复习用时与熟练度。' : '可选择将用时计入题型学习时长，并同步完成对应的计划篇目。' }}</p></div><span>查看答案 {{ answerViewCount }} 次 · {{ durationSeconds ? `本次用时 ${formatDuration(durationSeconds)}` : '本次未计时' }}</span></div>
-        <label v-if="durationSeconds && !reviewAssignment" class="recall-switch recall-save-time"><input v-model="saveDuration" type="checkbox" role="switch" :disabled="sessionSaved"><span class="track"></span><span><strong>将本次用时计入题型学习时长</strong><small>开启后可选择归属的今日任务</small></span></label>
+      <div class="recall-card recall-save">
+        <div class="recall-save-head">
+          <div>
+            <h3>{{ resultPartial ? '保存本次练习用时' : '保存本次练习' }}</h3>
+            <p>
+              {{
+                resultPartial
+                  ? '将本次局部强化练习的用时计入今日任务或题型学习时长（不影响整篇熟练度）。'
+                  : reviewAssignment
+                    ? '保存时完成当前复习篇目，并自动记录复习用时与熟练度。'
+                    : '可选择将用时计入题型学习时长，并同步完成对应的计划篇目。'
+              }}
+            </p>
+          </div>
+          <span>查看答案 {{ answerViewCount }} 次 · {{ durationSeconds ? `本次用时 ${formatDuration(durationSeconds)}` : '本次未计时' }}</span>
+        </div>
+        <div v-if="resultPartial" class="recall-partial-save-notice">
+          当前练习范围为 <strong>{{ resultScopeLabel }}</strong>（非整篇）：保存后仅记录本次学习用时，<strong>不会更新整篇熟练度，也不会将计划篇目标为已完成</strong>。如需更新熟练度，请切换为「全部」段落完整默写。
+        </div>
+        <label v-if="durationSeconds && !reviewAssignment && !resultPartial" class="recall-switch recall-save-time"><input v-model="saveDuration" type="checkbox" role="switch" :disabled="sessionSaved"><span class="track"></span><span><strong>将本次用时计入题型学习时长</strong><small>开启后可选择归属的今日任务</small></span></label>
         <div class="recall-save-grid">
-          <div class="recall-rating">
+          <div v-if="!resultPartial" class="recall-rating">
             <div class="recall-field-label">选择熟练度
               <button class="level-help" type="button" aria-label="推荐标准" aria-describedby="level-rules">?
                 <span id="level-rules" role="tooltip">
@@ -1052,7 +1356,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
               </label>
             </div>
           </div>
-          <div v-if="durationSeconds && saveDuration && !reviewAssignment" class="recall-task-choice">
+          <div v-if="durationSeconds && (resultPartial || saveDuration) && !reviewAssignment" class="recall-task-choice">
             <label v-if="matchingTodayTasks.length" for="recall-today-task">用时归属的今日任务</label>
             <select v-if="matchingTodayTasks.length" id="recall-today-task" v-model="selectedTaskId" :disabled="sessionSaved" :required="matchingTodayTasks.length > 1">
               <option value="" disabled>请选择对应任务</option>
@@ -1061,7 +1365,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
             <p v-if="matchingTodayTasks.length">保存后，用时会显示在所选任务的计时胶囊中。</p>
             <p v-else>今日任务没有进行中的 {{ current.examType }} 项；用时将只计入题型统计。</p>
           </div>
-          <label v-if="linkOptions.length && !reviewAssignment" class="recall-link">
+          <label v-if="linkOptions.length && !reviewAssignment && !resultPartial" class="recall-link">
             <span>同步完成计划篇目</span>
             <select v-model="selectedLinkedKey" :disabled="sessionSaved">
               <option value="">选择对应篇目</option>
@@ -1069,10 +1373,10 @@ function assignExistingTime(entry: StudyTimeEntry) {
             </select>
           </label>
         </div>
-        <div class="recall-save-foot"><span :class="{ error: saveError }" role="status">{{ saveStatus }}</span><button class="recall-primary" type="button" :disabled="sessionSaved" @click="saveSession">{{ sessionSaved ? '已保存' : '保存本次练习' }}</button></div>
+        <div class="recall-save-foot"><span :class="{ error: saveError }" role="status">{{ saveStatus }}</span><button class="recall-primary" type="button" :disabled="sessionSaved || (resultPartial && !durationSeconds)" @click="saveSession">{{ sessionSaved ? '已保存' : resultPartial ? '保存本次用时' : '保存本次练习' }}</button></div>
       </div>
       <div v-if="reviewAssignment" class="recall-bottom-actions"><button class="recall-text" type="button" @click="emit('return-review')">← 返回今日任务</button><button v-if="sessionSaved && reviewRemainingCount > 0" class="recall-primary" type="button" @click="emit('advance-review')">默写下一篇</button></div>
-      <div v-else class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 选择其他文章</button><button class="recall-primary" type="button" @click="startPractice(current)">再默写一次</button></div>
+      <div v-else class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 选择其他文章</button><button class="recall-primary" type="button" @click="startPractice(current, resultPartial)">{{ resultPartial ? `继续强化${resultScopeLabel}` : '再默写一次' }}</button></div>
     </div>
   </section>
 </template>
@@ -1212,11 +1516,33 @@ function assignExistingTime(entry: StudyTimeEntry) {
 .recall-entry-template-editor textarea[readonly]{background:#f7f5f8;color:#514a59;cursor:default}
 .recall-template-setup{display:grid;gap:9px;margin-bottom:18px;padding:16px 18px;border:1px solid #e9e0ee;border-radius:9px;background:#fbf9fc}.recall-template-setup h4{margin:0;color:#514a59;font-size:14px;font-weight:500}.recall-template-setup p{color:var(--muted);font-size:12px;line-height:1.6}.recall-template-setup code{padding:2px 4px;border-radius:4px;background:#f1ecfa;color:#665394;white-space:normal}.recall-template-setup label{color:#514a59;font-size:12px;font-weight:500}.recall-template-setup textarea{width:100%;min-height:100px;padding:11px 12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:13px;line-height:1.6;resize:vertical}.recall-template-save-foot{display:flex;align-items:center;justify-content:space-between;gap:12px}.recall-template-save-foot span{color:#54846c;font-size:12px}.recall-template-save-foot span.pending{color:#9a6c2d}.recall-template-save-foot span.error{color:#b8566d}
 .recall-switch{display:flex;align-items:center;gap:10px;min-height:54px;padding:10px 12px;border:1px solid #e7dfea;border-radius:8px;background:#faf8fc;cursor:pointer}.recall-switch input{position:absolute;width:1px;height:1px;opacity:0}.recall-switch .track{position:relative;flex:0 0 39px;width:39px;height:23px;border-radius:99px;background:#bbc7d8}.recall-switch .track:after{position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,35,65,.25);content:'';transition:transform .15s}.recall-switch input:checked + .track{background:#7a77b9}.recall-switch input:checked + .track:after{transform:translateX(16px)}.recall-switch input:focus-visible + .track{outline:2px solid #b99ded;outline-offset:2px}.recall-switch>span:last-child{display:grid;gap:2px}.recall-switch strong{color:#4a4356;font-size:13px}.recall-switch small{color:var(--muted);font-size:11px;font-weight:400}.recall-editor-head{display:flex;justify-content:space-between;gap:12px;margin-bottom:9px;color:#453e50;font-size:13px;font-weight:500}.recall-editor-head span{color:var(--muted)}.recall-editor{display:block;min-height:300px;padding:17px;font-size:15px;line-height:1.8;resize:vertical}.recall-bottom-actions{margin-top:18px}.recall-help{align-self:start;padding:20px;background:#fdfbff}.recall-help h3{font-size:15px}.recall-help p{margin-top:10px;color:var(--muted);font-size:13px;line-height:1.7}.recall-help div{margin-top:17px;padding:12px;border-radius:8px;color:#75649e;background:#f4effa;font-size:12px}
-.recall-answer-preview{max-height:240px;overflow-y:auto;margin-bottom:18px;padding:15px 17px;border:1px solid #dcd1eb;border-radius:8px;background:#f9f6fd}.recall-answer-preview strong{color:#665394;font-size:13px}.recall-answer-preview p{margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere;color:#453e50;font-size:14px;line-height:1.8}
+.recall-paragraph-bar{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin:-8px 0 16px;padding:10px 0 13px;border-bottom:1px solid #f2eef6;font-size:12px;color:var(--muted)}
+.recall-paragraph-label{color:var(--muted);font-weight:500;margin-right:2px}
+.recall-page .recall-para-pill{display:inline-flex;align-items:center;height:29px;padding:0 11px;border:1px solid #e4dfec;border-radius:99px;background:#fff;color:var(--muted);font-size:12px;font-weight:400;transition:background .14s,border-color .14s,color .14s}
+.recall-page .recall-para-pill:hover{border-color:#bfb2e4;color:#4f3d96}
+.recall-page .recall-para-pill[aria-pressed=true]{border-color:#7a66cc;background:#f2eefd;color:var(--purple);font-weight:500}
+.recall-para-note{margin-left:auto;padding:3px 9px;border-radius:99px;background:#fff6e5;color:#9a5b13;font-size:12px;font-weight:400}
+.recall-answer-preview{max-height:280px;overflow-y:auto;margin-bottom:18px;padding:15px 17px;border:1px solid #dcd1eb;border-radius:8px;background:#f9f6fd}.recall-answer-preview strong{color:#665394;font-size:13px}.recall-answer-preview>p{margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere;color:#453e50;font-size:14px;line-height:1.8}
+.recall-answer-preview-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.recall-answer-preview-head span{color:#6f6685;font-size:12px}
+.recall-answer-para-list{display:grid;gap:8px;margin-top:10px}
+.recall-answer-para-item{padding:9px 12px;border-radius:8px;border-left:3px solid transparent;font-size:14px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink)}
+.recall-answer-para-item.is-dimmed{color:#8c93a4;padding-block:5px}
+.recall-answer-para-item.is-highlighted{background:#fff7e0;border-left-color:#d97706;color:var(--ink)}
+.recall-answer-para-badge{display:inline-block;margin-right:7px;padding:1px 7px;border-radius:99px;font-size:11px;font-weight:500;vertical-align:1px}
+.recall-answer-para-item.is-dimmed .recall-answer-para-badge{background:#efedf4;color:#7c8396}
+.recall-answer-para-item.is-highlighted .recall-answer-para-badge{background:#fde7b0;color:#924c07}
 .recall-template-status{margin:0 0 17px!important;color:#54846c;font-size:12px;line-height:1.5}.recall-template-status.error{color:#b8566d}.recall-slot-editor p{margin-top:9px;color:var(--muted);font-size:12px;line-height:1.5}
 .recall-editor-head .recall-inline-heading{color:#453e50;font-weight:500;cursor:pointer}
 .recall-inline-editor{min-height:300px;padding:18px 20px;border:1px solid #ded7e2;border-radius:9px;background:#fff;font-size:15px;line-height:2.25;white-space:pre-wrap;overflow-wrap:anywhere;transition:border-color .15s,box-shadow .15s}
 .recall-inline-editor:focus-within{border-color:#c5bcd9;box-shadow:0 0 0 3px rgba(122,119,185,.1)}
+.recall-inline-para+.recall-inline-para{margin-top:14px}
+.recall-inline-para.is-readonly{color:#8c94a6;font-weight:400;user-select:none}
+.recall-full-mixed{display:grid;gap:12px;padding:16px 18px;border:1px solid #ded7e2;border-radius:9px;background:#fff}
+.recall-full-para-readonly{margin:0;color:#8c94a6;font-size:15px;font-weight:400;line-height:1.85;white-space:pre-wrap;overflow-wrap:anywhere;user-select:none}
+.recall-full-para-input{display:block;width:100%;min-height:92px;padding:11px 13px;border:1px solid #d9d2e4;border-radius:8px;background:#fcfbfe;color:var(--ink);font-size:15px;font-weight:400;line-height:1.85;resize:vertical;transition:border-color .14s,background-color .14s,box-shadow .14s}
+.recall-page .recall-full-para-input:focus{outline:none;background:#fff;border-color:#d97706;box-shadow:0 0 0 2px rgba(217,119,6,.18)}
+.recall-partial-save-notice{margin-bottom:16px;padding:10px 13px;border:1px solid #f0ddb8;border-radius:9px;background:#fffaf0;color:#8f5714;font-size:12px;line-height:1.6}
 .recall-inline-literal{color:var(--ink);font-weight:400;user-select:none}
 .recall-inline-blank{display:inline;color:var(--ink);font-weight:400;padding:2px 5px;margin:0 2px;border-bottom:1.5px solid #c9c3d4;border-radius:4px 4px 1px 1px;background:#f9f8fb;outline:none;caret-color:#b45309;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background-color .14s,border-color .14s,box-shadow .14s;cursor:text}
 .recall-inline-blank.is-empty{padding-left:5px;padding-right:52px;background:#f9f8fb;border-bottom:1.5px solid #c9c3d4}
