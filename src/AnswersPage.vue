@@ -15,6 +15,8 @@ const props = defineProps<{
   data: Readonly<StudyData>;
   saveLocal: (next: StudyData) => boolean;
   taskTypeColor: (type: string, index: number) => string;
+  taskTypeSoftColor?: (type: string, index?: number) => string;
+  badgeInk?: Readonly<Record<string, string>>;
   appPassword: string;
   isCloudLoading: boolean;
   canSaveDiAnswer: () => boolean;
@@ -144,7 +146,25 @@ function resetAnswerDraft(preserveExamType = false) {
 }
 
 function answerTypeStyle(type: string) {
-  return { '--answer-accent': props.taskTypeColor(type, answerExamTypeOptions.value.indexOf(type)) };
+  const index = Math.max(0, answerExamTypeOptions.value.indexOf(type));
+  const accent = props.taskTypeColor(type, index);
+  const soft = type === 'SGD'
+    ? '#ECFCCB'
+    : props.taskTypeSoftColor?.(type, index) || `color-mix(in srgb, ${accent} 14%, #ffffff)`;
+  const ink = props.badgeInk?.[type] || accent;
+  return {
+    '--answer-accent': accent,
+    '--answer-soft': soft,
+    '--answer-ink-accent': ink,
+  };
+}
+
+function answerPlatformClass(platform: PracticePlatform) {
+  if (platform === '多墨') return 'is-duomo';
+  if (platform === '萤火虫') return 'is-yinghuochong';
+  if (platform === '猩际') return 'is-xingji';
+  if (platform === '影子三千') return 'is-yingzi';
+  return '';
 }
 
 function selectAnswerType(type: string) {
@@ -618,22 +638,17 @@ async function exportAnswersToPdf() {
 
 <template>
   <section v-if="active" class="page answers-page">
-    <header class="answer-page-header">
-      <span class="answer-page-eyebrow">ANSWER LIBRARY</span>
+    <header v-if="!selectedAnswerType" class="answer-page-header">
       <div class="answer-page-heading">
         <div>
           <h2>我的答案库</h2>
-          <p>{{ selectedAnswerType ? '当前只显示已选择题型的答案。' : '选一个题型，查看它的答案并继续录入。' }}</p>
+          <p>按口语、写作、听力和阅读 4 科整理，点击任意题型查看并维护答案。</p>
         </div>
-        <span class="answer-total-count">{{ data.answerEntries.length }} 条答案</span>
+        <span class="answer-total-count">共 {{ data.answerEntries.length }} 条答案</span>
       </div>
     </header>
 
     <section v-if="!selectedAnswerType" class="answer-picker" aria-label="选择题型">
-      <div class="answer-picker-heading">
-        <h3>选择题型</h3>
-        <span>按口语、写作、听力和阅读整理</span>
-      </div>
       <div class="answer-type-groups">
         <section v-for="group in answerTypeGroupsWithExtras" :key="group.name" class="answer-type-group" :style="{ '--answer-group-accent': group.color }">
           <div class="answer-type-group-heading">
@@ -646,6 +661,7 @@ async function exportAnswersToPdf() {
               v-for="type in group.types"
               :key="type"
               class="answer-type-card"
+              :class="{ 'has-items': (answerCountsByType[type] || 0) > 0, 'is-empty': !(answerCountsByType[type] || 0) }"
               :style="answerTypeStyle(type)"
               type="button"
               :aria-label="'查看 ' + type + ' ' + (answerTypeEnglishNames[type] || type) + ' ' + (answerTypeNames[type] || '题型') + ' 答案'"
@@ -653,9 +669,9 @@ async function exportAnswersToPdf() {
             >
               <span class="answer-type-card-icon" :class="{ 'is-fib-rw': type === 'FIB-RW' }">{{ type }}</span>
               <span class="answer-type-card-text">
-                <strong class="answer-type-english" :class="{ 'is-long': (answerTypeEnglishNames[type] || type).length > 28 }" :title="answerTypeEnglishNames[type] || type">{{ answerTypeEnglishNames[type] || type }}</strong>
-                <span class="answer-type-chinese">{{ answerTypeNames[type] || type }}</span>
-                <small>{{ answerCountsByType[type] || 0 }} 条答案</small>
+                <strong class="answer-type-chinese">{{ answerTypeNames[type] || type }}</strong>
+                <span class="answer-type-english" :title="answerTypeEnglishNames[type] || type">{{ answerTypeEnglishNames[type] || type }}</span>
+                <small>{{ answerCountsByType[type] ? `${answerCountsByType[type]} 条答案 →` : '0 条答案' }}</small>
               </span>
             </button>
           </div>
@@ -664,47 +680,44 @@ async function exportAnswersToPdf() {
     </section>
 
     <section v-else class="answer-detail" :style="answerTypeStyle(selectedAnswerType)">
-      <button class="answer-back-button" type="button" @click="returnToAnswerTypes"><ChevronLeft :size="17" />重新选择题型</button>
+      <div class="answer-back-bar">
+        <button class="answer-back-button" type="button" @click="returnToAnswerTypes"><ChevronLeft :size="16" />重新选择题型</button>
+        <span class="answer-selected-count">共 {{ selectedAnswerCount }} 条答案</span>
+      </div>
+
       <div class="answer-selected-hero">
         <div class="answer-selected-heading">
-          <span class="answer-selected-mark">{{ selectedAnswerType }}</span>
+          <span class="answer-selected-mark" :class="{ 'is-fib-rw': selectedAnswerType === 'FIB-RW' }">{{ selectedAnswerType }}</span>
           <div>
             <h2>{{ selectedAnswerType }} · {{ answerTypeNames[selectedAnswerType] || selectedAnswerType }}</h2>
-            <p>在这里管理当前题型的全部答案</p>
+            <p>管理当前题型的全部答案，支持 PDF / TXT 导出、排序与批量操作</p>
           </div>
         </div>
-        <span class="answer-selected-count">{{ selectedAnswerCount }} 条答案</span>
+        <div class="answer-detail-actions">
+          <button type="button" title="打开打印窗口，选择保存为 PDF" :disabled="!selectedAnswerCount || isExportingAnswersPdf" @click="exportAnswersToPdf"><FileDown :size="15" />{{ isExportingAnswersPdf ? '打开中…' : 'PDF' }}</button>
+          <button type="button" :disabled="!selectedAnswerCount" @click="exportAnswersToTxt"><FileDown :size="15" />TXT</button>
+          <button v-if="selectedAnswerType === 'RTS'" ref="rtsImportButton" type="button" @click="openRtsImport"><ClipboardList :size="15" />批量导入</button>
+          <button class="answer-primary-button" type="button" @click="openAnswerEditor"><Plus :size="16" />录入答案</button>
+        </div>
       </div>
 
       <section class="answer-detail-panel" aria-label="当前题型答案列表">
-        <div class="answer-detail-panel-head">
-          <div>
-            <h3>答案列表</h3>
-            <p>仅显示 {{ selectedAnswerType }} 题型的内容</p>
-          </div>
-          <div class="answer-detail-actions">
-            <button type="button" title="打开打印窗口，选择保存为 PDF" :disabled="!selectedAnswerCount || isExportingAnswersPdf" @click="exportAnswersToPdf"><FileDown :size="16" />{{ isExportingAnswersPdf ? '打开中…' : 'PDF' }}</button>
-            <button type="button" :disabled="!selectedAnswerCount" @click="exportAnswersToTxt"><FileDown :size="16" />TXT</button>
-            <button v-if="selectedAnswerType === 'RTS'" ref="rtsImportButton" type="button" @click="openRtsImport"><ClipboardList :size="16" />批量导入</button>
-            <button class="answer-primary-button" type="button" @click="openAnswerEditor"><Plus :size="17" />录入答案</button>
-          </div>
-        </div>
         <p v-if="selectedAnswerType === 'RTS' && rtsImportNotice" class="answer-mode-hint" role="status">{{ rtsImportNotice }}</p>
 
         <div class="answer-detail-toolbar">
-          <input v-model="answerSearch" :disabled="answerManualSortMode" type="search" aria-label="搜索当前题型答案" placeholder="搜索标题、题号或答案">
+          <input v-model="answerSearch" :disabled="answerManualSortMode" type="search" aria-label="搜索当前题型答案" placeholder="搜索标题、平台题号或答案正文...">
           <select v-model="answerPlatformFilter" :disabled="answerManualSortMode" aria-label="筛选平台">
             <option value="全部">全部平台</option>
             <option v-for="option in answerReferencePlatforms" :key="option" :value="option">{{ option }}</option>
           </select>
-          <button type="button" :class="{ 'is-active': answerManualSortMode }" @click="toggleAnswerManualSort"><GripVertical :size="16" />{{ answerManualSortMode ? '完成排序' : '调整排序' }}</button>
-          <button type="button" :class="{ 'is-active': answerBulkMode }" @click="toggleAnswerBulkMode"><Trash2 :size="15" />{{ answerBulkMode ? '取消批量' : '批量删除' }}</button>
+          <button type="button" :class="{ 'is-active': answerManualSortMode }" @click="toggleAnswerManualSort"><GripVertical :size="15" />{{ answerManualSortMode ? '完成排序' : '调整排序' }}</button>
+          <button type="button" :class="{ 'is-active': answerBulkMode }" @click="toggleAnswerBulkMode"><Trash2 :size="14" />{{ answerBulkMode ? '取消批量' : '批量删除' }}</button>
           <button v-if="answerBulkMode" class="answer-bulk-delete-button" type="button" :disabled="!selectedAnswerIds.length" @click="deleteSelectedAnswers">删除选中 ({{ selectedAnswerIds.length }})</button>
         </div>
         <p v-if="answerManualSortMode" class="answer-mode-hint">拖动左侧手柄，或使用上下按钮调整当前题型的顺序。</p>
         <p v-else-if="answerBulkMode" class="answer-mode-hint">勾选要删除的答案，再点击“删除选中”。</p>
 
-        <div v-if="answerRows.length" class="answer-detail-list">
+        <div v-if="answerRows.length" class="answer-detail-list" :class="{ 'is-sorting': answerManualSortMode }">
           <article
             v-for="(entry, index) in answerRows"
             :key="entry.id"
@@ -713,38 +726,47 @@ async function exportAnswersToPdf() {
             @dragover.prevent
             @drop="dropAnswerAt(entry.id)"
           >
-            <input
-              v-if="answerBulkMode"
-              class="answer-row-checkbox"
-              type="checkbox"
-              :checked="selectedAnswerIds.includes(entry.id)"
-              :aria-label="'选择 ' + entry.title"
-              @change="toggleAnswerSelection(entry.id)"
-            >
-            <span v-else-if="answerManualSortMode" class="answer-drag-handle" draggable="true" aria-label="拖动调整顺序" @dragstart="startAnswerDrag(entry.id, $event)" @dragend="finishAnswerDrag"><GripVertical :size="20" /></span>
-            <span v-else class="answer-row-number">{{ String(index + 1).padStart(2, '0') }}</span>
-            <div class="answer-row-content">
+            <div class="answer-row-top">
               <div class="answer-row-title-line">
+                <input
+                  v-if="answerBulkMode"
+                  class="answer-row-checkbox"
+                  type="checkbox"
+                  :checked="selectedAnswerIds.includes(entry.id)"
+                  :aria-label="'选择 ' + entry.title"
+                  @change="toggleAnswerSelection(entry.id)"
+                >
+                <span v-else-if="answerManualSortMode" class="answer-drag-handle" draggable="true" aria-label="拖动调整顺序" @dragstart="startAnswerDrag(entry.id, $event)" @dragend="finishAnswerDrag"><GripVertical :size="18" /></span>
+                <span v-else class="answer-row-number">{{ String(index + 1).padStart(2, '0') }}</span>
                 <h3>{{ entry.title }}</h3>
-                <span v-for="ref in entry.platformRefs" :key="ref.platform + '-' + ref.questionNumber" class="answer-row-platform">{{ ref.platform }} #{{ ref.questionNumber }}</span>
               </div>
+              <div v-if="entry.platformRefs.length" class="answer-row-platforms">
+                <span v-for="ref in entry.platformRefs" :key="ref.platform + '-' + ref.questionNumber" class="answer-row-platform" :class="answerPlatformClass(ref.platform)">{{ ref.platform }} #{{ ref.questionNumber }}</span>
+              </div>
+            </div>
+
+            <div class="answer-row-content">
               <p v-if="entry.question" class="answer-row-question">题目：{{ entry.question }}</p>
               <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :draft="pendingImages[entry.imageVersion]" :password="appPassword" />
               <p class="answer-row-preview">{{ entry.answer }}</p>
-              <time v-if="entry.updatedAt">更新于 {{ new Date(entry.updatedAt).toLocaleString('zh-CN', { hour12: false }) }}</time>
             </div>
-            <div class="answer-row-actions">
-              <template v-if="answerManualSortMode">
-                <button type="button" :disabled="index === 0" aria-label="上移答案" @click="moveAnswer(entry.id, -1)">↑</button>
-                <button type="button" :disabled="index === answerRows.length - 1" aria-label="下移答案" @click="moveAnswer(entry.id, 1)">↓</button>
-              </template>
-              <button type="button" @click="editAnswer(entry)"><PencilLine :size="15" />编辑</button>
-              <button type="button" @click="deleteAnswer(entry.id)"><Trash2 :size="15" />删除</button>
+
+            <div class="answer-row-foot">
+              <time v-if="entry.updatedAt">更新于 {{ new Date(entry.updatedAt).toLocaleString('zh-CN', { hour12: false }) }}</time>
+              <span v-else class="answer-row-time-empty">已保存</span>
+              <div class="answer-row-actions">
+                <template v-if="answerManualSortMode">
+                  <button type="button" :disabled="index === 0" aria-label="上移答案" @click="moveAnswer(entry.id, -1)">↑</button>
+                  <button type="button" :disabled="index === answerRows.length - 1" aria-label="下移答案" @click="moveAnswer(entry.id, 1)">↓</button>
+                </template>
+                <button type="button" @click="editAnswer(entry)"><PencilLine :size="14" />编辑</button>
+                <button type="button" @click="deleteAnswer(entry.id)"><Trash2 :size="14" />删除</button>
+              </div>
             </div>
           </article>
         </div>
         <div v-else class="answer-detail-empty">
-          <span><BookOpen :size="23" /></span>
+          <span><BookOpen :size="22" /></span>
           <strong>{{ selectedAnswerCount ? '没有符合条件的答案' : '这个题型还没有答案' }}</strong>
           <p>{{ selectedAnswerCount ? '试试其他关键词或平台。' : '点击“录入答案”，建立第一条内容。' }}</p>
         </div>
@@ -755,50 +777,53 @@ async function exportAnswersToPdf() {
       <form class="answer-editor-dialog" @submit.prevent="saveAnswer" @paste="pasteAnswerImage">
         <div class="answer-editor-heading">
           <div>
+            <span class="answer-editor-eyebrow">答案库</span>
             <h2 id="answer-editor-title">{{ editingAnswerId ? '编辑' : '录入' }} {{ selectedAnswerType }} 答案</h2>
             <p>保存后将显示在当前题型的答案列表中。</p>
           </div>
-          <button type="button" aria-label="关闭" @click="closeAnswerEditor"><X :size="20" /></button>
+          <button type="button" aria-label="关闭" @click="closeAnswerEditor"><X :size="16" /></button>
         </div>
-        <label class="answer-editor-field">
-          <span>答案标题</span>
-          <input ref="answerTitleInput" v-model="answerTitle" type="text" required placeholder="例如：城市交通图表">
-        </label>
-        <div class="answer-editor-ref-grid">
-          <label v-for="ref in answerPlatformRefs" :key="ref.platform" class="answer-editor-field">
-            <span>{{ ref.platform }}题号</span>
-            <input v-model="ref.questionNumber" type="text" :placeholder="ref.platform + '题号'">
+        <div class="answer-editor-body">
+          <label class="answer-editor-field">
+            <span>答案标题</span>
+            <input ref="answerTitleInput" v-model="answerTitle" type="text" required placeholder="例如：城市交通图表">
           </label>
-        </div>
-        <label v-if="selectedAnswerType === 'WE'" class="answer-editor-field">
-          <span>WE 题目</span>
-          <textarea v-model="answerQuestion" required placeholder="输入本篇 WE 的题目"></textarea>
-        </label>
-        <section v-if="selectedAnswerType === 'DI'" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
-          <span id="di-image-label">题目图片（可选）</span>
-          <div class="di-image-input" role="group" aria-labelledby="di-image-label" tabindex="0">
-            <div class="di-image-controls">
-              <p>{{ answerImageBusy ? '正在处理图片…' : '复制图片后，回到这里按 ⌘V 或 Ctrl+V。' }}</p>
-              <div>
-                <button type="button" :disabled="!canSaveDiAnswer()" @click="diImageFile?.click()">{{ answerImageDraft || answerImageVersion ? '替换图片' : '选择图片' }}</button>
-                <input ref="diImageFile" type="file" accept="image/*" aria-label="选择题目图片" hidden @change="pickAnswerImage">
-                <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
-              </div>
-            </div>
-            <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || (answerImageVersion ? pendingImages[answerImageVersion] : undefined)" :version="answerImageVersion" :password="appPassword" />
+          <div class="answer-editor-ref-grid">
+            <label v-for="ref in answerPlatformRefs" :key="ref.platform" class="answer-editor-field">
+              <span>{{ ref.platform }}题号</span>
+              <input v-model="ref.questionNumber" type="text" :placeholder="ref.platform + '题号'">
+            </label>
           </div>
-          <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
-        </section>
-        <label class="answer-editor-field">
-          <span>答案内容</span>
-          <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
-        </label>
-        <p v-if="answerEditorError" class="rts-import-error" role="alert">{{ answerEditorError }}</p>
+          <label v-if="selectedAnswerType === 'WE'" class="answer-editor-field">
+            <span>WE 题目</span>
+            <textarea v-model="answerQuestion" required placeholder="输入本篇 WE 的题目"></textarea>
+          </label>
+          <section v-if="selectedAnswerType === 'DI'" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
+            <span id="di-image-label">题目图片（可选）</span>
+            <div class="di-image-input" role="group" aria-labelledby="di-image-label" tabindex="0">
+              <div class="di-image-controls">
+                <p>{{ answerImageBusy ? '正在处理图片…' : '复制图片后，回到这里按 ⌘V 或 Ctrl+V。' }}</p>
+                <div>
+                  <button type="button" :disabled="!canSaveDiAnswer()" @click="diImageFile?.click()">{{ answerImageDraft || answerImageVersion ? '替换图片' : '选择图片' }}</button>
+                  <input ref="diImageFile" type="file" accept="image/*" aria-label="选择题目图片" hidden @change="pickAnswerImage">
+                  <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
+                </div>
+              </div>
+              <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || (answerImageVersion ? pendingImages[answerImageVersion] : undefined)" :version="answerImageVersion" :password="appPassword" />
+            </div>
+            <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
+          </section>
+          <label class="answer-editor-field">
+            <span>答案内容</span>
+            <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
+          </label>
+          <p v-if="answerEditorError" class="rts-import-error" role="alert">{{ answerEditorError }}</p>
+        </div>
         <div class="answer-editor-footer">
-          <button type="button" :disabled="!answerContent.trim()" @click="optimizeAnswerText"><Sparkles :size="16" />文本优化</button>
+          <button type="button" :disabled="!answerContent.trim()" @click="optimizeAnswerText"><Sparkles :size="15" />文本优化</button>
           <div>
             <button type="button" @click="closeAnswerEditor">取消</button>
-            <button class="answer-primary-button" type="submit" :disabled="answerImageBusy"><Save :size="16" />{{ editingAnswerId ? '更新答案' : '保存答案' }}</button>
+            <button class="answer-primary-button" type="submit" :disabled="answerImageBusy"><Save :size="15" />{{ editingAnswerId ? '更新答案' : '保存答案' }}</button>
           </div>
         </div>
       </form>
@@ -808,34 +833,37 @@ async function exportAnswersToPdf() {
       <form class="answer-editor-dialog" @submit.prevent="saveRtsImport">
         <div class="answer-editor-heading">
           <div>
+            <span class="answer-editor-eyebrow">RTS 批量导入</span>
             <h2 id="rts-import-title">批量导入 RTS 答案</h2>
             <p id="rts-import-format">可直接粘贴以「第 1 题：」或「1.」开头的完整版，系统会提取标题、平台题号和英文答案。简版可用 --- 分隔。</p>
           </div>
-          <button type="button" aria-label="关闭" @click="closeRtsImport"><X :size="20" /></button>
+          <button type="button" aria-label="关闭" @click="closeRtsImport"><X :size="16" /></button>
         </div>
-        <label class="answer-editor-field">
-          <span>粘贴答案</span>
-          <textarea ref="rtsImportInput" v-model="rtsImportText" aria-describedby="rts-import-format" :placeholder="'第 1 题：Don’t Understand the Assignment Either / 我也不明白作业内容\n多墨：11057\n英文答案：\nMaybe we can talk to the tutor together.'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
-        </label>
-        <p v-if="rtsImportError" class="rts-import-error" role="alert">{{ rtsImportError }}</p>
-        <section v-if="rtsImportRows.length" class="rts-import-preview" aria-label="导入预览">
-          <p role="status">共 {{ rtsImportRows.length }} 条，可导入 {{ validRtsImportRows.length }} 条，跳过 {{ rtsImportRows.length - validRtsImportRows.length }} 条。</p>
-          <ol>
-            <li v-for="row in rtsImportRows" :key="row.number">
-              <strong>{{ row.number }}. {{ row.title || '未填写标题' }}</strong>
-              <p v-if="row.platformRefs.length" class="rts-import-refs">{{ row.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join(' · ') }}</p>
-              <p v-if="row.answer" class="rts-import-answer">{{ row.answer }}</p>
-              <ul v-if="row.errors.length" class="rts-import-error">
-                <li v-for="(error, index) in row.errors" :key="index">{{ error }}</li>
-              </ul>
-            </li>
-          </ol>
-        </section>
+        <div class="answer-editor-body">
+          <label class="answer-editor-field">
+            <span>粘贴答案</span>
+            <textarea ref="rtsImportInput" v-model="rtsImportText" aria-describedby="rts-import-format" :placeholder="'第 1 题：Don’t Understand the Assignment Either / 我也不明白作业内容\n多墨：11057\n英文答案：\nMaybe we can talk to the tutor together.'" @input="rtsImportPreviewed = false; rtsImportError = ''"></textarea>
+          </label>
+          <p v-if="rtsImportError" class="rts-import-error" role="alert">{{ rtsImportError }}</p>
+          <section v-if="rtsImportRows.length" class="rts-import-preview" aria-label="导入预览">
+            <p role="status">共 {{ rtsImportRows.length }} 条，可导入 {{ validRtsImportRows.length }} 条，跳过 {{ rtsImportRows.length - validRtsImportRows.length }} 条。</p>
+            <ol>
+              <li v-for="row in rtsImportRows" :key="row.number">
+                <strong>{{ row.number }}. {{ row.title || '未填写标题' }}</strong>
+                <p v-if="row.platformRefs.length" class="rts-import-refs">{{ row.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join(' · ') }}</p>
+                <p v-if="row.answer" class="rts-import-answer">{{ row.answer }}</p>
+                <ul v-if="row.errors.length" class="rts-import-error">
+                  <li v-for="(error, index) in row.errors" :key="index">{{ error }}</li>
+                </ul>
+              </li>
+            </ol>
+          </section>
+        </div>
         <div class="answer-editor-footer">
           <button type="button" :disabled="!rtsImportText.trim()" @click="showRtsImportPreview">预览</button>
           <div>
             <button type="button" @click="closeRtsImport">取消</button>
-            <button class="answer-primary-button" type="submit" :disabled="!validRtsImportRows.length || isCloudLoading"><Save :size="16" />{{ isCloudLoading ? '读取云端中…' : '确认导入' }}</button>
+            <button class="answer-primary-button" type="submit" :disabled="!validRtsImportRows.length || isCloudLoading"><Save :size="15" />{{ isCloudLoading ? '读取云端中…' : '确认导入' }}</button>
           </div>
         </div>
       </form>
