@@ -10301,7 +10301,7 @@ textarea:focus {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
-  align-items: start;
+  align-items: stretch;
   margin-top: 16px;
 }
 
@@ -10311,7 +10311,9 @@ textarea:focus {
 
 .answer-detail-row {
   min-width: 0;
-  display: grid;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
   padding: 16px 18px;
   background: var(--answer-paper);
@@ -10389,7 +10391,9 @@ textarea:focus {
   font-size: 14.5px;
   font-weight: 600;
   line-height: 1.4;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .answer-row-platforms {
@@ -10435,7 +10439,9 @@ textarea:focus {
 
 .answer-detail-row .answer-row-content {
   min-width: 0;
-  display: grid;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
   gap: 9px;
 }
 
@@ -10447,7 +10453,14 @@ textarea:focus {
   border-radius: 8px;
   font-size: 12.5px;
   line-height: 1.6;
-  white-space: pre-wrap;
+}
+
+.answer-detail-row .answer-row-question span {
+  height: 40px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow-wrap: anywhere;
 }
 
@@ -10465,6 +10478,7 @@ textarea:focus {
 }
 
 .answer-row-foot {
+  margin-top: auto;
   justify-content: space-between;
   gap: 10px;
   padding-top: 10px;

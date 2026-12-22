@@ -738,7 +738,7 @@ async function exportAnswersToPdf() {
                 >
                 <span v-else-if="answerManualSortMode" class="answer-drag-handle" draggable="true" aria-label="拖动调整顺序" @dragstart="startAnswerDrag(entry.id, $event)" @dragend="finishAnswerDrag"><GripVertical :size="18" /></span>
                 <span v-else class="answer-row-number">{{ String(index + 1).padStart(2, '0') }}</span>
-                <h3>{{ entry.title }}</h3>
+                <h3 :title="entry.title">{{ entry.title }}</h3>
               </div>
               <div v-if="entry.platformRefs.length" class="answer-row-platforms">
                 <span v-for="ref in entry.platformRefs" :key="ref.platform + '-' + ref.questionNumber" class="answer-row-platform" :class="answerPlatformClass(ref.platform)">{{ ref.platform }} #{{ ref.questionNumber }}</span>
@@ -746,7 +746,7 @@ async function exportAnswersToPdf() {
             </div>
 
             <div class="answer-row-content">
-              <p v-if="entry.question" class="answer-row-question">题目：{{ entry.question }}</p>
+              <p v-if="entry.question" class="answer-row-question" :title="entry.question"><span>题目：{{ entry.question }}</span></p>
               <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :draft="pendingImages[entry.imageVersion]" :password="appPassword" />
               <p class="answer-row-preview">{{ entry.answer }}</p>
             </div>
