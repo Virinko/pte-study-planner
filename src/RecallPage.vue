@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { isCurrentTaskProgressLog, todayIso } from './planner';
 import { ArrowLeft, ArrowRight, Clock, Eye, EyeOff, Search } from '@lucide/vue';
 import FamiliarityPill from './FamiliarityPill.vue';
@@ -84,7 +84,10 @@ const answerViewCount = ref(0);
 const checkCase = ref(true);
 const compareNonTemplate = ref(false);
 const resultMode = ref<'full' | 'slots'>('full');
-const slotWritten = ref('');
+const slotValues = ref<string[]>([]);
+const slotBlankRefs = ref<(HTMLElement | null)[]>([]);
+const slotEditorKey = ref(0);
+const submitButtonRef = ref<HTMLButtonElement | null>(null);
 const checkTimer = ref(true);
 const timerAccumulated = ref(0);
 const timerStartedAt = ref<number | null>(null);
@@ -117,7 +120,6 @@ const entries = computed<RecallEntry[]>(() => {
     }));
   return [...convert(ownAnswers.value, 'own'), ...convert(props.data.answerEntries, 'library')];
 });
-const wordCount = computed(() => (compareNonTemplate.value ? slotWritten.value : written.value).trim().match(/\S+/g)?.length || 0);
 const hasEntryTemplate = (entry: RecallEntry) => Boolean(props.data.recallEntryTemplates?.[entry.key]);
 const activeTemplateSource = computed(() => current.value && hasEntryTemplate(current.value) ? '专属模板' : '通用模板');
 const activeTemplate = computed(() => current.value?.examType === 'WE' || current.value?.examType === 'SST'
@@ -128,8 +130,13 @@ const templatePreview = computed(() => {
     .replace(/\{\{[^{}]*\}\}|【[^【】]*】/g, () => `【${++index}】`);
 });
 const templateMatch = computed(() => extractTemplateSlots(activeTemplate.value, current.value?.answer || ''));
-const slotLines = computed(() => slotWritten.value.replace(/\r\n?/g, '\n').split('\n'));
-const filledSlotCount = computed(() => slotLines.value.slice(0, templateMatch.value.slots.length).filter((line) => line.trim()).length);
+const slotTextAll = computed(() =>
+  templateMatch.value.slots.map((_, index) => slotValues.value[index] || '').join(' '),
+);
+const wordCount = computed(() => (compareNonTemplate.value ? slotTextAll.value : written.value).trim().match(/\S+/g)?.length || 0);
+const filledSlotCount = computed(() =>
+  templateMatch.value.slots.filter((_, index) => Boolean((slotValues.value[index] || '').trim())).length,
+);
 const elapsedMs = computed(() => timerAccumulated.value + (timerStartedAt.value === null ? 0 : Math.max(0, clock.value - timerStartedAt.value)));
 const timerText = computed(() => checkTimer.value ? formatDuration(Math.floor(elapsedMs.value / 1000)) : '已关闭');
 const countByKind = computed(() => ({
@@ -237,6 +244,100 @@ function goTo(next: View) {
   view.value = next;
   resumeTimer();
 }
+function resetSlotInputs() {
+  slotValues.value = [];
+  slotBlankRefs.value = [];
+  slotEditorKey.value += 1;
+}
+function placeCaretAtEnd(el: HTMLElement) {
+  el.focus();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const selection = window.getSelection();
+  if (!selection) return;
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+function focusFirstUnfilledSlot() {
+  const count = templateMatch.value.slots.length;
+  if (!count) return;
+  let target = count - 1;
+  for (let i = 0; i < count; i++) {
+    if (!(slotValues.value[i] || '').trim()) { target = i; break; }
+  }
+  const el = slotBlankRefs.value[target];
+  if (el) placeCaretAtEnd(el);
+}
+function setSlotBlankRef(index: number, el: unknown) {
+  if (el instanceof HTMLElement) {
+    slotBlankRefs.value[index] = el;
+    const saved = slotValues.value[index] || '';
+    if (document.activeElement !== el && el.textContent !== saved) el.textContent = saved;
+  } else {
+    slotBlankRefs.value[index] = null;
+  }
+}
+function syncSlotValue(index: number, el: HTMLElement) {
+  if (!el.textContent && el.innerHTML) el.textContent = '';
+  const raw = el.textContent || '';
+  const cleaned = raw.replace(/\u200B/g, '').replace(/[\r\n]+/g, ' ');
+  if (cleaned !== raw) {
+    el.textContent = cleaned;
+    placeCaretAtEnd(el);
+  }
+  slotValues.value[index] = cleaned;
+  resultReady.value = false;
+}
+function onSlotInput(index: number, event: Event) {
+  const el = event.currentTarget as HTMLElement | null;
+  if (el) syncSlotValue(index, el);
+}
+function onSlotKeydown(index: number, event: KeyboardEvent) {
+  if (event.isComposing) return;
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    return;
+  }
+  if (event.key === 'Tab') {
+    const count = templateMatch.value.slots.length;
+    const nextIndex = event.shiftKey ? index - 1 : index + 1;
+    if (nextIndex >= 0 && nextIndex < count) {
+      event.preventDefault();
+      const target = slotBlankRefs.value[nextIndex];
+      if (target) placeCaretAtEnd(target);
+    } else if (!event.shiftKey && nextIndex === count) {
+      event.preventDefault();
+      submitButtonRef.value?.focus();
+    }
+  }
+}
+function onSlotPaste(index: number, event: ClipboardEvent) {
+  event.preventDefault();
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el) return;
+  const text = (event.clipboardData?.getData('text/plain') || '').replace(/[\r\n]+/g, ' ');
+  const selection = window.getSelection();
+  if (selection && selection.rangeCount > 0 && el.contains(selection.anchorNode)) {
+    const range = selection.getRangeAt(0);
+    range.deleteContents();
+    const node = document.createTextNode(text);
+    range.insertNode(node);
+    range.setStartAfter(node);
+    range.collapse(true);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } else {
+    el.textContent = (el.textContent || '') + text;
+    placeCaretAtEnd(el);
+  }
+  syncSlotValue(index, el);
+}
+function onSlotEditorClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('.recall-inline-blank')) return;
+  focusFirstUnfilledSlot();
+}
 function startPractice(entry: RecallEntry) {
   if (props.reviewTarget && !reviewEntryKeys.value.has(entry.key)) return;
   current.value = entry;
@@ -246,7 +347,7 @@ function startPractice(entry: RecallEntry) {
   answerVisible.value = false;
   answerViewCount.value = 0;
   compareNonTemplate.value = false;
-  slotWritten.value = '';
+  resetSlotInputs();
   resultReady.value = false;
   sessionSaved.value = false;
   durationSeconds.value = 0;
@@ -393,9 +494,14 @@ watch(() => props.data.recallTemplates, (templates) => {
   }
 }, { immediate: true });
 watch(activeTemplate, (value) => {
-  slotWritten.value = '';
+  resetSlotInputs();
   resultReady.value = false;
   if (!value.trim()) compareNonTemplate.value = false;
+});
+watch(compareNonTemplate, async (enabled) => {
+  if (!enabled || view.value !== 'write' || templateMatch.value.error) return;
+  await nextTick();
+  focusFirstUnfilledSlot();
 });
 watch(selectedLinkedKey, (key) => {
   const linkedTaskId = linkOptions.value.find((option) => option.key === key)?.taskId;
@@ -537,11 +643,8 @@ function submitPractice() {
     if (compareNonTemplate.value) {
       const match = templateMatch.value;
       if (match.error) throw new Error(match.error);
-      if (slotLines.value.slice(match.slots.length).some((line) => line.trim())) {
-        throw new Error(`模板只有 ${match.slots.length} 处空位，请删掉多余的输入行。`);
-      }
       const parts = match.slots.map((slot, index) => {
-        const text = (slotLines.value[index] || '').trim();
+        const text = (slotValues.value[index] || '').trim();
         const result = comparePart(slot.reference, text);
         return {
           part: { label: `${index + 1}. ${slot.label}`, referenceSegments: makeSegments(slot.reference, result.left, result.leftMarks), writtenSegments: makeSegments(text, result.right, result.rightMarks, result.missingInsertions) },
@@ -833,7 +936,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
         </div>
         <p v-if="current.question" class="recall-prompt">题目：{{ current.question }}</p>
         <div class="recall-options">
-          <label class="recall-switch" :title="activeTemplate.trim() ? '按模板顺序每行填写一处' : '请先在选择文章时设置模板'">
+          <label class="recall-switch" :title="activeTemplate.trim() ? '在模板空位中直接填写非模板内容' : '请先在选择文章时设置模板'">
             <input v-model="compareNonTemplate" type="checkbox" role="switch" :disabled="!activeTemplate.trim()" @change="resultReady = false"><span class="track"></span>仅对比非模板部分
           </label>
           <label class="recall-switch" title="关闭后忽略大小写，仍检查单词与标点">
@@ -849,21 +952,45 @@ function assignExistingTime(entry: StudyTimeEntry) {
         </div>
         <div v-show="answerVisible" id="recall-answer-preview" class="recall-answer-preview" role="region" aria-label="标准答案"><strong>标准答案</strong><p>{{ current.answer }}</p></div>
         <template v-if="compareNonTemplate">
-          <p class="recall-template-status" :class="{ error: templateMatch.error }" role="status">{{ templateMatch.error || `按模板顺序填写 ${templateMatch.slots.length} 处空位，每行对应一处；跳过中间空位时请保留空行。` }}</p>
+          <p class="recall-template-status" :class="{ error: templateMatch.error }" role="status">{{ templateMatch.error || `已载入${activeTemplateSource}，共 ${templateMatch.slots.length} 处空位；直接点击空白下划线填写，按 Tab 切换到下一处。` }}</p>
           <button v-if="templateMatch.error" class="recall-secondary" type="button" @click="returnToTemplateEditor">返回第二步修改{{ activeTemplateSource }}</button>
           <div v-if="!templateMatch.error" class="recall-slot-editor">
-            <div class="recall-editor-head"><label for="recall-slot-written">按【1】【2】顺序，每行填写一处</label><span>已填 {{ filledSlotCount }} / {{ templateMatch.slots.length }} 处</span></div>
-            <textarea id="recall-slot-written" v-model="slotWritten" aria-describedby="recall-slot-hint" placeholder="第 1 行：填写【1】的内容&#10;第 2 行：填写【2】的内容&#10;依次类推，只写非模板内容" spellcheck="false" @input="resultReady = false"></textarea>
-            <p id="recall-slot-hint">每次换行进入下一处空位；内容较长也请写在同一行。</p>
+            <div class="recall-editor-head">
+              <span class="recall-inline-heading" @click="focusFirstUnfilledSlot">在模板空白下划线处填写非模板内容</span>
+              <span>已填 {{ filledSlotCount }} / {{ templateMatch.slots.length }} 处</span>
+            </div>
+            <div :key="`${current.key}-${slotEditorKey}`" class="recall-inline-editor" role="group" aria-label="模板填空编辑区" aria-describedby="recall-slot-hint" @click="onSlotEditorClick">
+              <template v-for="(literal, index) in templateMatch.literals" :key="index">
+                <span v-if="literal" class="recall-inline-literal">{{ literal }}</span>
+                <span
+                  v-if="index < templateMatch.slots.length"
+                  :ref="(el) => setSlotBlankRef(index, el)"
+                  class="recall-inline-blank"
+                  :class="{ 'is-empty': !(slotValues[index] || '').length }"
+                  contenteditable="true"
+                  spellcheck="false"
+                  role="textbox"
+                  :aria-label="`第 ${index + 1} 处空位`"
+                  @input="onSlotInput(index, $event)"
+                  @keydown="onSlotKeydown(index, $event)"
+                  @paste="onSlotPaste(index, $event)"
+                ></span>
+              </template>
+            </div>
+            <p id="recall-slot-hint">按 <kbd class="recall-kbd">Tab</kbd> 下一空 · <kbd class="recall-kbd">Shift</kbd>+<kbd class="recall-kbd">Tab</kbd> 上一空 · <kbd class="recall-kbd">Enter</kbd> 已屏蔽，长句会自动折行。</p>
           </div>
         </template>
         <template v-else><div class="recall-editor-head"><label for="recall-written">请默写完整答案</label></div><textarea id="recall-written" v-model="written" class="recall-editor" placeholder="从记忆中写出这篇文章；需要提示时可打开上方的查看答案。" spellcheck="false" @input="resultReady = false"></textarea></template>
-        <div class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 重新选题</button><button class="recall-primary" type="button" :disabled="compareNonTemplate && !!templateMatch.error" @click="submitPractice">提交并对比答案 →</button></div>
+        <div class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 重新选题</button><button ref="submitButtonRef" class="recall-primary" type="button" :disabled="compareNonTemplate && !!templateMatch.error" @click="submitPractice">提交并对比答案 →</button></div>
       </div>
       <aside class="recall-card recall-help">
         <h3>专注默写提示</h3>
-        <p>{{ compareNonTemplate ? '每行对应一处空位，跳过时保留空行。只对比空位中的内容。' : '提交后会标出遗漏、错写和多写。每次打开标准答案都会计入查看次数。' }}</p>
-        <div v-if="activeTemplate.trim()" class="recall-template-preview">
+        <p>{{ compareNonTemplate ? '直接在左侧模板的空白下划线处填写，提交时只对比空位中的非模板内容。' : '提交后会标出遗漏、错写和多写。每次打开标准答案都会计入查看次数。' }}</p>
+        <div v-if="compareNonTemplate && !templateMatch.error" class="recall-inline-tips">
+          <strong>快捷操作</strong>
+          <p>模板固定文字已锁定，不会误删；按 Tab 跳至下一空，Shift + Tab 返回上一空；输入较长句子会自动随段落折行。</p>
+        </div>
+        <div v-else-if="activeTemplate.trim()" class="recall-template-preview">
           <strong>当前使用{{ activeTemplateSource }}</strong><p>{{ templatePreview }}</p>
         </div>
         <p v-else>可在「选择文章」中设置通用模板或专属模板。</p>
@@ -1077,7 +1204,21 @@ function assignExistingTime(entry: StudyTimeEntry) {
 .recall-template-setup{display:grid;gap:9px;margin-bottom:18px;padding:16px 18px;border:1px solid #e9e0ee;border-radius:9px;background:#fbf9fc}.recall-template-setup h4{margin:0;color:#514a59;font-size:14px;font-weight:500}.recall-template-setup p{color:var(--muted);font-size:12px;line-height:1.6}.recall-template-setup code{padding:2px 4px;border-radius:4px;background:#f1ecfa;color:#665394;white-space:normal}.recall-template-setup label{color:#514a59;font-size:12px;font-weight:500}.recall-template-setup textarea{width:100%;min-height:100px;padding:11px 12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:13px;line-height:1.6;resize:vertical}.recall-template-save-foot{display:flex;align-items:center;justify-content:space-between;gap:12px}.recall-template-save-foot span{color:#54846c;font-size:12px}.recall-template-save-foot span.pending{color:#9a6c2d}.recall-template-save-foot span.error{color:#b8566d}
 .recall-switch{display:flex;align-items:center;gap:10px;min-height:54px;padding:10px 12px;border:1px solid #e7dfea;border-radius:8px;background:#faf8fc;cursor:pointer}.recall-switch input{position:absolute;width:1px;height:1px;opacity:0}.recall-switch .track{position:relative;flex:0 0 39px;width:39px;height:23px;border-radius:99px;background:#bbc7d8}.recall-switch .track:after{position:absolute;top:3px;left:3px;width:17px;height:17px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(15,35,65,.25);content:'';transition:transform .15s}.recall-switch input:checked + .track{background:#7a77b9}.recall-switch input:checked + .track:after{transform:translateX(16px)}.recall-switch input:focus-visible + .track{outline:2px solid #b99ded;outline-offset:2px}.recall-switch>span:last-child{display:grid;gap:2px}.recall-switch strong{color:#4a4356;font-size:13px}.recall-switch small{color:var(--muted);font-size:11px;font-weight:400}.recall-editor-head{display:flex;justify-content:space-between;gap:12px;margin-bottom:9px;color:#453e50;font-size:13px;font-weight:500}.recall-editor-head span{color:var(--muted)}.recall-editor{display:block;min-height:300px;padding:17px;font-size:15px;line-height:1.8;resize:vertical}.recall-bottom-actions{margin-top:18px}.recall-help{align-self:start;padding:20px;background:#fdfbff}.recall-help h3{font-size:15px}.recall-help p{margin-top:10px;color:var(--muted);font-size:13px;line-height:1.7}.recall-help div{margin-top:17px;padding:12px;border-radius:8px;color:#75649e;background:#f4effa;font-size:12px}
 .recall-answer-preview{max-height:240px;overflow-y:auto;margin-bottom:18px;padding:15px 17px;border:1px solid #dcd1eb;border-radius:8px;background:#f9f6fd}.recall-answer-preview strong{color:#665394;font-size:13px}.recall-answer-preview p{margin-top:9px;white-space:pre-wrap;overflow-wrap:anywhere;color:#453e50;font-size:14px;line-height:1.8}
-.recall-template-status{margin:0 0 17px!important;color:#54846c;font-size:12px;line-height:1.5}.recall-template-status.error{color:#b8566d}.recall-slot-editor textarea{display:block;width:100%;min-height:300px;padding:12px;border:1px solid #ded7e2;border-radius:7px;background:#fff;color:var(--ink);font-size:14px;line-height:1.7;resize:vertical}.recall-slot-editor p{margin-top:8px;color:var(--muted);font-size:12px;line-height:1.5}
+.recall-template-status{margin:0 0 17px!important;color:#54846c;font-size:12px;line-height:1.5}.recall-template-status.error{color:#b8566d}.recall-slot-editor p{margin-top:9px;color:var(--muted);font-size:12px;line-height:1.5}
+.recall-editor-head .recall-inline-heading{color:#453e50;font-weight:500;cursor:pointer}
+.recall-inline-editor{min-height:300px;padding:18px 20px;border:1px solid #ded7e2;border-radius:9px;background:#fff;font-size:15px;line-height:2.25;white-space:pre-wrap;overflow-wrap:anywhere;transition:border-color .15s,box-shadow .15s}
+.recall-inline-editor:focus-within{border-color:#c5bcd9;box-shadow:0 0 0 3px rgba(122,119,185,.1)}
+.recall-inline-literal{color:#646d82;user-select:none;transition:color .15s}
+.recall-inline-editor:focus-within .recall-inline-literal{color:#798296}
+.recall-inline-blank{display:inline;color:var(--ink);font-weight:500;padding:2px 5px;margin:0 2px;border-bottom:1.5px solid #c9c3d4;border-radius:4px 4px 1px 1px;background:#f9f8fb;outline:none;caret-color:#b45309;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background-color .14s,border-color .14s,box-shadow .14s,color .14s;cursor:text}
+.recall-inline-blank.is-empty{padding-left:5px;padding-right:52px;background:#f9f8fb;border-bottom:1.5px solid #c9c3d4}
+.recall-inline-blank.is-empty::after{content:"\200B"}
+.recall-inline-blank:hover{background:#f2f0f6;border-bottom-color:#9e96b2}
+.recall-inline-blank:focus{color:var(--ink);background:#fff3c4;border-bottom:2.5px solid #d97706;border-radius:5px 5px 2px 2px;box-shadow:0 0 0 1.5px rgba(217,119,6,.34),0 2px 6px rgba(217,119,6,.14)}
+.recall-inline-blank:not(.is-empty):not(:focus){background:rgba(30,36,51,.03);border-bottom-color:#d6d2df}
+.recall-kbd{display:inline-block;padding:1px 6px;margin:0 2px;border:1px solid #d9d2e6;border-radius:5px;background:#faf8fc;color:#4f3d96;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:500}
+.recall-inline-tips strong{display:block;color:var(--purple);font-size:12px}
+.recall-inline-tips p{margin-top:6px;color:#614e94;font-size:12px;line-height:1.7}
 .recall-template-preview{margin:0 0 18px;padding:14px 16px;border:1px solid #e9e0ee;border-radius:8px;background:#fbf9fc}.recall-template-preview strong{color:#665394;font-size:12px}.recall-template-preview p{margin-top:7px;white-space:pre-wrap;overflow-wrap:anywhere;color:#514a59;font-size:13px;line-height:1.7}
 .recall-result-head{padding:20px 23px;margin-bottom:15px}.recall-result-head h3{font-size:19px}.recall-result-head p{font-size:12px}
 .recall-counts,.recall-details>div{display:flex;flex-wrap:wrap;gap:7px}.recall-counts span,.recall-details>div span{padding:8px 10px;border-radius:7px;font-size:12px;font-weight:500}
