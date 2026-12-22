@@ -11443,6 +11443,7 @@ dialog.settings-dialog form {
   flex: none;
   display: inline-flex;
   align-items: center;
+  gap: 2px;
   padding: 1px 7px;
   color: #5d6579;
   background: #f5f4f8;
@@ -11452,6 +11453,39 @@ dialog.settings-dialog form {
   font-weight: 500;
   line-height: 16px;
   white-space: nowrap;
+}
+
+.task-identity .schedule-chip.is-weekday {
+  color: #1b6091;
+  background: #f0f8ff;
+  border-color: #b8dbf5;
+}
+
+.task-identity .schedule-chip.is-weekend {
+  color: #b45309;
+  background: #fff7ea;
+  border-color: #f4cf93;
+}
+
+.task-identity .schedule-chip.is-split {
+  gap: 3px;
+  background: #ffffff;
+  border-color: #dcd8e6;
+}
+
+.task-identity .schedule-chip.is-split .schedule-weekday-part {
+  color: #1b6091;
+  font-weight: 600;
+}
+
+.task-identity .schedule-chip.is-split .schedule-split-dot {
+  color: #b7b2c4;
+  font-weight: 400;
+}
+
+.task-identity .schedule-chip.is-split .schedule-weekend-part {
+  color: #b45309;
+  font-weight: 600;
 }
 
 .task-status-badge.is-rest {

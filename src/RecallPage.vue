@@ -13,9 +13,10 @@ type ExamType = string;
 type TemplateType = keyof RecallTemplates;
 type View = 'types' | 'choose' | 'write' | 'result';
 type Mark = '' | 'missing' | 'wrong' | 'extra';
+type SegmentMark = Mark | 'template';
 type Detail = { kind: Exclude<Mark, ''>; text: string };
 type Token = { text: string; index: number };
-type Segment = { text: string; mark: Mark };
+type Segment = { text: string; mark: SegmentMark };
 type MissingInsertion = { text: string; before: string; after: string };
 type ResultPart = { label: string; referenceSegments: Segment[]; writtenSegments: Segment[] };
 type LocalAnswer = Pick<AnswerEntry, 'id' | 'examType' | 'title' | 'answer' | 'createdAt'>;
@@ -643,16 +644,24 @@ function submitPractice() {
     if (compareNonTemplate.value) {
       const match = templateMatch.value;
       if (match.error) throw new Error(match.error);
-      const parts = match.slots.map((slot, index) => {
+      const referenceSegments: Segment[] = [];
+      const writtenSegments: Segment[] = [];
+      const slotDetails: Detail[] = [];
+      match.literals.forEach((literal, index) => {
+        if (literal) {
+          referenceSegments.push({ text: literal, mark: 'template' });
+          writtenSegments.push({ text: literal, mark: 'template' });
+        }
+        const slot = match.slots[index];
+        if (!slot) return;
         const text = (slotValues.value[index] || '').trim();
         const result = comparePart(slot.reference, text);
-        return {
-          part: { label: `${index + 1}. ${slot.label}`, referenceSegments: makeSegments(slot.reference, result.left, result.leftMarks), writtenSegments: makeSegments(text, result.right, result.rightMarks, result.missingInsertions) },
-          details: result.details.map((detail) => ({ ...detail, text: `${slot.label}：${detail.text}` })),
-        };
+        referenceSegments.push(...makeSegments(slot.reference, result.left, result.leftMarks));
+        writtenSegments.push(...makeSegments(text, result.right, result.rightMarks, result.missingInsertions));
+        slotDetails.push(...result.details.map((detail) => ({ ...detail, text: `${slot.label}：${detail.text}` })));
       });
-      resultParts.value = parts.map((item) => item.part);
-      details.value = parts.flatMap((item) => item.details);
+      resultParts.value = [{ label: '', referenceSegments, writtenSegments }];
+      details.value = slotDetails;
       resultMode.value = 'slots';
     } else {
       const result = comparePart(reference, submitted);
@@ -1005,15 +1014,15 @@ function assignExistingTime(entry: StudyTimeEntry) {
         <div class="recall-compare">
           <div class="recall-card recall-compare-panel recall-reference">
             <div class="recall-compare-heading">
-              <h3>{{ resultMode === 'slots' ? '标准内容' : '标准答案' }}</h3>
-              <p>蓝色：正确写法　橙色：漏写内容</p>
+              <h3>标准答案</h3>
+              <p>{{ resultMode === 'slots' ? '浅灰：模板文字　蓝色：正确写法　橙色：漏写内容' : '蓝色：正确写法　橙色：漏写内容' }}</p>
             </div>
             <div class="recall-answer"><span v-for="(segment, index) in part.referenceSegments" :key="index" :class="segment.mark">{{ segment.text }}</span></div>
           </div>
           <div class="recall-card recall-compare-panel recall-submission">
             <div class="recall-compare-heading">
               <h3>我的默写</h3>
-              <p>橙色虚线：漏写补入　红色：写错　紫色：多写</p>
+              <p>{{ resultMode === 'slots' ? '浅灰：模板文字　橙色虚线：漏写补入　红色：写错　紫色：多写' : '橙色虚线：漏写补入　红色：写错　紫色：多写' }}</p>
             </div>
             <div class="recall-answer"><span v-for="(segment, index) in part.writtenSegments" :key="index" :class="segment.mark" :title="segment.mark === 'missing' ? '漏写 · 由标准答案补入' : undefined">{{ segment.text }}</span></div>
           </div>
@@ -1208,9 +1217,8 @@ function assignExistingTime(entry: StudyTimeEntry) {
 .recall-editor-head .recall-inline-heading{color:#453e50;font-weight:500;cursor:pointer}
 .recall-inline-editor{min-height:300px;padding:18px 20px;border:1px solid #ded7e2;border-radius:9px;background:#fff;font-size:15px;line-height:2.25;white-space:pre-wrap;overflow-wrap:anywhere;transition:border-color .15s,box-shadow .15s}
 .recall-inline-editor:focus-within{border-color:#c5bcd9;box-shadow:0 0 0 3px rgba(122,119,185,.1)}
-.recall-inline-literal{color:#646d82;user-select:none;transition:color .15s}
-.recall-inline-editor:focus-within .recall-inline-literal{color:#798296}
-.recall-inline-blank{display:inline;color:var(--ink);font-weight:500;padding:2px 5px;margin:0 2px;border-bottom:1.5px solid #c9c3d4;border-radius:4px 4px 1px 1px;background:#f9f8fb;outline:none;caret-color:#b45309;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background-color .14s,border-color .14s,box-shadow .14s,color .14s;cursor:text}
+.recall-inline-literal{color:var(--ink);font-weight:400;user-select:none}
+.recall-inline-blank{display:inline;color:var(--ink);font-weight:400;padding:2px 5px;margin:0 2px;border-bottom:1.5px solid #c9c3d4;border-radius:4px 4px 1px 1px;background:#f9f8fb;outline:none;caret-color:#b45309;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background-color .14s,border-color .14s,box-shadow .14s;cursor:text}
 .recall-inline-blank.is-empty{padding-left:5px;padding-right:52px;background:#f9f8fb;border-bottom:1.5px solid #c9c3d4}
 .recall-inline-blank.is-empty::after{content:"\200B"}
 .recall-inline-blank:hover{background:#f2f0f6;border-bottom-color:#9e96b2}
@@ -1229,6 +1237,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
 .recall-compare-heading h3{font-size:16px}
 .recall-compare-heading p{margin-top:5px;color:var(--muted);font-size:12px}
 .recall-answer{min-height:85px;padding:14px 22px 22px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px;line-height:2}
+.recall-answer .template{color:#8c94a6}
 .recall-reference .recall-answer .wrong{color:#285694;background:#e9f2ff}
 .recall-submission .recall-answer .wrong{text-decoration:underline wavy;text-underline-offset:3px}
 .recall-submission .recall-answer .missing{text-decoration:underline dashed;text-underline-offset:3px}

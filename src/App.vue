@@ -553,6 +553,8 @@ const todayTaskRows = computed(() => todayTasks.value.map((task, index) => {
     roundCompleted: taskRoundCompleted(task),
     scheduleScope,
     scheduleChipLabel,
+    scheduleWeekdayAmount: plannedAmounts.weekday,
+    scheduleWeekendAmount: plannedAmounts.weekend,
     isRestingToday,
     todayCompleted,
     dailyTarget,
@@ -3820,7 +3822,14 @@ const settingsCallbacks = {
                   <div>
                     <b :style="{ color: '#ffffff', background: task.accent }">{{ task.initials }}</b>
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
-                    <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">{{ task.scheduleChipLabel }}</span>
+                    <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">
+                      <template v-if="task.scheduleScope === 'split'">
+                        <span class="schedule-weekday-part">工{{ task.scheduleWeekdayAmount }}</span>
+                        <span class="schedule-split-dot" aria-hidden="true">·</span>
+                        <span class="schedule-weekend-part">末{{ task.scheduleWeekendAmount }}</span>
+                      </template>
+                      <template v-else>{{ task.scheduleChipLabel }}</template>
+                    </span>
                   </div>
                   <small>
                     <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
@@ -4027,7 +4036,14 @@ const settingsCallbacks = {
                   <div>
                     <b :style="{ color: '#ffffff', background: task.accent }">{{ task.initials }}</b>
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
-                    <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">{{ task.scheduleChipLabel }}</span>
+                    <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">
+                      <template v-if="task.scheduleScope === 'split'">
+                        <span class="schedule-weekday-part">工{{ task.scheduleWeekdayAmount }}</span>
+                        <span class="schedule-split-dot" aria-hidden="true">·</span>
+                        <span class="schedule-weekend-part">末{{ task.scheduleWeekendAmount }}</span>
+                      </template>
+                      <template v-else>{{ task.scheduleChipLabel }}</template>
+                    </span>
                   </div>
                   <small>
                     <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
