@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { CalendarDays, Check, ChevronDown, ClipboardList, Ellipsis, Flag, Pause, RotateCcw, Trash2 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
-import { examTypeOptions, frequencyTypes, normalizeSubItem, normalizeTask, practicePlatforms, taskInitials, taskPriorityOptions } from './normalize';
-import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, pct, taskCompletionForecast, taskCurrentRound, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskTotalTarget } from './planner';
+import { examTypeOptions, frequencyTypes, normalizeSubItem, normalizeTask, practicePlatforms, speakingExamTypes, taskInitials, taskPriorityOptions } from './normalize';
+import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, isTaskManualDailyAmount, pct, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskScheduleForecast, taskScheduleScope, taskTotalTarget } from './planner';
 import type { FrequencyType, Phase, PhaseSchedule, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
 
 type TodayTargetDiffRow = { task: Task; current: number; latest: number };
@@ -137,7 +137,7 @@ const planElapsedDays = computed(() => Math.max(0, planTotalDays.value - planRem
 const planTimePercent = computed(() => pct(planElapsedDays.value, planTotalDays.value));
 
 const todayTargetDiffRows = computed<TodayTargetDiffRow[]>(() => props.todayTasks
-  .filter((task) => task.manualDailyAmount === undefined)
+  .filter((task) => !isTaskManualDailyAmount(task))
   .map((task) => ({
     task,
     current: props.todayFrozenTargetByTask[task.id] ?? 0,
@@ -173,8 +173,72 @@ const taskGroups = computed(() => props.phaseProgress.map((phase) => ({
   tasks: props.activePlanTasks.filter((task) => task.phaseId === phase.id && (!props.isTaskCompletedOverall(task) || task.completionArchived === false)),
 })));
 const savedDailyAmountForecasts = computed(() => Object.fromEntries(taskGroups.value.flatMap((group) => group.tasks
-  .filter((task) => task.manualDailyAmount !== undefined)
-  .map((task) => [task.id, taskCompletionForecast(task, group.phase, task.manualDailyAmount!, props.currentDate, props.manualTaskCompletedToday(task))]))));
+  .filter((task) => isTaskManualDailyAmount(task) || taskScheduleScope(task) !== 'all')
+  .map((task) => {
+    const amounts = taskPlannedAmounts(task, group.phase, props.currentDate, props.data.settings.dayTypeOverrides);
+    return [task.id, taskScheduleForecast(task, group.phase, amounts, props.currentDate, props.manualTaskCompletedToday(task), props.data.settings.dayTypeOverrides)];
+  }))));
+
+function computePhaseWorkload(group: { phase: PhaseSchedule; tasks: Task[] }) {
+  const weekday = { tasks: 0, nonSpeaking: 0, speaking: 0 };
+  const weekend = { tasks: 0, nonSpeaking: 0, speaking: 0 };
+  for (const task of group.tasks) {
+    if (props.isTaskCompletedOverall(task)) continue;
+    const amounts = taskPlannedAmounts(task, group.phase, props.currentDate, props.data.settings.dayTypeOverrides);
+    const isSpeaking = speakingExamTypes.has(taskInitials(task.name));
+    if (amounts.weekday > 0) {
+      weekday.tasks += 1;
+      if (isSpeaking) weekday.speaking += amounts.weekday;
+      else weekday.nonSpeaking += amounts.weekday;
+    }
+    if (amounts.weekend > 0) {
+      weekend.tasks += 1;
+      if (isSpeaking) weekend.speaking += amounts.weekend;
+      else weekend.nonSpeaking += amounts.weekend;
+    }
+  }
+  const weekdayTotal = weekday.nonSpeaking + weekday.speaking;
+  const weekendTotal = weekend.nonSpeaking + weekend.speaking;
+  return {
+    weekday: {
+      ...weekday,
+      total: weekdayTotal,
+      nonSpeakingPercent: weekdayTotal ? pct(weekday.nonSpeaking, weekdayTotal) : 0,
+      speakingPercent: weekdayTotal ? 100 - pct(weekday.nonSpeaking, weekdayTotal) : 0,
+    },
+    weekend: {
+      ...weekend,
+      total: weekendTotal,
+      nonSpeakingPercent: weekendTotal ? pct(weekend.nonSpeaking, weekendTotal) : 0,
+      speakingPercent: weekendTotal ? 100 - pct(weekend.nonSpeaking, weekendTotal) : 0,
+    },
+    weeklyTotal: weekdayTotal * 5 + weekendTotal * 2,
+  };
+}
+
+const workloadSummaryByPhase = computed(() => Object.fromEntries(taskGroups.value.map((group) => [group.phase.id, computePhaseWorkload(group)])));
+
+function dailyAmountButtonLabel(task: Task, phase: PhaseSchedule) {
+  const unit = task.trackingMode === 'itemized' ? '篇' : '题';
+  const scope = taskScheduleScope(task);
+  const amounts = taskPlannedAmounts(task, phase, props.currentDate, props.data.settings.dayTypeOverrides);
+  const mode = isTaskManualDailyAmount(task) ? '手动' : '自动';
+  if (scope === 'split') return `工${amounts.weekday} / 末${amounts.weekend}${unit}`;
+  if (scope === 'weekday') return `${mode} · 工${amounts.weekday}${unit}`;
+  if (scope === 'weekend') return `${mode} · 末${amounts.weekend}${unit}`;
+  return `${mode} · ${amounts.weekday}${unit}`;
+}
+
+function dailyAmountButtonTitle(task: Task, phase: PhaseSchedule) {
+  const unit = task.trackingMode === 'itemized' ? '篇' : '题';
+  const scope = taskScheduleScope(task);
+  const amounts = taskPlannedAmounts(task, phase, props.currentDate, props.data.settings.dayTypeOverrides);
+  const mode = isTaskManualDailyAmount(task) ? '手动设置' : '自动均摊';
+  if (scope === 'split') return `工作日/周末分设 · 工作日 ${amounts.weekday}${unit}，周末 ${amounts.weekend}${unit}`;
+  if (scope === 'weekday') return `仅工作日（${mode}）· 工作日 ${amounts.weekday}${unit}，周末休息`;
+  if (scope === 'weekend') return `仅周末（${mode}）· 周末 ${amounts.weekend}${unit}，工作日休息`;
+  return `全周均等（${mode}）· 每天 ${amounts.weekday}${unit}`;
+}
 
 const completedSettingsTasks = computed(() => props.activePlanTasks
   .filter((task) => props.isTaskCompletedOverall(task) && task.completionArchived !== false)
@@ -702,6 +766,47 @@ function taskLastStudyDate(task: Task) {
           </div>
           <button type="button" @click="refreshTodayTargets()">刷新今日目标</button>
         </div>
+        <div v-if="group.tasks.length && workloadSummaryByPhase[group.phase.id]" class="schedule-load-overview">
+          <div class="schedule-load-head">
+            <div>
+              <strong>工作日 vs 周末 · 每日负荷概览</strong>
+              <span>实时汇总进行中题型，方便核对工作日是否过满、周末口语配比是否足够</span>
+            </div>
+            <span class="schedule-load-weekly">每周合计 {{ workloadSummaryByPhase[group.phase.id].weeklyTotal }} 题/篇</span>
+          </div>
+          <div class="schedule-load-grid">
+            <article class="schedule-load-card">
+              <div class="schedule-load-top">
+                <span class="schedule-scope-chip is-weekday">工作日（周一～周五）</span>
+                <small>{{ workloadSummaryByPhase[group.phase.id].weekday.tasks }} 项任务</small>
+                <strong>每日 {{ workloadSummaryByPhase[group.phase.id].weekday.total }} <small>题/篇</small></strong>
+              </div>
+              <div class="schedule-load-bar" aria-hidden="true">
+                <i class="is-other" :style="{ width: `${workloadSummaryByPhase[group.phase.id].weekday.nonSpeakingPercent}%` }" />
+                <i class="is-speaking" :style="{ width: `${workloadSummaryByPhase[group.phase.id].weekday.speakingPercent}%` }" />
+              </div>
+              <div class="schedule-load-legend">
+                <span><i class="is-other" />非口语 {{ workloadSummaryByPhase[group.phase.id].weekday.nonSpeaking }}（{{ workloadSummaryByPhase[group.phase.id].weekday.nonSpeakingPercent }}%）</span>
+                <span><i class="is-speaking" />口语 {{ workloadSummaryByPhase[group.phase.id].weekday.speaking }}（{{ workloadSummaryByPhase[group.phase.id].weekday.speakingPercent }}%）</span>
+              </div>
+            </article>
+            <article class="schedule-load-card">
+              <div class="schedule-load-top">
+                <span class="schedule-scope-chip is-weekend">周末（周六～周日）</span>
+                <small>{{ workloadSummaryByPhase[group.phase.id].weekend.tasks }} 项任务</small>
+                <strong>每日 {{ workloadSummaryByPhase[group.phase.id].weekend.total }} <small>题/篇</small></strong>
+              </div>
+              <div class="schedule-load-bar" aria-hidden="true">
+                <i class="is-other" :style="{ width: `${workloadSummaryByPhase[group.phase.id].weekend.nonSpeakingPercent}%` }" />
+                <i class="is-speaking" :style="{ width: `${workloadSummaryByPhase[group.phase.id].weekend.speakingPercent}%` }" />
+              </div>
+              <div class="schedule-load-legend">
+                <span><i class="is-other" />非口语 {{ workloadSummaryByPhase[group.phase.id].weekend.nonSpeaking }}（{{ workloadSummaryByPhase[group.phase.id].weekend.nonSpeakingPercent }}%）</span>
+                <span><i class="is-speaking" />口语 {{ workloadSummaryByPhase[group.phase.id].weekend.speaking }}（{{ workloadSummaryByPhase[group.phase.id].weekend.speakingPercent }}%）</span>
+              </div>
+            </article>
+          </div>
+        </div>
         <div class="task-table settings-task-table">
           <div class="task-table-head">
             <span>任务</span><span>平台</span><span>频率</span><span>记录</span><span>任务日期</span><span>复习</span><span>题库量</span><span>重复</span><span>轮刷</span><span>完成</span><span>每日题量</span><span>操作</span>
@@ -806,13 +911,19 @@ function taskLastStudyDate(task: Task) {
             <div class="daily-amount-cell table-field" data-label="每日题量">
               <button
                 class="daily-amount-button"
-                :class="{ 'is-manual': task.manualDailyAmount !== undefined }"
+                :class="{
+                  'is-manual': isTaskManualDailyAmount(task),
+                  'is-weekday': taskScheduleScope(task) === 'weekday',
+                  'is-weekend': taskScheduleScope(task) === 'weekend',
+                  'is-split': taskScheduleScope(task) === 'split',
+                }"
                 type="button"
-                :aria-label="`设置${taskDisplayName(task)}的每日题量`"
+                :title="dailyAmountButtonTitle(task, group.phase)"
+                :aria-label="`设置${taskDisplayName(task)}的每日题量与排期`"
                 aria-haspopup="dialog"
                 @click="openDailyAmountDialog(task)"
               >
-                {{ task.manualDailyAmount === undefined ? '自动' : '手动' }} · {{ task.manualDailyAmount ?? plannedDailyTarget(task, group.phase) }}{{ task.trackingMode === 'itemized' ? '篇' : '题' }}
+                {{ dailyAmountButtonLabel(task, group.phase) }}
               </button>
               <small v-if="savedDailyAmountForecasts[task.id]" class="task-forecast">
                 <time

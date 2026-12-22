@@ -11,14 +11,14 @@ import AnswersPage from './AnswersPage.vue';
 import {
   entriesToTimeLogs, examTypeFromName, frequencyTypes,
   inferStartAt, isFamiliarity, normalizeData, normalizeStudyTimeEntries,
-  normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, taskInitials,
+  normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, speakingExamTypes, taskInitials,
   taskPriorityOptions, timerTypeLabels,
 } from './normalize';
 import { createOutbox } from './outbox';
 import { describe, captureEdit, project, sameDiAnswerContent, timerScope, uploadBody, type Operation, type Pending } from './syncQueue';
 import { manualStep, roundLogMetadata, taskWithProgressDelta, type ManualStep } from './manualProgress';
-import { resizePasses, buildSchedule, currentPhase, isCurrentTaskProgressLog, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCompletionForecast, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskSuggestion, taskTotalTarget, todayIso } from './planner';
-import type { AnswerEntry, DailyLogEntry, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundHistoryEntry, TaskRoundStage, TimeLogType } from './types';
+import { resizePasses, buildSchedule, countScheduledDays, currentPhase, effectiveDayType, isCurrentTaskProgressLog, isTaskManualDailyAmount, naturalDayType, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskScheduleForecast, taskScheduleScope, taskSuggestion, taskTargetForDate, taskTotalTarget, todayIso, weekdayLabel } from './planner';
+import type { AnswerEntry, DailyLogEntry, DayScheduleType, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogType } from './types';
 
 const KEY = 'pte_progress_backup';
 const LEGACY_KEY = 'pte-study-planner-data';
@@ -31,7 +31,6 @@ const UNSAVED_DRAFT_MUTATION_KEY = 'pte-unsaved-progress-mutation-id';
 const IS_LOCAL_DEV = import.meta.env.DEV;
 const taskPriorityByName = new Map(taskPriorityOptions.map((item) => [item.name, item]));
 const taskPriorityRankByName = new Map(taskPriorityOptions.map((item, index) => [item.name, index]));
-const speakingExamTypes = new Set(['RA', 'RS', 'DI', 'RL', 'ASQ', 'SGD', 'RTS']);
 const subItemStatusOptions: { value: SubItemStatus; label: string }[] = [
   { value: 'not_started', label: '未开始' },
   { value: 'doing', label: '进行中' },
@@ -259,8 +258,11 @@ const importTaskId = ref('');
 const importText = ref('');
 const dailyAmountDialog = ref<HTMLDialogElement | null>(null);
 const dailyAmountTaskId = ref('');
+const dailyAmountScope = ref<TaskScheduleScope>('all');
 const dailyAmountMode = ref<'auto' | 'manual'>('auto');
 const dailyAmountInput = ref<number | string>('');
+const dailyWeekdayInput = ref<number | string>('');
+const dailyWeekendInput = ref<number | string>('');
 const dailyAmountError = ref('');
 const correctionTaskId = ref('');
 const correctionAmountInput = ref('');
@@ -348,6 +350,10 @@ const pomodoroProgressInput = ref('');
 const pomodoroProgressError = ref('');
 const nowMs = ref(Date.now());
 const currentDate = computed(() => { nowMs.value; return todayIso(); });
+const todayWeekdayLabel = computed(() => weekdayLabel(currentDate.value));
+const naturalTodayDayType = computed(() => naturalDayType(currentDate.value));
+const effectiveTodayDayType = computed(() => effectiveDayType(currentDate.value, data.value.settings.dayTypeOverrides));
+const hasTodayDayTypeOverride = computed(() => effectiveTodayDayType.value !== naturalTodayDayType.value);
 watch(tab, (value) => {
   if (value !== 'recall') recallReviewTarget.value = null;
 });
@@ -498,24 +504,37 @@ const todayTargetSnapshotKeys = computed(() => JSON.stringify([
   ...Object.keys(data.value.dailyTargets?.[currentDate.value] || {}),
 ]));
 const todayTaskRows = computed(() => todayTasks.value.map((task, index) => {
+  const taskPhase = schedule.value.find((item) => item.id === task.phaseId);
   const todayCompleted = currentTaskCompletedToday(task);
   const dailyTarget = currentTaskDailyTarget(task);
   const todayCompletionUndoAmount = todayTargetCompletionUndoAmount(task);
   const remainingToday = Math.max(0, dailyTarget - todayCompleted);
   const progressCompleted = taskProgressCompleted(task);
   const completedOverall = isTaskCompletedOverall(task);
-  const doneToday = dailyTarget > 0 ? todayCompleted >= dailyTarget : completedOverall;
+  const scheduleScope = taskScheduleScope(task);
+  const plannedAmounts = taskPlannedAmounts(task, taskPhase, currentDate.value, data.value.settings.dayTypeOverrides);
+  const isRestingToday = !completedOverall && taskRemaining(task) > 0 && dailyTarget === 0 && scheduleScope !== 'all';
+  const scheduleChipLabel = scheduleScope === 'weekday'
+    ? '仅工作日'
+    : scheduleScope === 'weekend'
+      ? '仅周末'
+      : scheduleScope === 'split'
+        ? `工${plannedAmounts.weekday}·末${plannedAmounts.weekend}`
+        : '';
+  const doneToday = isRestingToday ? false : (dailyTarget > 0 ? todayCompleted >= dailyTarget : completedOverall);
   const todayPercent = pct(todayCompleted, dailyTarget);
   const overdue = taskIsOverdue(task);
   const todayStatus = completedOverall
     ? task.roundModeEnabled ? '已清零' : '已完成'
-    : overdue
-      ? '已超时'
-      : todayCompleted > dailyTarget
-        ? '超额完成'
-        : doneToday
-          ? '已完成'
-          : '待完成';
+    : isRestingToday
+      ? todayCompleted > 0 ? '提前加练' : '今日休息'
+      : overdue
+        ? '已超时'
+        : todayCompleted > dailyTarget
+          ? '超额完成'
+          : doneToday
+            ? '已完成'
+            : '待完成';
   return {
     ...task,
     accent: taskAccentByName(task.name, index),
@@ -532,17 +551,22 @@ const todayTaskRows = computed(() => todayTasks.value.map((task, index) => {
     remaining: taskRemaining(task),
     currentRound: taskCurrentRound(task),
     roundCompleted: taskRoundCompleted(task),
+    scheduleScope,
+    scheduleChipLabel,
+    isRestingToday,
     todayCompleted,
     dailyTarget,
     todayPercent,
     todayStatus,
     todayStatusClass: todayStatus === '已超时'
       ? 'status-overdue'
-      : todayStatus === '超额完成'
+      : todayStatus === '超额完成' || todayStatus === '提前加练'
         ? 'status-extra'
-        : todayStatus === '已完成' || todayStatus === '已清零'
-          ? 'status-ok'
-          : 'status-warn',
+        : todayStatus === '今日休息'
+          ? 'status-rest'
+          : todayStatus === '已完成' || todayStatus === '已清零'
+            ? 'status-ok'
+            : 'status-warn',
     remainingToday,
     doneToday,
     todayCompletionUndoAmount,
@@ -556,18 +580,21 @@ const todayTaskRows = computed(() => todayTasks.value.map((task, index) => {
 const completedOverallTaskRows = computed(() => todayTaskRows.value.filter((task) =>
   isTaskCompletedOverall(task) && !task.canUndoTodayCompletion && !isItemizedExpanded(task.id)));
 const activeTodayTaskRows = computed(() => todayTaskRows.value.filter((task) => !isTaskCompletedOverall(task) || task.canUndoTodayCompletion));
+const scheduledTodayTaskRows = computed(() => activeTodayTaskRows.value.filter((task) => !task.isRestingToday));
 const visibleTodayCards = computed(() => {
   const archived = new Set(completedOverallTaskRows.value);
   return todayTaskRows.value.filter(task => !archived.has(task));
 });
+const scheduledVisibleTodayCards = computed(() => visibleTodayCards.value.filter((task) => !task.isRestingToday));
+const restingTodayCards = computed(() => visibleTodayCards.value.filter((task) => task.isRestingToday));
 
 function isSunk(task: { id: string; doneToday: boolean }) {
   return pinnedExpandedSinkState.value[task.id] ?? task.doneToday;
 }
 
 const todayTaskGroups = computed(() => [
-  { key: 'other', title: '非口语题型', rows: visibleTodayCards.value.filter((task) => !speakingExamTypes.has(task.initials)) },
-  { key: 'speaking', title: '口语题型', rows: visibleTodayCards.value.filter((task) => speakingExamTypes.has(task.initials)) },
+  { key: 'other', title: '非口语题型', rows: scheduledVisibleTodayCards.value.filter((task) => !speakingExamTypes.has(task.initials)) },
+  { key: 'speaking', title: '口语题型', rows: scheduledVisibleTodayCards.value.filter((task) => speakingExamTypes.has(task.initials)) },
 ].map((group) => ({
   ...group,
   rows: [...group.rows.filter(task => !isSunk(task)), ...group.rows.filter(isSunk)],
@@ -576,8 +603,8 @@ const todayTaskGroups = computed(() => [
   completedTasks: group.rows.filter((task) => task.doneToday).length,
 })));
 const todayPomodoroTasks = computed(() => activeTodayTaskRows.value.filter((task) => task.target > 0));
-const activeTodayLogTotal = computed(() => activeTodayTaskRows.value.reduce((sum, task) => sum + Math.max(0, task.todayCompleted), 0));
-const todayTarget = computed(() => activeTodayTaskRows.value.reduce((sum, task) => sum + task.dailyTarget, 0));
+const activeTodayLogTotal = computed(() => scheduledTodayTaskRows.value.reduce((sum, task) => sum + Math.max(0, task.todayCompleted), 0));
+const todayTarget = computed(() => scheduledTodayTaskRows.value.reduce((sum, task) => sum + task.dailyTarget, 0));
 const todayPercent = computed(() => pct(activeTodayLogTotal.value, todayTarget.value));
 const todayTaskRemaining = computed(() => Math.max(0, todayTarget.value - activeTodayLogTotal.value));
 const completedTodayTaskRows = computed(() => todayTaskRows.value.filter((task) => task.doneToday));
@@ -669,12 +696,73 @@ const featuredMockExam = computed(() => {
 const dailyAmountTask = computed(() => data.value.tasks.find((task) => task.id === dailyAmountTaskId.value && task.planStatus === 'active'));
 const dailyAmountPhase = computed(() => schedule.value.find((item) => item.id === dailyAmountTask.value?.phaseId));
 const parsedDailyAmount = computed(() => parseDailyAmount(dailyAmountInput.value));
+const parsedDailyWeekday = computed(() => parseDailyAmount(dailyWeekdayInput.value));
+const parsedDailyWeekend = computed(() => parseDailyAmount(dailyWeekendInput.value));
+const dailyAmountFormValid = computed(() => {
+  if (dailyAmountScope.value === 'split') {
+    return parsedDailyWeekday.value !== undefined && parsedDailyWeekend.value !== undefined;
+  }
+  return dailyAmountMode.value === 'auto' || parsedDailyAmount.value !== undefined;
+});
+const dailyAmountPreviewAmounts = computed(() => {
+  const task = dailyAmountTask.value;
+  const targetPhase = dailyAmountPhase.value;
+  if (!task || !targetPhase) return;
+  const scope = dailyAmountScope.value;
+  if (scope === 'split') {
+    if (parsedDailyWeekday.value === undefined || parsedDailyWeekend.value === undefined) return;
+    return { weekday: parsedDailyWeekday.value, weekend: parsedDailyWeekend.value };
+  }
+  if (dailyAmountMode.value === 'manual') {
+    const amount = parsedDailyAmount.value;
+    if (amount === undefined) return;
+    if (scope === 'weekday') return { weekday: amount, weekend: 0 };
+    if (scope === 'weekend') return { weekday: 0, weekend: amount };
+    return { weekday: amount, weekend: amount };
+  }
+  const previewTask: Task = {
+    ...task,
+    scheduleScope: scope === 'all' ? undefined : scope,
+    manualDailyAmount: undefined,
+    manualWeekdayAmount: undefined,
+    manualWeekendAmount: undefined,
+  };
+  return taskPlannedAmounts(previewTask, targetPhase, currentDate.value, data.value.settings.dayTypeOverrides);
+});
 const dailyAmountPreview = computed(() => {
   const task = dailyAmountTask.value;
   const targetPhase = dailyAmountPhase.value;
-  const amount = parsedDailyAmount.value;
-  if (!task || !targetPhase || amount === undefined || dailyAmountMode.value !== 'manual') return;
-  return taskCompletionForecast(task, targetPhase, amount, currentDate.value, manualTaskCompletedToday(task));
+  const amounts = dailyAmountPreviewAmounts.value;
+  if (!task || !targetPhase || !amounts) return;
+  return taskScheduleForecast(task, targetPhase, amounts, currentDate.value, manualTaskCompletedToday(task), data.value.settings.dayTypeOverrides);
+});
+const dailyAmountRemainingScheduledDays = computed(() => {
+  const task = dailyAmountTask.value;
+  const targetPhase = dailyAmountPhase.value;
+  if (!task || !targetPhase) return 0;
+  const startDate = task.startDate || targetPhase.startDate;
+  const endDate = task.roundModeEnabled
+    ? taskRoundDeadlines(task, targetPhase).find((entry) => entry.current)?.date || (task.endDate || targetPhase.endDate)
+    : (task.endDate || targetPhase.endDate);
+  const effectiveStart = currentDate.value < startDate ? startDate : currentDate.value;
+  const effectiveEnd = endDate < effectiveStart ? effectiveStart : endDate;
+  return countScheduledDays(effectiveStart, effectiveEnd, dailyAmountScope.value, data.value.settings.dayTypeOverrides);
+});
+const dailyAmountWeekBars = computed(() => {
+  const amounts = dailyAmountPreviewAmounts.value;
+  const weekday = amounts?.weekday ?? 0;
+  const weekend = amounts?.weekend ?? 0;
+  const max = Math.max(1, weekday, weekend);
+  return (['一', '二', '三', '四', '五', '六', '日'] as const).map((label, index) => {
+    const isWeekend = index >= 5;
+    const amount = isWeekend ? weekend : weekday;
+    return {
+      label,
+      isWeekend,
+      amount,
+      heightPercent: amount > 0 ? Math.max(18, Math.round((amount / max) * 100)) : 0,
+    };
+  });
 });
 const correctionTask = computed(() => data.value.tasks.find((task) => task.id === correctionTaskId.value));
 const roundSetupTask = computed(() => data.value.tasks.find((task) => task.id === roundSetupTaskId.value));
@@ -3224,11 +3312,11 @@ function applyImportSubItems() {
   closeImportModal();
 }
 
-function buildTodayTargetSnapshot() {
+function buildTodayTargetSnapshot(overrides = data.value.settings.dayTypeOverrides) {
+  const date = currentDate.value;
   return todayTasks.value.reduce<Record<string, number>>((acc, task) => {
-    acc[task.id] = task.manualDailyAmount === undefined
-      ? plannedDailyTarget(task, schedule.value.find((item) => item.id === task.phaseId))
-      : manualTaskDailyTarget(task, task.manualDailyAmount, manualTaskCompletedToday(task));
+    const targetPhase = schedule.value.find((item) => item.id === task.phaseId);
+    acc[task.id] = taskTargetForDate(task, targetPhase, date, manualTaskCompletedToday(task), overrides);
     return acc;
   }, {});
 }
@@ -3282,7 +3370,7 @@ function plannedDailyTarget(task: Task, targetPhase?: PhaseSchedule) {
   if (!targetPhase) return 0;
   const taskStart = task.startDate || targetPhase.startDate;
   const startDate = todayIso() > taskStart ? todayIso() : taskStart;
-  return taskSuggestion(task, targetPhase, startDate);
+  return taskSuggestion(task, targetPhase, startDate, data.value.settings.dayTypeOverrides);
 }
 
 function manualTaskCompletedToday(task: Task) {
@@ -3297,18 +3385,72 @@ function manualTaskCompletedToday(task: Task) {
 }
 
 function currentTaskCompletedToday(task: Task) {
-  return task.manualDailyAmount === undefined ? todayLogByTask.value[task.id] || 0 : manualTaskCompletedToday(task);
+  return isTaskManualDailyAmount(task) ? manualTaskCompletedToday(task) : todayLogByTask.value[task.id] || 0;
 }
 
 function currentTaskDailyTarget(task: Task) {
-  if (task.manualDailyAmount !== undefined) return manualTaskDailyTarget(task, task.manualDailyAmount, manualTaskCompletedToday(task));
+  const targetPhase = schedule.value.find((item) => item.id === task.phaseId);
+  if (isTaskManualDailyAmount(task)) {
+    return taskTargetForDate(task, targetPhase, currentDate.value, manualTaskCompletedToday(task), data.value.settings.dayTypeOverrides);
+  }
+  const scope = taskScheduleScope(task);
+  if ((scope === 'weekday' || scope === 'weekend') && effectiveTodayDayType.value !== scope) {
+    return 0;
+  }
   return todayFrozenTargetByTask.value[task.id] ?? todayDynamicTargetByTask.value[task.id] ?? 0;
 }
 
+function toggleTodayDayTypeOverride() {
+  const date = currentDate.value;
+  if (!IS_LOCAL_DEV && cloudLoadedDate !== date) {
+    void loadCloudProgress();
+    return;
+  }
+  const nextOverrides: Record<string, DayScheduleType> = { ...(data.value.settings.dayTypeOverrides || {}) };
+  if (hasTodayDayTypeOverride.value) {
+    delete nextOverrides[date];
+  } else {
+    nextOverrides[date] = naturalTodayDayType.value === 'weekend' ? 'weekday' : 'weekend';
+  }
+  const normalizedOverrides = Object.keys(nextOverrides).length ? nextOverrides : undefined;
+  const nextSettings = {
+    ...data.value.settings,
+    ...(normalizedOverrides ? { dayTypeOverrides: normalizedOverrides } : { dayTypeOverrides: undefined }),
+  };
+  if (!normalizedOverrides) delete nextSettings.dayTypeOverrides;
+  const nextTargets = buildTodayTargetSnapshot(normalizedOverrides);
+  saveLocal({
+    ...data.value,
+    settings: nextSettings,
+    dailyTargets: {
+      ...(data.value.dailyTargets || {}),
+      [date]: nextTargets,
+    },
+  });
+}
+
+function selectDailyAmountScope(scope: TaskScheduleScope) {
+  if (dailyAmountTask.value?.roundModeEnabled && scope === 'weekend') return;
+  dailyAmountScope.value = scope;
+  if (scope === 'split') {
+    dailyAmountMode.value = 'manual';
+    if (dailyWeekdayInput.value === '' && parsedDailyAmount.value !== undefined) {
+      dailyWeekdayInput.value = parsedDailyAmount.value;
+    }
+    if (dailyWeekendInput.value === '' && parsedDailyAmount.value !== undefined) {
+      dailyWeekendInput.value = parsedDailyAmount.value;
+    }
+  }
+}
+
 function openDailyAmountDialog(task: Task) {
+  const scope = taskScheduleScope(task);
   dailyAmountTaskId.value = task.id;
-  dailyAmountMode.value = task.manualDailyAmount === undefined ? 'auto' : 'manual';
+  dailyAmountScope.value = scope;
+  dailyAmountMode.value = scope === 'split' || isTaskManualDailyAmount(task) ? 'manual' : 'auto';
   dailyAmountInput.value = task.manualDailyAmount ?? '';
+  dailyWeekdayInput.value = task.manualWeekdayAmount ?? task.manualDailyAmount ?? '';
+  dailyWeekendInput.value = task.manualWeekendAmount ?? task.manualDailyAmount ?? '';
   dailyAmountError.value = '';
   void nextTick(() => dailyAmountDialog.value?.showModal());
 }
@@ -3316,9 +3458,18 @@ function openDailyAmountDialog(task: Task) {
 function saveDailyAmount() {
   const task = dailyAmountTask.value;
   const targetPhase = dailyAmountPhase.value;
-  const amount = dailyAmountMode.value === 'manual' ? parsedDailyAmount.value : undefined;
-  if (!task || !targetPhase || (dailyAmountMode.value === 'manual' && amount === undefined)) return;
-  if (amount === task.manualDailyAmount) {
+  if (!task || !targetPhase || !dailyAmountFormValid.value) return;
+  const scope: TaskScheduleScope = task.roundModeEnabled && dailyAmountScope.value === 'weekend' ? 'all' : dailyAmountScope.value;
+  const nextScope: TaskScheduleScope | undefined = scope === 'all' ? undefined : scope;
+  const nextManualDaily = scope !== 'split' && dailyAmountMode.value === 'manual' ? parsedDailyAmount.value : undefined;
+  const nextWeekday = scope === 'split' ? parsedDailyWeekday.value : undefined;
+  const nextWeekend = scope === 'split' ? parsedDailyWeekend.value : undefined;
+  if (
+    nextScope === (taskScheduleScope(task) === 'all' ? undefined : taskScheduleScope(task))
+    && nextManualDaily === task.manualDailyAmount
+    && nextWeekday === task.manualWeekdayAmount
+    && nextWeekend === task.manualWeekendAmount
+  ) {
     dailyAmountDialog.value?.close();
     return;
   }
@@ -3328,14 +3479,23 @@ function saveDailyAmount() {
     dailyAmountError.value = '请等云端进度读取完成，再保存每日题量。';
     return;
   }
+  const updatedTask: Task = {
+    ...task,
+    scheduleScope: nextScope,
+    manualDailyAmount: nextManualDaily,
+    manualWeekdayAmount: nextWeekday,
+    manualWeekendAmount: nextWeekend,
+  };
+  if (!updatedTask.scheduleScope) delete updatedTask.scheduleScope;
+  if (updatedTask.manualWeekdayAmount === undefined) delete updatedTask.manualWeekdayAmount;
+  if (updatedTask.manualWeekendAmount === undefined) delete updatedTask.manualWeekendAmount;
+
   const dailyTargets = { ...data.value.dailyTargets };
   if (todayTasks.value.some((item) => item.id === task.id)) {
-    const target = amount === undefined
-      ? plannedDailyTarget(task, targetPhase)
-      : manualTaskDailyTarget(task, amount, manualTaskCompletedToday(task));
+    const target = taskTargetForDate(updatedTask, targetPhase, date, manualTaskCompletedToday(updatedTask), data.value.settings.dayTypeOverrides);
     dailyTargets[date] = { ...dailyTargets[date], [task.id]: target };
   }
-  const tasks = data.value.tasks.map((item) => item.id === task.id ? { ...item, manualDailyAmount: amount } : item);
+  const tasks = data.value.tasks.map((item) => item.id === task.id ? updatedTask : item);
   if (saveLocal({ ...data.value, tasks, dailyTargets })) dailyAmountDialog.value?.close();
   else dailyAmountError.value = '进度暂时无法保存，请查看页面上的同步状态后重试。';
 }
@@ -3545,7 +3705,19 @@ const settingsCallbacks = {
         <div class="dashboard-title">
           <div>
             <h2>今日任务</h2>
-            <p>{{ todayIso() }}，按当前任务或当前轮剩余量动态均摊</p>
+            <p class="today-schedule-subtitle">
+              <span>{{ currentDate }} · {{ todayWeekdayLabel }}（{{ effectiveTodayDayType === 'weekend' ? '周末节奏' : '工作日节奏' }}{{ hasTodayDayTypeOverride ? ' · 已临时切换' : '' }}）</span>
+              <button
+                class="today-day-override-button"
+                :class="{ 'is-overridden': hasTodayDayTypeOverride }"
+                type="button"
+                @click="toggleTodayDayTypeOverride"
+              >
+                {{ hasTodayDayTypeOverride
+                  ? `恢复默认（${naturalTodayDayType === 'weekend' ? '周末' : '工作日'}）`
+                  : `放假/调休：今天按${naturalTodayDayType === 'weekend' ? '工作日' : '周末'}练` }}
+              </button>
+            </p>
           </div>
           <div class="dashboard-title-actions">
             <button
@@ -3648,6 +3820,7 @@ const settingsCallbacks = {
                   <div>
                     <b :style="{ color: badgeInk[task.initials] || '#1E2433', background: task.initials === 'SGD' ? '#ECFCCB' : task.softColor }">{{ task.initials }}</b>
                     <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
+                    <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">{{ task.scheduleChipLabel }}</span>
                   </div>
                   <small>
                     <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
@@ -3824,13 +3997,201 @@ const settingsCallbacks = {
               </div>
             </article>
           </div>
-          <p v-else class="empty-row">暂无待完成任务。</p>
+          <p v-else class="empty-row">{{ restingTodayCards.length ? `今天没有排期的${group.title}，其余任务已收纳在下方休息区。` : '暂无待完成任务。' }}</p>
         </section>
 
         <div class="today-footer">
           <span>今日总任务量：{{ todayTarget }} 题/篇</span>
           <span>今日完成率：{{ todayPercent }}%</span>
+          <span v-if="restingTodayCards.length" class="today-footer-resting">已折叠 {{ restingTodayCards.length }} 项今日休息任务</span>
         </div>
+
+        <details v-if="restingTodayCards.length" class="resting-task-module">
+          <summary class="resting-task-summary">
+            <div>
+              <h3>今日未安排（休息中）</h3>
+              <p>不计入今日未完成项和总进度；有空想提前加练可随时展开记录。</p>
+            </div>
+            <span class="resting-task-summary-meta">
+              <strong>{{ restingTodayCards.length }} 项</strong>
+              <ChevronDown class="resting-task-chevron" :size="16" stroke-width="2.4" aria-hidden="true" />
+            </span>
+          </summary>
+          <div class="task-stream resting-task-stream">
+            <article v-for="task in restingTodayCards" :key="`resting-${task.id}`" class="study-task is-resting"
+              :class="{ extra: task.todayCompleted > 0 }"
+              :style="{ '--accent': task.accent }">
+              <div class="task-grid">
+                <span class="task-accent-bar" aria-hidden="true" />
+                <div class="task-identity">
+                  <div>
+                    <b :style="{ color: badgeInk[task.initials] || '#1E2433', background: task.initials === 'SGD' ? '#ECFCCB' : task.softColor }">{{ task.initials }}</b>
+                    <strong :title="taskDisplayName(task)">{{ taskCardTitle(task) }}</strong>
+                    <span v-if="task.scheduleChipLabel" class="schedule-chip" :class="`is-${task.scheduleScope}`">{{ task.scheduleChipLabel }}</span>
+                  </div>
+                  <small>
+                    <span class="today-platform-tag" :class="answerPlatformTagClass(task.platform)">{{ task.platform }}</span>
+                    <b v-if="task.roundModeEnabled" class="round-chip" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b>
+                    <b v-else-if="task.repeatCount > 1" class="round-chip">第 {{ task.currentRound }} / {{ task.repeatCount }} 遍</b>
+                    <b v-if="task.trackingMode === 'itemized'" class="itemized-tag">背诵型</b>
+                  </small>
+                </div>
+                <div class="task-status-col">
+                  <span v-if="task.todayCompleted > 0" class="task-status-badge is-extra">
+                    <Sparkles :size="13" :stroke-width="2.2" aria-hidden="true" />提前加练
+                  </span>
+                  <span v-else class="task-status-badge is-rest">今日休息</span>
+                </div>
+                <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
+                  :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
+                  <i v-if="isTimerRunning('task', task.id)" /><Play v-else :size="11" fill="currentColor" />{{ taskTimerLabel(task.id) }}
+                </button>
+                <div class="task-daily">
+                  <div class="task-ring">
+                    <svg viewBox="0 0 40 40" width="40" height="40" fill="none" stroke-width="3.6" aria-hidden="true">
+                      <circle cx="20" cy="20" r="16" stroke="#EFEBF5" />
+                      <circle v-if="task.todayCompleted > 0" cx="20" cy="20" r="16" pathLength="100" stroke-dasharray="100 100" stroke="currentColor" stroke-linecap="round" transform="rotate(-90 20 20)" />
+                    </svg>
+                    <Check v-if="task.todayCompleted > 0" :size="18" /><b v-else>休</b>
+                  </div>
+                  <div>
+                    <strong>{{ task.todayCompleted }}</strong> {{ task.trackingMode === 'itemized' ? '篇' : '题' }}
+                    <small>{{ task.todayCompleted > 0 ? '今日提前加练' : '今日未安排' }}</small>
+                  </div>
+                </div>
+                <div class="task-total">
+                  <div class="task-numbers"><span>{{ task.summaryCompleted }} / {{ task.summaryTarget }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</span><b>{{ task.summaryPercent }}%</b></div>
+                  <div class="task-line"><i :style="{ width: task.summaryPercent + '%' }" /></div>
+                  <small :class="task.roundModeEnabled && task.todayStatus !== '已超时' ? ['round-deadline-text', roundStageClass(task)] : ''">{{ currentTaskRoundDeadline(task) }}</small>
+                </div>
+                <div class="task-controls">
+                  <button v-if="task.trackingMode === 'itemized'" class="itemized-open" :aria-expanded="isItemizedExpanded(task.id)" type="button" @click="toggleItemizedDetails(task.id)">
+                    {{ isItemizedExpanded(task.id) ? '收起篇目' : '展开篇目 (' + task.todayCompleted + ')' }}
+                    <ChevronDown :size="15" stroke-width="2.2" aria-hidden="true" />
+                  </button>
+                  <span v-else-if="task.awaitingNextPass" class="pass-actions">
+                    <button type="button" class="round-complete-button" @click="openPassDialog(task)">开始第 {{ task.currentRound + 1 }} 遍</button>
+                  </span>
+                  <span v-else class="task-dock">
+                    <span class="dock-main">
+                      <span class="dock-stepper">
+                        <button type="button" aria-label="减少进度" @click="applyManualAmount(task, -1)">
+                          <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
+                        </button>
+                        <input aria-label="调整步长" type="number" min="0" :value="manualAmount(task.id)" @input="setManualAmount(task.id, ($event.target as HTMLInputElement).value)">
+                        <button type="button" aria-label="增加进度" @click="applyManualAmount(task, 1)">
+                          <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
+                        </button>
+                      </span>
+                      <button
+                        class="complete-today-button"
+                        type="button"
+                        disabled
+                        title="今日未安排目标，可用步进器提前加练"
+                        aria-label="今日未安排目标"
+                      >
+                        <Check :size="15" stroke-width="2.8" aria-hidden="true" />
+                      </button>
+                    </span>
+                    <span class="dock-steps">
+                      <button v-for="step in [1, 2, 5, 10, 20]" :key="step" type="button" :aria-pressed="manualAmount(task.id) === step" @click="setManualAmountValue(task.id, step)">{{ step }}</button>
+                    </span>
+                  </span>
+                </div>
+              </div>
+              <button v-if="task.trackingMode !== 'itemized' && !task.awaitingNextPass && task.roundModeEnabled && task.roundCompleted >= task.roundTarget" class="round-complete-button" type="button" @click="openRoundAdvance(task)">{{ task.roundStage === 3 ? '进入第 4 轮' : '完成本轮' }}</button>
+              <div v-if="task.trackingMode === 'itemized' && isItemizedExpanded(task.id)" class="today-itemized-panel">
+                <section>
+                  <h3>完成详情</h3>
+                  <div class="done-section-title">
+                    <strong>今日完成</strong>
+                    <span>{{ todayDoneItems(task).length }} 篇</span>
+                  </div>
+                  <div v-if="todayDoneItems(task).length" class="today-done-items">
+                    <article v-for="item in todayDoneItems(task)" :key="item.id">
+                      <button type="button" title="取消完成" @click="undoSubItemCompletion(task, item)">✓</button>
+                      <strong>{{ item.title }}</strong>
+                      <FamiliarityPill :value="item.familiarity" />
+                      <label class="done-review-picker">
+                        <input
+                          type="checkbox"
+                          :checked="isReviewSubItemSelected(task.id, item.id)"
+                          @change="toggleReviewSubItem(task.id, item.id, ($event.target as HTMLInputElement).checked)"
+                        >
+                        复习
+                      </label>
+                    </article>
+                  </div>
+                  <p v-else class="muted">今天还没有选择完成篇目。</p>
+                  <details v-if="historicalDoneCount(task) > 0" class="history-done">
+                    <summary>
+                      <ChevronRight class="summary-icon" :size="16" stroke-width="2.6" aria-hidden="true" />
+                      <span>此前已完成 {{ historicalDoneCount(task) }} 篇</span>
+                    </summary>
+                    <div v-for="group in historicalDoneGroups(task)" :key="group.date" class="history-done-group">
+                      <time>{{ group.date }}</time>
+                      <div class="today-done-items compact">
+                        <article v-for="item in group.items" :key="item.id">
+                          <button type="button" title="取消完成" @click="undoSubItemCompletion(task, item)">✓</button>
+                          <strong>{{ item.title }}</strong>
+                          <FamiliarityPill :value="item.familiarity" />
+                          <label class="done-review-picker">
+                            <input
+                              type="checkbox"
+                              :checked="isReviewSubItemSelected(task.id, item.id)"
+                              @change="toggleReviewSubItem(task.id, item.id, ($event.target as HTMLInputElement).checked)"
+                            >
+                            复习
+                          </label>
+                        </article>
+                      </div>
+                    </div>
+                  </details>
+                  <div v-if="completedSubItems(task).length" class="itemized-review-actions review-register-actions">
+                    <span>已选 {{ selectedReviewItemIds(task.id).length }} 篇{{ selectedReviewItemIds(task.id).length ? '' : '，请勾选上方篇目' }}</span>
+                    <button class="review-register-cancel" type="button" @click="clearReviewSubItemSelection(task.id)">清空</button>
+                    <button class="review-register-save" type="button" :disabled="selectedReviewItemIds(task.id).length === 0" @click="openReviewCalendar(task)"><CalendarDays :size="16" aria-hidden="true" />安排复习日期</button>
+                  </div>
+                </section>
+                <section>
+                  <h3>快速选择（可多选）</h3>
+                  <div v-if="pendingSubItems(task).length > 0" class="quick-subitems">
+                    <div v-for="item in visibleSubItems(task)" :key="item.id" class="quick-subitem">
+                      <label>
+                        <input
+                          type="checkbox"
+                          :checked="false"
+                          @change="toggleTodaySubItem(task, item.id, ($event.target as HTMLInputElement).checked)"
+                        >
+                        {{ item.title }}
+                      </label>
+                      <FamiliarityPill :value="item.familiarity" :edit-label="item.title + '的熟练度'" @change="updateTodaySubItemFamiliarity(task, item.id, $event)" />
+                    </div>
+                  </div>
+                  <p v-else-if="task.subItems.length === 0" class="muted">请先在计划设置中新增或批量导入篇目。</p>
+                  <p v-else class="muted">所有篇目都已完成，可在左侧完成详情中查看或取消。</p>
+                  <button v-if="pendingSubItems(task).length > 10" class="text-button" type="button" @click="toggleSubItemList(task.id)">
+                    {{ expandedSubItemLists[task.id] ? '收起' : `展开未完成（${pendingSubItems(task).length}）` }}
+                    <ChevronDown v-if="!expandedSubItemLists[task.id]" :size="15" stroke-width="2.4" aria-hidden="true" />
+                    <ChevronRight v-else :size="15" stroke-width="2.4" aria-hidden="true" />
+                  </button>
+                </section>
+              </div>
+              <div v-if="shouldShowTomorrowReviewRegister(task)" class="review-register-panel">
+                <div>
+                  <strong>登记明日复习量</strong>
+                  <span v-if="tomorrowReviewTargetForTask(task.id) > 0">已登记 {{ tomorrowReviewTargetForTask(task.id) }} 题</span>
+                  <span v-else>填入明天需要复习的错题量，不计入主任务进度。</span>
+                </div>
+                <div class="review-register-actions">
+                  <input type="number" min="0" :value="reviewAmount(task.id)" @input="setReviewAmount(task.id, ($event.target as HTMLInputElement).value)">
+                  <button class="review-register-cancel" type="button" @click="cancelTomorrowReviewRegistration(task)">取消</button>
+                  <button class="review-register-save" type="button" @click="setTomorrowReview(task)">保存</button>
+                </div>
+              </div>
+            </article>
+          </div>
+        </details>
 
         <section v-if="completedOverallTaskRows.length" class="completed-task-module">
           <div class="completed-task-heading">
@@ -4431,39 +4792,98 @@ const settingsCallbacks = {
       <form v-if="dailyAmountTask" @submit.prevent="saveDailyAmount">
         <header>
           <button class="modal-close-button" type="button" aria-label="关闭弹窗" @click="dailyAmountDialog?.close()">×</button>
-          <span class="settings-eyebrow">计划设置</span>
-          <h3 id="daily-amount-title">设置每日题量</h3>
+          <span class="settings-eyebrow">计划设置 · 练题节奏</span>
+          <h3 id="daily-amount-title">设置每日题量与排期</h3>
           <p>{{ dailyAmountTask.platform }} · {{ taskDisplayName(dailyAmountTask) }}</p>
         </header>
         <div class="settings-dialog-body">
-          <div class="amount-mode" role="group" aria-label="题量模式">
+          <div class="schedule-scope-picker">
+            <div class="schedule-scope-picker-head">
+              <span>练题排期（自由指定）</span>
+              <small v-if="dailyAmountTask.roundModeEnabled" class="schedule-scope-hint">轮刷不含仅周末，避免短轮次无周末可练</small>
+            </div>
+            <div class="schedule-scope-grid" :class="{ 'is-three': dailyAmountTask.roundModeEnabled }" role="group" aria-label="练题排期">
+              <button type="button" :aria-pressed="dailyAmountScope === 'all'" @click="selectDailyAmountScope('all')">
+                <strong>全周均等</strong>
+                <small>周一～周日相同</small>
+              </button>
+              <button type="button" :aria-pressed="dailyAmountScope === 'weekday'" @click="selectDailyAmountScope('weekday')">
+                <strong>仅工作日</strong>
+                <small>周一～周五，周末休</small>
+              </button>
+              <button v-if="!dailyAmountTask.roundModeEnabled" type="button" :aria-pressed="dailyAmountScope === 'weekend'" @click="selectDailyAmountScope('weekend')">
+                <strong>仅周末</strong>
+                <small>周六～周日，平时休</small>
+              </button>
+              <button type="button" :aria-pressed="dailyAmountScope === 'split'" @click="selectDailyAmountScope('split')">
+                <strong>工作日/周末分设</strong>
+                <small>手动分别填题量</small>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="dailyAmountScope !== 'split'" class="amount-mode" role="group" aria-label="题量模式">
             <button type="button" autofocus :aria-pressed="dailyAmountMode === 'auto'" @click="dailyAmountMode = 'auto'">自动均摊</button>
             <button type="button" :aria-pressed="dailyAmountMode === 'manual'" @click="dailyAmountMode = 'manual'">手动设置</button>
           </div>
-          <label v-if="dailyAmountMode === 'manual'" class="daily-amount-field">
-            <span>每天做多少{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
+
+          <div v-if="dailyAmountScope === 'split'" class="daily-split-fields">
+            <label class="daily-amount-field">
+              <span>工作日每天（{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}）</span>
+              <input v-model="dailyWeekdayInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 3" required>
+            </label>
+            <label class="daily-amount-field">
+              <span>周末每天（{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}）</span>
+              <input v-model="dailyWeekendInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 12" required>
+            </label>
+          </div>
+          <label v-else-if="dailyAmountMode === 'manual'" class="daily-amount-field">
+            <span>{{ dailyAmountScope === 'weekday' ? '工作日每天做多少' : dailyAmountScope === 'weekend' ? '周末每天做多少' : '每天做多少' }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
             <input v-model="dailyAmountInput" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 7" required>
           </label>
-          <div v-if="dailyAmountMode === 'manual'" class="daily-amount-preview" aria-live="polite">
-            <template v-if="dailyAmountPreview">
-              <span>{{ dailyAmountTask.roundModeEnabled ? '预计本轮完成日期' : '预计完成日期' }}</span>
-              <strong>{{ formatForecastDate(dailyAmountPreview.finishDate, true) }}</strong>
-              <span>还剩 {{ dailyAmountPreview.remaining }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }} · 需 {{ dailyAmountPreview.studyDays }} 个学习日 · 最后一天做 {{ dailyAmountPreview.finishDayAmount }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
-              <span v-if="dailyAmountPreview.daysLate" class="daily-amount-late">比原{{ dailyAmountTask.roundModeEnabled ? '轮次' : '计划' }}截止日晚 {{ dailyAmountPreview.daysLate }} 天</span>
+          <p v-else class="daily-amount-auto-hint">
+            <template v-if="dailyAmountScope === 'weekday'">
+              仅按剩余 {{ dailyAmountRemainingScheduledDays }} 个工作日自动均摊，周末休息。当前建议工作日每天 {{ dailyAmountPreviewAmounts?.weekday ?? 0 }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
             </template>
-            <span v-else-if="parsedDailyAmount === undefined">填写正整数后预览日期。</span>
+            <template v-else-if="dailyAmountScope === 'weekend'">
+              仅按剩余 {{ dailyAmountRemainingScheduledDays }} 个周末自动均摊，工作日休息。当前建议周末每天 {{ dailyAmountPreviewAmounts?.weekend ?? 0 }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
+            </template>
+            <template v-else>
+              根据剩余{{ dailyAmountTask.trackingMode === 'itemized' ? '篇目' : '题量' }}和计划截止日计算。当前建议每天 {{ dailyAmountPreviewAmounts?.weekday ?? 0 }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
+            </template>
+          </p>
+
+          <div class="daily-amount-preview" aria-live="polite">
+            <template v-if="dailyAmountPreview">
+              <div class="daily-amount-preview-head">
+                <div>
+                  <span>{{ dailyAmountTask.roundModeEnabled ? '预计本轮完成日期' : '预计完成日期' }}</span>
+                  <strong>{{ formatForecastDate(dailyAmountPreview.finishDate, true) }}（{{ weekdayLabel(dailyAmountPreview.finishDate) }}）</strong>
+                </div>
+                <span v-if="dailyAmountPreview.daysLate" class="daily-amount-late">比截止日晚 {{ dailyAmountPreview.daysLate }} 天</span>
+                <span v-else-if="dailyAmountPreview.daysEarly" class="daily-amount-ontime">提前 {{ dailyAmountPreview.daysEarly }} 天</span>
+                <span v-else class="daily-amount-ontime">刚好按期</span>
+              </div>
+              <span>还剩 {{ dailyAmountPreview.remaining }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }} · 每周合计 {{ dailyAmountPreview.weeklyTotal }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }} · 最后一天做 {{ dailyAmountPreview.finishDayAmount }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}</span>
+              <span>共需 {{ dailyAmountPreview.studyDays }} 个练题日（含 {{ dailyAmountPreview.weekdayStudyDays }} 个工作日 + {{ dailyAmountPreview.weekendStudyDays }} 个周末）</span>
+              <div class="daily-week-bars" aria-hidden="true">
+                <div v-for="bar in dailyAmountWeekBars" :key="bar.label" class="daily-week-bar-col" :class="{ 'is-weekend': bar.isWeekend, 'is-rest': bar.amount === 0 }">
+                  <span>{{ bar.amount > 0 ? bar.amount : '休' }}</span>
+                  <div class="daily-week-bar-track"><i :style="{ height: `${bar.heightPercent}%` }" /></div>
+                  <small>{{ bar.label }}</small>
+                </div>
+              </div>
+            </template>
+            <span v-else-if="!dailyAmountFormValid">填写正整数后实时估算完成日期。</span>
             <span v-else-if="taskTotalTarget(dailyAmountTask) === 0 && !dailyAmountTask.roundCleared">设置题库量后可估算日期。</span>
             <span v-else>{{ dailyAmountTask.roundModeEnabled && !dailyAmountTask.roundCleared ? '本轮题量已完成。' : '任务已完成。' }}</span>
-            <small>按每天练习估算，包含周末。{{ dailyAmountTask.roundModeEnabled ? '下轮题量确定后会重新估算。' : '' }}</small>
+            <small>按真实周一～周五与周六～周日历估算。{{ dailyAmountTask.roundModeEnabled ? '下轮题量确定后会重新估算。' : '' }}</small>
           </div>
-          <p v-else class="daily-amount-auto-hint">
-            根据剩余{{ dailyAmountTask.trackingMode === 'itemized' ? '篇目' : '题量' }}和计划截止日计算。当前建议每天 {{ plannedDailyTarget(dailyAmountTask, dailyAmountPhase) }}{{ dailyAmountTask.trackingMode === 'itemized' ? '篇' : '题' }}。
-          </p>
           <p v-if="dailyAmountError" class="correction-error" role="alert">{{ dailyAmountError }}</p>
         </div>
         <div class="settings-actions">
           <button class="ghost" type="button" @click="dailyAmountDialog?.close()">取消</button>
-          <button class="primary" type="submit" :disabled="dailyAmountMode === 'manual' && parsedDailyAmount === undefined">保存</button>
+          <button class="primary" type="submit" :disabled="!dailyAmountFormValid">保存</button>
         </div>
       </form>
     </dialog>

@@ -1,4 +1,4 @@
-import type { DailyLogEntry, Phase, PhaseSchedule, StudyData, Task, TaskRoundStage } from './types';
+import type { DailyLogEntry, DayScheduleType, Phase, PhaseSchedule, StudyData, Task, TaskRoundStage, TaskScheduleScope } from './types';
 
 const formatLocalDate = (date: Date) => {
   const year = date.getFullYear();
@@ -10,6 +10,61 @@ export const todayIso = () => formatLocalDate(new Date());
 export const addDays = (iso: string, days: number) => { const d = new Date(`${iso}T00:00:00`); d.setDate(d.getDate() + days); return formatLocalDate(d); };
 export const daysBetweenInclusive = (start: string, end: string) => Math.max(0, Math.floor((new Date(`${end}T00:00:00`).getTime() - new Date(`${start}T00:00:00`).getTime()) / 86400000) + 1);
 export const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, n));
+export const isWeekendDate = (iso: string) => {
+  const day = new Date(`${iso}T00:00:00`).getDay();
+  return day === 0 || day === 6;
+};
+export const naturalDayType = (iso: string): DayScheduleType => (isWeekendDate(iso) ? 'weekend' : 'weekday');
+export const effectiveDayType = (iso: string, overrides?: Record<string, DayScheduleType>): DayScheduleType => {
+  const override = overrides?.[iso];
+  return override === 'weekday' || override === 'weekend' ? override : naturalDayType(iso);
+};
+export const weekdayLabel = (iso: string) => {
+  const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+  return names[new Date(`${iso}T00:00:00`).getDay()] || '';
+};
+export const taskScheduleScope = (task: Pick<Task, 'scheduleScope'> & Partial<Pick<Task, 'roundModeEnabled'>>): TaskScheduleScope => {
+  if (task.roundModeEnabled && task.scheduleScope === 'weekend') return 'all';
+  return task.scheduleScope === 'weekday' || task.scheduleScope === 'weekend' || task.scheduleScope === 'split'
+    ? task.scheduleScope
+    : 'all';
+};
+export const isTaskManualDailyAmount = (
+  task: Pick<Task, 'scheduleScope' | 'manualDailyAmount' | 'manualWeekdayAmount' | 'manualWeekendAmount'>,
+) => {
+  const scope = taskScheduleScope(task);
+  if (scope === 'split') return Boolean(task.manualWeekdayAmount && task.manualWeekendAmount);
+  return task.manualDailyAmount !== undefined;
+};
+export function countScheduledDays(
+  start: string,
+  end: string,
+  scope: TaskScheduleScope = 'all',
+  overrides?: Record<string, DayScheduleType>,
+) {
+  if (end < start) return 0;
+  const total = daysBetweenInclusive(start, end);
+  if (scope === 'all' || scope === 'split') return total;
+  const fullWeeks = Math.floor(total / 7);
+  const remainder = total % 7;
+  let count = fullWeeks * (scope === 'weekday' ? 5 : 2);
+  const startDow = new Date(`${start}T00:00:00`).getDay();
+  for (let i = 0; i < remainder; i += 1) {
+    const dow = (startDow + i) % 7;
+    const weekend = dow === 0 || dow === 6;
+    if ((scope === 'weekend' && weekend) || (scope === 'weekday' && !weekend)) count += 1;
+  }
+  if (overrides) {
+    for (const [date, override] of Object.entries(overrides)) {
+      if (date < start || date > end) continue;
+      if (override !== 'weekday' && override !== 'weekend') continue;
+      const natural = naturalDayType(date);
+      if (natural === override) continue;
+      count += scope === override ? 1 : -1;
+    }
+  }
+  return Math.max(0, count);
+}
 
 export function defaultData(): StudyData {
   const today = todayIso();
@@ -220,9 +275,7 @@ export function restartTaskProgress(data: StudyData, restartedAt = new Date().to
     const task = tasks.find((item) => item.id === taskId)!;
     const phase = currentPhase(schedule, date);
     if (phase && task.phaseId === phase.id && task.planStatus === 'active' && date >= (task.startDate || phase.startDate)) {
-      const target = task.manualDailyAmount === undefined
-        ? taskSuggestion(task, phase, date)
-        : manualTaskDailyTarget(task, task.manualDailyAmount, 0);
+      const target = taskTargetForDate(task, phase, date, 0, data.settings.dayTypeOverrides);
       dailyTargets[date] = { ...previousTargets, [taskId]: target };
     } else if (taskId in previousTargets) {
       dailyTargets[date] = { ...previousTargets };
@@ -276,15 +329,21 @@ export function repairRestartedRoundCycles(data: StudyData): StudyData {
   return { ...data, tasks, dailyLogs };
 }
 
-export function taskSuggestion(task: Task, phase?: PhaseSchedule, date = todayIso()) {
+function taskAutoScheduledAmount(
+  task: Task,
+  phase?: PhaseSchedule,
+  date = todayIso(),
+  overrides?: Record<string, DayScheduleType>,
+) {
   if (!phase || task.planStatus === 'shelved') return 0;
   const remaining = taskRemaining(task);
   if (!remaining) return 0;
+  const scope = taskScheduleScope(task);
   const startDate = task.startDate || phase.startDate;
   const endDate = task.endDate || phase.endDate;
   const effectiveStart = date < startDate ? startDate : date;
   const effectiveEnd = endDate < effectiveStart ? effectiveStart : endDate;
-  const remainingDays = Math.max(1, daysBetweenInclusive(effectiveStart, effectiveEnd));
+  const remainingDays = Math.max(1, countScheduledDays(effectiveStart, effectiveEnd, scope, overrides));
   if (!task.roundModeEnabled) return Math.ceil(remaining / remainingDays);
   if (task.roundStage === 4 && task.roundPass > 1) {
     const halfRemaining = Math.ceil(remaining / 2);
@@ -294,35 +353,170 @@ export function taskSuggestion(task: Task, phase?: PhaseSchedule, date = todayIs
   const stageEnd = plannedStageEnd < effectiveStart
     ? effectiveStart
     : plannedStageEnd > effectiveEnd ? effectiveEnd : plannedStageEnd;
-  return Math.ceil(remaining / Math.max(1, daysBetweenInclusive(effectiveStart, stageEnd)));
+  return Math.ceil(remaining / Math.max(1, countScheduledDays(effectiveStart, stageEnd, scope, overrides)));
+}
+
+export function taskPlannedAmounts(
+  task: Task,
+  phase?: PhaseSchedule,
+  date = todayIso(),
+  overrides?: Record<string, DayScheduleType>,
+): { weekday: number; weekend: number } {
+  if (!phase || task.planStatus === 'shelved') return { weekday: 0, weekend: 0 };
+  const scope = taskScheduleScope(task);
+  if (scope === 'split') {
+    const weekday = Math.max(0, Number(task.manualWeekdayAmount || 0));
+    const weekend = Math.max(0, Number(task.manualWeekendAmount || 0));
+    return { weekday, weekend };
+  }
+  if (task.manualDailyAmount !== undefined) {
+    const amount = Math.max(0, Number(task.manualDailyAmount || 0));
+    if (scope === 'weekday') return { weekday: amount, weekend: 0 };
+    if (scope === 'weekend') return { weekday: 0, weekend: amount };
+    return { weekday: amount, weekend: amount };
+  }
+  const autoAmount = taskAutoScheduledAmount(task, phase, date, overrides);
+  if (scope === 'weekday') return { weekday: autoAmount, weekend: 0 };
+  if (scope === 'weekend') return { weekday: 0, weekend: autoAmount };
+  return { weekday: autoAmount, weekend: autoAmount };
+}
+
+export function taskSuggestion(
+  task: Task,
+  phase?: PhaseSchedule,
+  date = todayIso(),
+  overrides?: Record<string, DayScheduleType>,
+) {
+  const scope = taskScheduleScope(task);
+  const amount = taskAutoScheduledAmount(task, phase, date, overrides);
+  if (!amount) return 0;
+  if (scope === 'all' || scope === 'split') return amount;
+  const dayType = effectiveDayType(date, overrides);
+  return scope === dayType ? amount : 0;
 }
 
 export function manualTaskDailyTarget(task: Task, dailyAmount: number, completedToday: number) {
   return Math.min(dailyAmount, taskRemaining(task) + completedToday);
 }
 
-export function taskCompletionForecast(task: Task, phase: PhaseSchedule, dailyAmount: number, today: string, completedToday: number) {
+export function taskTargetForDate(
+  task: Task,
+  phase?: PhaseSchedule,
+  date = todayIso(),
+  completedToday = 0,
+  overrides?: Record<string, DayScheduleType>,
+) {
+  const amounts = taskPlannedAmounts(task, phase, date, overrides);
+  const dayType = effectiveDayType(date, overrides);
+  const planned = dayType === 'weekend' ? amounts.weekend : amounts.weekday;
+  if (planned <= 0) return 0;
+  return isTaskManualDailyAmount(task)
+    ? manualTaskDailyTarget(task, planned, completedToday)
+    : planned;
+}
+
+export interface TaskScheduleForecast {
+  remaining: number;
+  finishDate: string;
+  studyDays: number;
+  weekdayStudyDays: number;
+  weekendStudyDays: number;
+  weeklyTotal: number;
+  finishDayAmount: number;
+  daysLate: number;
+  daysEarly: number;
+}
+
+export function taskScheduleForecast(
+  task: Task,
+  phase: PhaseSchedule,
+  amounts: { weekday: number; weekend: number },
+  today: string,
+  completedToday: number,
+  overrides?: Record<string, DayScheduleType>,
+): TaskScheduleForecast | undefined {
   const remaining = taskRemaining(task);
-  if (remaining <= 0 || dailyAmount <= 0) return;
+  const weekday = Math.max(0, Math.floor(Number(amounts.weekday || 0)));
+  const weekend = Math.max(0, Math.floor(Number(amounts.weekend || 0)));
+  const weeklyTotal = weekday * 5 + weekend * 2;
+  if (remaining <= 0 || weeklyTotal <= 0) return;
 
   const plannedStart = task.startDate || phase.startDate;
   const startDate = plannedStart > today ? plannedStart : today;
-  const firstDayCapacity = startDate === today ? Math.max(0, dailyAmount - completedToday) : dailyAmount;
-  const laterWork = Math.max(0, remaining - firstDayCapacity);
-  const laterDays = Math.ceil(laterWork / dailyAmount);
-  const finishDate = addDays(startDate, laterDays);
+  const latestOverride = overrides
+    ? Object.keys(overrides).filter((date) => date >= startDate).sort().at(-1) || ''
+    : '';
+  const stepUntil = latestOverride > today ? latestOverride : today;
+
+  let left = remaining;
+  let cursor = startDate;
+  let weekdayStudyDays = 0;
+  let weekendStudyDays = 0;
+  let finishDate = startDate;
+  let finishDayAmount = 0;
+
+  const consumeDay = (iso: string) => {
+    const dayType = effectiveDayType(iso, overrides);
+    const planned = dayType === 'weekend' ? weekend : weekday;
+    const capacity = iso === today ? Math.max(0, planned - completedToday) : planned;
+    if (capacity > 0) {
+      const taken = Math.min(left, capacity);
+      left -= taken;
+      finishDate = iso;
+      finishDayAmount = taken;
+      if (dayType === 'weekend') weekendStudyDays += 1;
+      else weekdayStudyDays += 1;
+    }
+  };
+
+  while (left > 0 && cursor <= stepUntil) {
+    consumeDay(cursor);
+    if (left > 0) cursor = addDays(cursor, 1);
+  }
+
+  if (left > weeklyTotal) {
+    const fullWeeks = Math.floor((left - 1) / weeklyTotal);
+    left -= fullWeeks * weeklyTotal;
+    if (weekday > 0) weekdayStudyDays += fullWeeks * 5;
+    if (weekend > 0) weekendStudyDays += fullWeeks * 2;
+    cursor = addDays(cursor, fullWeeks * 7);
+  }
+
+  let guard = 0;
+  while (left > 0 && guard < 14) {
+    consumeDay(cursor);
+    if (left > 0) cursor = addDays(cursor, 1);
+    guard += 1;
+  }
+
   const taskDeadline = task.endDate || phase.endDate;
   const deadline = task.roundModeEnabled
     ? taskRoundDeadlines(task, phase).find((entry) => entry.current)?.date || taskDeadline
     : taskDeadline;
-  const daysLate = Math.max(0, Math.round((Date.parse(finishDate) - Date.parse(deadline)) / 86400000));
+  const deltaDays = Math.round((Date.parse(finishDate) - Date.parse(deadline)) / 86400000);
 
   return {
     remaining,
     finishDate,
-    studyDays: laterDays + Number(firstDayCapacity > 0),
-    finishDayAmount: laterDays > 0 ? laterWork - (laterDays - 1) * dailyAmount : remaining,
-    daysLate,
+    studyDays: weekdayStudyDays + weekendStudyDays,
+    weekdayStudyDays,
+    weekendStudyDays,
+    weeklyTotal,
+    finishDayAmount,
+    daysLate: Math.max(0, deltaDays),
+    daysEarly: Math.max(0, -deltaDays),
+  };
+}
+
+export function taskCompletionForecast(task: Task, phase: PhaseSchedule, dailyAmount: number, today: string, completedToday: number) {
+  const result = taskScheduleForecast(task, phase, { weekday: dailyAmount, weekend: dailyAmount }, today, completedToday);
+  if (!result) return;
+  return {
+    remaining: result.remaining,
+    finishDate: result.finishDate,
+    studyDays: result.studyDays,
+    finishDayAmount: result.finishDayAmount,
+    daysLate: result.daysLate,
   };
 }
 

@@ -1,8 +1,9 @@
 import { passProgress, repairRestartedRoundCycles, daysBetweenInclusive, defaultData, taskRoundPlanEndDate, taskRoundStageEndDate, todayIso } from './planner.ts';
-import type { AnswerEntry, DailyNoteEntry, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PracticePlatform, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TimeLogEntry, TimeLogType, TrackingMode } from './types';
+import type { AnswerEntry, DailyNoteEntry, DayScheduleType, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PracticePlatform, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogEntry, TimeLogType, TrackingMode } from './types';
 
 export const practicePlatforms: PracticePlatform[] = ['多墨', '猩际', '萤火虫', '影子三千'];
 export const frequencyTypes: FrequencyType[] = ['全题库', '月预测', 'C哥预测', '超高频', '非超高频', '句乐部', '错题复习'];
+export const speakingExamTypes = new Set(['RA', 'RS', 'DI', 'RL', 'ASQ', 'SGD', 'RTS']);
 const taskScoreRows = [
   { name: 'SGD', skill: '听力', percent: 20 },
   { name: 'RS', skill: '听力', percent: 17 },
@@ -123,10 +124,19 @@ function normalizeMockExams(source: unknown): MockExam[] {
 
 function normalizeSettings(settings: StudyData['settings']): StudyData['settings'] {
   const fallback = defaultData().settings;
+  const overrides = normalizeDayTypeOverrides(settings.dayTypeOverrides);
   return {
     startDate: settings.startDate || fallback.startDate,
     deadline: settings.deadline || fallback.deadline,
+    ...(overrides ? { dayTypeOverrides: overrides } : {}),
   };
+}
+
+function normalizeDayTypeOverrides(source: unknown): Record<string, DayScheduleType> | undefined {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  const entries = Object.entries(source as Record<string, unknown>)
+    .filter(([date, value]) => /^\d{4}-\d{2}-\d{2}$/.test(date) && (value === 'weekday' || value === 'weekend')) as [string, DayScheduleType][];
+  return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
 function normalizeDailyNotes(source: unknown): StudyData['dailyNotes'] {
@@ -239,6 +249,16 @@ export function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Tas
     ? Math.min(roundTarget, shouldRestoreInitialRoundProgress ? previousRoundProgress : storedRoundCompleted)
     : 0;
   const roundCleared = roundModeEnabled && Boolean(task.roundCleared);
+  const rawScope = isTaskScheduleScope(task.scheduleScope) ? task.scheduleScope : 'all';
+  const parsedWeekday = parseDailyAmount(task.manualWeekdayAmount);
+  const parsedWeekend = parseDailyAmount(task.manualWeekendAmount);
+  const effectiveRawScope = roundModeEnabled && rawScope === 'weekend' ? 'all' : rawScope;
+  const scheduleScope: TaskScheduleScope | undefined = effectiveRawScope === 'split'
+    ? (parsedWeekday !== undefined && parsedWeekend !== undefined ? 'split' : undefined)
+    : effectiveRawScope === 'all' ? undefined : effectiveRawScope;
+  const manualDailyAmount = scheduleScope === 'split' ? undefined : parseDailyAmount(task.manualDailyAmount);
+  const manualWeekdayAmount = scheduleScope === 'split' ? parsedWeekday : undefined;
+  const manualWeekendAmount = scheduleScope === 'split' ? parsedWeekend : undefined;
   return {
     id: task.id || crypto.randomUUID(),
     phaseId: task.phaseId || fallbackPhaseId,
@@ -247,7 +267,10 @@ export function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Tas
     name,
     startDate: task.startDate || undefined,
     endDate: task.endDate || undefined,
-    manualDailyAmount: parseDailyAmount(task.manualDailyAmount),
+    ...(scheduleScope ? { scheduleScope } : {}),
+    manualDailyAmount,
+    ...(manualWeekdayAmount !== undefined ? { manualWeekdayAmount } : {}),
+    ...(manualWeekendAmount !== undefined ? { manualWeekendAmount } : {}),
     platform: isPracticePlatform(task.platform) ? task.platform : '多墨',
     frequencyType: isFrequencyType(task.frequencyType) ? task.frequencyType : inferFrequencyType(name),
     trackingMode,
@@ -487,6 +510,10 @@ function isTaskPlanStatus(value: unknown): value is TaskPlanStatus {
 
 function isTaskRoundStage(value: unknown): value is TaskRoundStage {
   return value === 1 || value === 2 || value === 3 || value === 4;
+}
+
+function isTaskScheduleScope(value: unknown): value is TaskScheduleScope {
+  return value === 'all' || value === 'weekday' || value === 'weekend' || value === 'split';
 }
 
 function isSubItemStatus(value: unknown): value is SubItemStatus {

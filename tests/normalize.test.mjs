@@ -108,3 +108,46 @@ test('nonempty entries take precedence over legacy logs before filtering and sor
   assert.equal(data.studyTimeEntries[0].source, 'manual');
   assert.deepEqual(normalizeData({ timeLogs, studyTimeEntries: [{ durationSeconds: -1 }] }).timeLogs, {});
 });
+
+test('weekday/weekend schedule fields and day-type overrides normalize safely and round-trip', () => {
+  const data = normalizeData({
+    settings: {
+      startDate: date,
+      deadline: later,
+      dayTypeOverrides: { [date]: 'weekend', 'bad-date': 'weekday', [later]: 'invalid' },
+    },
+    tasks: [
+      { id: 't1', name: 'WFD', scheduleScope: 'weekday', manualDailyAmount: 15, manualWeekdayAmount: 9 },
+      { id: 't2', name: 'DI', scheduleScope: 'split', manualWeekdayAmount: 3, manualWeekendAmount: 12, manualDailyAmount: 8 },
+      { id: 't3', name: 'RS', scheduleScope: 'split', manualWeekdayAmount: 3 },
+      { id: 't4', name: 'RA', scheduleScope: 'all', manualDailyAmount: 5 },
+      { id: 't5', name: 'RS', roundModeEnabled: true, target: 100, scheduleScope: 'weekend', manualDailyAmount: 10 },
+      { id: 't6', name: 'DI', roundModeEnabled: true, target: 100, scheduleScope: 'split', manualWeekdayAmount: 3, manualWeekendAmount: 12 },
+    ],
+  });
+  assert.deepEqual(data.settings.dayTypeOverrides, { [date]: 'weekend' });
+  assert.equal(data.tasks[0].scheduleScope, 'weekday');
+  assert.equal(data.tasks[0].manualDailyAmount, 15);
+  assert.equal(data.tasks[0].manualWeekdayAmount, undefined);
+
+  assert.equal(data.tasks[1].scheduleScope, 'split');
+  assert.equal(data.tasks[1].manualDailyAmount, undefined);
+  assert.equal(data.tasks[1].manualWeekdayAmount, 3);
+  assert.equal(data.tasks[1].manualWeekendAmount, 12);
+
+  // Incomplete split configuration falls back safely to all-week mode
+  assert.equal(data.tasks[2].scheduleScope, undefined);
+  assert.equal(data.tasks[2].manualWeekdayAmount, undefined);
+
+  assert.equal(data.tasks[3].scheduleScope, undefined);
+  assert.equal(data.tasks[3].manualDailyAmount, 5);
+
+  // Round mode disallows weekend-only scheduling, falling back to all-week while keeping weekday/split
+  assert.equal(data.tasks[4].scheduleScope, undefined);
+  assert.equal(data.tasks[4].manualDailyAmount, 10);
+  assert.equal(data.tasks[5].scheduleScope, 'split');
+  assert.equal(data.tasks[5].manualWeekdayAmount, 3);
+  assert.equal(data.tasks[5].manualWeekendAmount, 12);
+
+  assert.deepEqual(normalizeData(data), data);
+});

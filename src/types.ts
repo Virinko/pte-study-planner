@@ -5,10 +5,13 @@ export type SubItemStatus = 'not_started' | 'doing' | 'done';
 export type Familiarity = '生' | '半熟' | '熟' | '可默写';
 export type TaskPlanStatus = 'active' | 'shelved';
 export type TaskRoundStage = 1 | 2 | 3 | 4;
+export type DayScheduleType = 'weekday' | 'weekend';
+export type TaskScheduleScope = 'all' | 'weekday' | 'weekend' | 'split';
 
 export interface Settings {
   startDate: string;
   deadline: string;
+  dayTypeOverrides?: Record<string, DayScheduleType>;
 }
 
 export interface Phase {
@@ -50,7 +53,10 @@ export interface Task {
   name: string;
   startDate?: string;
   endDate?: string;
+  scheduleScope?: TaskScheduleScope;
   manualDailyAmount?: number;
+  manualWeekdayAmount?: number;
+  manualWeekendAmount?: number;
   platform: PracticePlatform;
   frequencyType: FrequencyType;
   trackingMode: TrackingMode;
