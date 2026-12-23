@@ -94,11 +94,15 @@ const slotBlankRefs = ref<(HTMLElement | null)[]>([]);
 const slotEditorKey = ref(0);
 const submitButtonRef = ref<HTMLButtonElement | null>(null);
 const checkTimer = ref(true);
+const AUTO_SAVE_MIN_SECONDS = 10;
 const timerAccumulated = ref(0);
 const timerStartedAt = ref<number | null>(null);
 const clock = ref(Date.now());
 const durationSeconds = ref(0);
-const saveDuration = ref(true);
+const recordedTimeEntryId = ref('');
+const lastRecordedEntry = ref<StudyTimeEntry | null>(null);
+const timeSaveState = ref<'idle' | 'saved' | 'revoked' | 'too_short' | 'off' | 'error'>('idle');
+const timeSaveMessage = ref('');
 const selectedLevel = ref<Familiarity>('生');
 const selectedLinkedKey = ref('');
 const selectedTaskId = ref('');
@@ -260,6 +264,9 @@ function todayTasksForType(examType: string) {
       || task.name.trim().toUpperCase().startsWith(`${examType} `)));
 }
 const matchingTodayTasks = computed(() => todayTasksForType(current.value?.examType || ''));
+const recordedTimeEntry = computed(() =>
+  recordedTimeEntryId.value ? props.data.studyTimeEntries.find((entry) => entry.id === recordedTimeEntryId.value) || null : null,
+);
 const unassignedRecallEntries = computed(() => props.data.studyTimeEntries.filter((entry) =>
   entry.date === todayIso() && !entry.taskId && entry.durationSeconds > 0
   && recallTypes.some(key => key === entry.examType.toUpperCase()) && entry.note.startsWith('默写检查：')));
@@ -436,6 +443,10 @@ function startPractice(entry: RecallEntry, keepPartialSelection = false) {
   resultScopeLabel.value = '全部段落';
   sessionSaved.value = false;
   durationSeconds.value = 0;
+  recordedTimeEntryId.value = '';
+  lastRecordedEntry.value = null;
+  timeSaveState.value = 'idle';
+  timeSaveMessage.value = '';
   timerAccumulated.value = 0;
   timerStartedAt.value = null;
   clock.value = Date.now();
@@ -541,6 +552,10 @@ function markTemplateEdited(examType: TemplateType) {
 function toggleTimer() {
   pauseTimer();
   timerAccumulated.value = 0;
+  recordedTimeEntryId.value = '';
+  lastRecordedEntry.value = null;
+  timeSaveState.value = 'idle';
+  timeSaveMessage.value = '';
   resultReady.value = false;
   resumeTimer();
 }
@@ -593,9 +608,14 @@ watch(compareNonTemplate, async (enabled) => {
 });
 watch(selectedLinkedKey, (key) => {
   const linkedTaskId = linkOptions.value.find((option) => option.key === key)?.taskId;
-  if (linkedTaskId && matchingTodayTasks.value.some((task) => task.id === linkedTaskId)) selectedTaskId.value = linkedTaskId;
+  if (linkedTaskId && matchingTodayTasks.value.some((task) => task.id === linkedTaskId)) {
+    selectedTaskId.value = linkedTaskId;
+    if (view.value === 'result' && recordedTimeEntry.value && !reviewAssignment.value) {
+      updateRecordedTimeTask();
+    }
+  }
 });
-watch([selectedTaskId, selectedLinkedKey, saveDuration], () => {
+watch([selectedTaskId, selectedLinkedKey], () => {
   if (saveError.value) { saveError.value = false; saveStatus.value = '选择熟练度后，可保存本次练习。'; }
 });
 onMounted(() => { interval = window.setInterval(() => { if (timerStartedAt.value !== null) clock.value = Date.now(); }, 500); });
@@ -809,8 +829,8 @@ function submitPractice() {
   resultScopeLabel.value = scope;
   answerVisible.value = false;
   pauseTimer();
-  durationSeconds.value = checkTimer.value ? Math.max(1, Math.ceil(timerAccumulated.value / 1000)) : 0;
-  saveDuration.value = durationSeconds.value > 0;
+  const submittedAt = new Date().toISOString();
+  const addedSeconds = checkTimer.value ? Math.floor(timerAccumulated.value / 1000) : 0;
   selectedLevel.value = recommendFamiliarity(answerViewCount.value, edits, referenceLength);
   const candidates = matches.value.itemsFor(current.value.key);
   selectedLinkedKey.value = partial
@@ -826,67 +846,189 @@ function submitPractice() {
       ? savedTaskId! : matchingTodayTasks.value.some((task) => task.id === candidateTaskId)
         ? candidateTaskId!
         : matchingTodayTasks.value.length === 1 ? matchingTodayTasks.value[0].id : '';
+  autoRecordPracticeTime(submittedAt, addedSeconds, partial, scope);
   resultReady.value = true;
   sessionSaved.value = false;
   saveStatus.value = partial
-    ? durationSeconds.value > 0
-      ? '局部练习保存后仅记录本次学习用时，不更新整篇熟练度或计划完成状态。'
-      : '本次未开启默写计时，无需保存用时；局部练习不更新整篇熟练度。'
+    ? ''
     : reviewAssignment.value
-      ? '保存后将完成当前复习篇目、记录复习用时并更新熟练度。'
+      ? '确认熟练度后，保存以完成当前复习篇目。'
       : '选择熟练度后，可保存本次练习。';
   saveError.value = false;
   goTo('result');
 }
-function saveSession() {
-  if (!current.value || sessionSaved.value) return;
-  const savedAt = new Date().toISOString();
+function buildTimeEntry(seconds: number, savedAt: string, partial: boolean, scope: string): StudyTimeEntry | null {
+  if (!current.value) return null;
+  const review = reviewAssignment.value;
   const selectedTask = matchingTodayTasks.value.find((task) => task.id === selectedTaskId.value);
-  if (resultPartial.value) {
-    const seconds = durationSeconds.value;
-    if (seconds <= 0) {
-      saveStatus.value = '本次未开启默写计时，无需保存用时；局部练习不更新整篇熟练度。';
-      saveError.value = false;
-      return;
-    }
-    if (matchingTodayTasks.value.length > 0 && !selectedTask) {
-      saveStatus.value = '请先选择本次用时归属的今日任务。';
-      saveError.value = true;
-      return;
-    }
-    try {
-      const date = todayIso();
-      const startAt = new Date(new Date(savedAt).getTime() - seconds * 1000).toISOString();
-      const entry: StudyTimeEntry = {
-        id: crypto.randomUUID(), date, taskId: selectedTask?.id || '', reviewPlanId: '',
-        taskName: selectedTask ? taskOptionLabel(selectedTask) : `${current.value.examType} 默写检查`,
-        examType: current.value.examType, durationSeconds: seconds, timeType: 'main', source: 'timer',
-        note: `默写检查：${current.value.title}（${resultScopeLabel.value}）`,
-        startAt, endAt: savedAt, createdAt: savedAt,
-      };
-      saveProgressChecked({ ...props.data, studyTimeEntries: [...props.data.studyTimeEntries, entry] });
-      sessionSaved.value = true;
-      saveStatus.value = selectedTask
-        ? `已记录 ${formatDuration(seconds)} 局部练习用时到「${taskOptionLabel(selectedTask)}」，未改动整篇熟练度。`
-        : `已记录 ${formatDuration(seconds)} 局部练习用时到题型统计，未改动整篇熟练度。`;
-      saveError.value = false;
-    } catch {
-      saveStatus.value = '保存失败，请检查浏览器存储空间后重试。';
-      saveError.value = true;
+  const linked = review || partial ? null : linkOptions.value.find((item) => item.key === selectedLinkedKey.value);
+  const timeTask = review?.task || selectedTask || props.data.tasks.find((task) => task.id === linked?.taskId);
+  return {
+    id: crypto.randomUUID(),
+    date: todayIso(),
+    taskId: timeTask?.id || '',
+    reviewPlanId: review?.plan.id || '',
+    taskName: timeTask ? taskOptionLabel(timeTask) : `${current.value.examType} 默写检查`,
+    examType: current.value.examType,
+    durationSeconds: seconds,
+    timeType: review ? 'review' : 'main',
+    source: 'timer',
+    note: review
+      ? `复习默写：${current.value.title}`
+      : partial
+        ? `默写检查：${current.value.title}（${scope}）`
+        : `默写检查：${current.value.title}`,
+    startAt: new Date(new Date(savedAt).getTime() - seconds * 1000).toISOString(),
+    endAt: savedAt,
+    createdAt: savedAt,
+  };
+}
+function formatSavedTimeMessage(entry: StudyTimeEntry) {
+  const base = `已自动记录 ${formatDuration(entry.durationSeconds)} 用时`;
+  if (entry.taskId) return `${base}，归属「${entry.taskName}」。`;
+  return matchingTodayTasks.value.length > 0
+    ? `${base}，暂计入题型统计（可在下方选择归属的今日任务）。`
+    : `${base}，已计入题型统计。`;
+}
+function autoRecordPracticeTime(submittedAt: string, addedSeconds: number, partial: boolean, scope: string) {
+  const existing = recordedTimeEntry.value;
+  if (!checkTimer.value) {
+    if (!existing) {
+      durationSeconds.value = 0;
+      timeSaveState.value = 'off';
+      timeSaveMessage.value = '本次未开启默写计时。';
     }
     return;
   }
+  if (existing) {
+    if (addedSeconds > 0) {
+      const updated: StudyTimeEntry = {
+        ...existing,
+        durationSeconds: existing.durationSeconds + addedSeconds,
+        endAt: submittedAt,
+        note: reviewAssignment.value
+          ? `复习默写：${current.value?.title || ''}`
+          : partial
+            ? `默写检查：${current.value?.title || ''}（${scope}）`
+            : `默写检查：${current.value?.title || ''}`,
+      };
+      try {
+        saveProgressChecked({
+          ...props.data,
+          studyTimeEntries: props.data.studyTimeEntries.map((item) => item.id === existing.id ? updated : item),
+        });
+        timerAccumulated.value = 0;
+        durationSeconds.value = updated.durationSeconds;
+        lastRecordedEntry.value = updated;
+        timeSaveState.value = 'saved';
+        timeSaveMessage.value = formatSavedTimeMessage(updated);
+      } catch {
+        timeSaveState.value = 'error';
+        timeSaveMessage.value = '新增用时未能暂存，请稍后重试。';
+      }
+    } else {
+      durationSeconds.value = existing.durationSeconds;
+    }
+    return;
+  }
+  if (timeSaveState.value === 'revoked' && addedSeconds <= AUTO_SAVE_MIN_SECONDS) {
+    return;
+  }
+  if (addedSeconds <= AUTO_SAVE_MIN_SECONDS) {
+    durationSeconds.value = addedSeconds;
+    timeSaveState.value = 'too_short';
+    timeSaveMessage.value = addedSeconds > 0
+      ? `本次用时 ${formatDuration(addedSeconds)}，未超过 ${AUTO_SAVE_MIN_SECONDS} 秒，未自动记录。`
+      : `本次用时未超过 ${AUTO_SAVE_MIN_SECONDS} 秒，未自动记录。`;
+    return;
+  }
+  const entry = buildTimeEntry(addedSeconds, submittedAt, partial, scope);
+  if (!entry) return;
+  try {
+    saveProgressChecked({ ...props.data, studyTimeEntries: [...props.data.studyTimeEntries, entry] });
+    recordedTimeEntryId.value = entry.id;
+    lastRecordedEntry.value = entry;
+    durationSeconds.value = addedSeconds;
+    timerAccumulated.value = 0;
+    timeSaveState.value = 'saved';
+    timeSaveMessage.value = formatSavedTimeMessage(entry);
+  } catch {
+    lastRecordedEntry.value = entry;
+    durationSeconds.value = addedSeconds;
+    timeSaveState.value = 'error';
+    timeSaveMessage.value = '未能自动暂存本次用时，请确认云端同步就绪后点击重试。';
+  }
+}
+function revokeRecordedTime() {
+  const entry = recordedTimeEntry.value;
+  if (!entry) return;
+  try {
+    saveProgressChecked({
+      ...props.data,
+      studyTimeEntries: props.data.studyTimeEntries.filter((item) => item.id !== entry.id),
+    });
+    lastRecordedEntry.value = entry;
+    recordedTimeEntryId.value = '';
+    timeSaveState.value = 'revoked';
+    timeSaveMessage.value = `已撤回本次 ${formatDuration(entry.durationSeconds)} 用时。`;
+  } catch {
+    timeSaveState.value = 'error';
+    timeSaveMessage.value = '撤回失败，请检查存储空间或同步状态后重试。';
+  }
+}
+function restoreRecordedTime() {
+  const base = lastRecordedEntry.value;
+  if (!base || recordedTimeEntry.value) return;
+  const review = reviewAssignment.value;
+  const selectedTask = matchingTodayTasks.value.find((task) => task.id === selectedTaskId.value);
+  const task = review?.task || selectedTask;
+  const restored: StudyTimeEntry = {
+    ...base,
+    id: crypto.randomUUID(),
+    taskId: task?.id || '',
+    taskName: task ? taskOptionLabel(task) : `${base.examType} 默写检查`,
+  };
+  try {
+    saveProgressChecked({ ...props.data, studyTimeEntries: [...props.data.studyTimeEntries, restored] });
+    recordedTimeEntryId.value = restored.id;
+    lastRecordedEntry.value = restored;
+    durationSeconds.value = restored.durationSeconds;
+    timerAccumulated.value = 0;
+    timeSaveState.value = 'saved';
+    timeSaveMessage.value = formatSavedTimeMessage(restored);
+  } catch {
+    timeSaveState.value = 'error';
+    timeSaveMessage.value = '记录失败，请检查存储空间或同步状态后重试。';
+  }
+}
+function updateRecordedTimeTask() {
+  const entry = recordedTimeEntry.value;
+  if (!entry || reviewAssignment.value) return;
+  const task = matchingTodayTasks.value.find((item) => item.id === selectedTaskId.value);
+  if (!task || entry.taskId === task.id) return;
+  const updated: StudyTimeEntry = { ...entry, taskId: task.id, taskName: taskOptionLabel(task) };
+  try {
+    saveProgressChecked({
+      ...props.data,
+      studyTimeEntries: props.data.studyTimeEntries.map((item) => item.id === entry.id ? updated : item),
+    });
+    lastRecordedEntry.value = updated;
+    timeSaveState.value = 'saved';
+    timeSaveMessage.value = `已将 ${formatDuration(updated.durationSeconds)} 用时归属到「${taskOptionLabel(task)}」。`;
+  } catch {
+    timeSaveState.value = 'error';
+    timeSaveMessage.value = '更新用时归属失败，请重试。';
+  }
+}
+function saveSession() {
+  if (!current.value || sessionSaved.value || resultPartial.value) return;
+  const savedAt = new Date().toISOString();
+  const selectedTask = matchingTodayTasks.value.find((task) => task.id === selectedTaskId.value);
   const review = reviewAssignment.value;
   const linked = review ? null : linkOptions.value.find((item) => item.key === selectedLinkedKey.value);
-  const seconds = review ? Math.max(1, durationSeconds.value) : saveDuration.value ? durationSeconds.value : 0;
   const level = selectedLevel.value;
   if (props.reviewTarget && !review) {
     saveStatus.value = '这条复习计划或篇目已不存在，请返回今日任务重新选择。';
-    saveError.value = true;
-    return;
-  }
-  if (!review && seconds > 0 && matchingTodayTasks.value.length > 0 && !selectedTask) {
-    saveStatus.value = '请先选择本次用时归属的今日任务。';
     saveError.value = true;
     return;
   }
@@ -900,7 +1042,7 @@ function saveSession() {
     saveError.value = true;
     return;
   }
-  if (!review && linked && selectedTask && linked.taskId !== selectedTask.id) {
+  if (!review && recordedTimeEntry.value && linked && selectedTask && linked.taskId !== selectedTask.id) {
     saveStatus.value = '用时归属任务与计划篇目不一致，请选择对应的今日任务。';
     saveError.value = true;
     return;
@@ -949,18 +1091,16 @@ function saveSession() {
         ] } };
       }
     }
-    if (seconds > 0) {
-      const date = todayIso();
-      const startAt = new Date(new Date(savedAt).getTime() - seconds * 1000).toISOString();
-      const timeTask = review?.task || selectedTask || next.tasks.find((task) => task.id === linked?.taskId);
-      const entry: StudyTimeEntry = {
-        id: crypto.randomUUID(), date, taskId: timeTask?.id || '', reviewPlanId: review?.plan.id || '',
-        taskName: timeTask ? taskOptionLabel(timeTask) : `${current.value.examType} 默写检查`, examType: current.value.examType,
-        durationSeconds: seconds, timeType: review ? 'review' : 'main', source: 'timer',
-        note: `${review ? '复习默写' : '默写检查'}：${current.value.title}`,
-        startAt, endAt: savedAt, createdAt: savedAt,
+    const recorded = recordedTimeEntry.value;
+    const targetTask = review?.task || selectedTask || (linked ? next.tasks.find((task) => task.id === linked.taskId) : undefined);
+    if (recorded && targetTask && recorded.taskId !== targetTask.id) {
+      const updatedEntry: StudyTimeEntry = { ...recorded, taskId: targetTask.id, taskName: taskOptionLabel(targetTask) };
+      next = {
+        ...next,
+        studyTimeEntries: next.studyTimeEntries.map((item) => item.id === recorded.id ? updatedEntry : item),
       };
-      next = { ...next, studyTimeEntries: [...next.studyTimeEntries, entry] };
+      lastRecordedEntry.value = updatedEntry;
+      timeSaveMessage.value = formatSavedTimeMessage(updatedEntry);
     }
     if (next !== props.data) saveProgressChecked(next);
     const updated = { ...familiarity.value, [current.value.key]: {
@@ -971,10 +1111,10 @@ function saveSession() {
     familiarity.value = updated;
     sessionSaved.value = true;
     saveStatus.value = review
-      ? `本篇复习已完成，已记录 ${formatDuration(seconds)} 复习用时并更新熟练度。`
+      ? '本篇复习已完成并更新熟练度。'
       : linked
-        ? `计划篇目已${props.data.tasks.find((task) => task.id === linked.taskId)?.subItems.find((item) => item.id === linked.subItemId)?.status === 'done' ? '更新熟练度' : '标为完成并更新熟练度'}${seconds > 0 ? `，已记录 ${formatDuration(seconds)} 学习用时` : ''}。`
-        : seconds > 0 ? '用时已计入题型统计；熟练度已保存。' : '本篇熟练度已保存。';
+        ? `计划篇目已${props.data.tasks.find((task) => task.id === linked.taskId)?.subItems.find((item) => item.id === linked.subItemId)?.status === 'done' ? '更新熟练度' : '标为完成并更新熟练度'}。`
+        : '本篇熟练度已保存。';
     saveError.value = false;
   } catch {
     saveStatus.value = '保存失败，请检查浏览器存储空间后重试。';
@@ -1284,10 +1424,10 @@ function assignExistingTime(entry: StudyTimeEntry) {
         <p>
           {{
             isPartialPractice
-              ? '当前为指定段落强化练习，保存时仅记录学习用时，不会改变整篇熟练度或计划完成状态。'
+              ? '提交对比时若用时超过 10 秒将自动记录，不计入时可在结果页一键撤回；局部练习不改动整篇熟练度。'
               : reviewAssignment
-                ? '保存后将记录复习用时，完成当前复习篇目。'
-                : '保存时可将用时归属到今日任务，并同步完成计划篇目。'
+                ? '提交对比时若用时超过 10 秒将自动记录复习用时（可撤回）；保存后完成当前复习篇目。'
+                : '提交对比时若用时超过 10 秒将自动记录（可撤回）；保存时可更新熟练度并同步完成计划篇目。'
           }}
         </p>
       </aside>
@@ -1318,24 +1458,28 @@ function assignExistingTime(entry: StudyTimeEntry) {
       <div class="recall-card recall-save">
         <div class="recall-save-head">
           <div>
-            <h3>{{ resultPartial ? '保存本次练习用时' : '保存本次练习' }}</h3>
+            <h3>{{ resultPartial ? '本次练习计时' : '保存本次练习' }}</h3>
             <p>
               {{
                 resultPartial
-                  ? '将本次局部强化练习的用时计入今日任务或题型学习时长（不影响整篇熟练度）。'
+                  ? '提交对比时已自动处理学习用时；局部强化练习不会改变整篇熟练度或计划完成状态。'
                   : reviewAssignment
-                    ? '保存时完成当前复习篇目，并自动记录复习用时与熟练度。'
-                    : '可选择将用时计入题型学习时长，并同步完成对应的计划篇目。'
+                    ? '计时超过 10 秒已在提交时自动记录；确认熟练度后保存以完成当前复习篇目。'
+                    : '计时超过 10 秒已在提交时自动记录；下方可更新熟练度并同步完成对应计划篇目。'
               }}
             </p>
           </div>
           <span>查看答案 {{ answerViewCount }} 次 · {{ durationSeconds ? `本次用时 ${formatDuration(durationSeconds)}` : '本次未计时' }}</span>
         </div>
-        <div v-if="resultPartial" class="recall-partial-save-notice">
-          当前练习范围为 <strong>{{ resultScopeLabel }}</strong>（非整篇）：保存后仅记录本次学习用时，<strong>不会更新整篇熟练度，也不会将计划篇目标为已完成</strong>。如需更新熟练度，请切换为「全部」段落完整默写。
+        <div class="recall-time-banner" :class="timeSaveState" role="status">
+          <span>{{ timeSaveMessage }}</span>
+          <button v-if="recordedTimeEntry" class="recall-text danger" type="button" @click="revokeRecordedTime">撤回此次计时</button>
+          <button v-else-if="(timeSaveState === 'revoked' || timeSaveState === 'error') && lastRecordedEntry" class="recall-secondary" type="button" @click="restoreRecordedTime">{{ timeSaveState === 'error' ? '重试记录' : '重新记录' }}</button>
         </div>
-        <label v-if="durationSeconds && !reviewAssignment && !resultPartial" class="recall-switch recall-save-time"><input v-model="saveDuration" type="checkbox" role="switch" :disabled="sessionSaved"><span class="track"></span><span><strong>将本次用时计入题型学习时长</strong><small>开启后可选择归属的今日任务</small></span></label>
-        <div class="recall-save-grid">
+        <div v-if="resultPartial" class="recall-partial-save-notice">
+          当前练习范围为 <strong>{{ resultScopeLabel }}</strong>（非整篇）：<strong>不会更新整篇熟练度，也不会将计划篇目标为已完成</strong>。如需更新熟练度，请切换为「全部」段落完整默写。
+        </div>
+        <div v-if="!resultPartial || (recordedTimeEntry && matchingTodayTasks.length)" class="recall-save-grid">
           <div v-if="!resultPartial" class="recall-rating">
             <div class="recall-field-label">选择熟练度
               <button class="level-help" type="button" aria-label="推荐标准" aria-describedby="level-rules">?
@@ -1356,14 +1500,14 @@ function assignExistingTime(entry: StudyTimeEntry) {
               </label>
             </div>
           </div>
-          <div v-if="durationSeconds && (resultPartial || saveDuration) && !reviewAssignment" class="recall-task-choice">
+          <div v-if="recordedTimeEntry && !reviewAssignment" class="recall-task-choice">
             <label v-if="matchingTodayTasks.length" for="recall-today-task">用时归属的今日任务</label>
-            <select v-if="matchingTodayTasks.length" id="recall-today-task" v-model="selectedTaskId" :disabled="sessionSaved" :required="matchingTodayTasks.length > 1">
+            <select v-if="matchingTodayTasks.length" id="recall-today-task" v-model="selectedTaskId" @change="updateRecordedTimeTask">
               <option value="" disabled>请选择对应任务</option>
               <option v-for="task in matchingTodayTasks" :key="task.id" :value="task.id">{{ taskOptionLabel(task) }}</option>
             </select>
-            <p v-if="matchingTodayTasks.length">保存后，用时会显示在所选任务的计时胶囊中。</p>
-            <p v-else>今日任务没有进行中的 {{ current.examType }} 项；用时将只计入题型统计。</p>
+            <p v-if="matchingTodayTasks.length">切换后会立即更新本次已记录用时的归属任务。</p>
+            <p v-else>今日任务没有进行中的 {{ current.examType }} 项；用时已计入题型统计。</p>
           </div>
           <label v-if="linkOptions.length && !reviewAssignment && !resultPartial" class="recall-link">
             <span>同步完成计划篇目</span>
@@ -1373,7 +1517,7 @@ function assignExistingTime(entry: StudyTimeEntry) {
             </select>
           </label>
         </div>
-        <div class="recall-save-foot"><span :class="{ error: saveError }" role="status">{{ saveStatus }}</span><button class="recall-primary" type="button" :disabled="sessionSaved || (resultPartial && !durationSeconds)" @click="saveSession">{{ sessionSaved ? '已保存' : resultPartial ? '保存本次用时' : '保存本次练习' }}</button></div>
+        <div v-if="!resultPartial" class="recall-save-foot"><span :class="{ error: saveError }" role="status">{{ saveStatus }}</span><button class="recall-primary" type="button" :disabled="sessionSaved" @click="saveSession">{{ sessionSaved ? '已保存' : '保存本次练习' }}</button></div>
       </div>
       <div v-if="reviewAssignment" class="recall-bottom-actions"><button class="recall-text" type="button" @click="emit('return-review')">← 返回今日任务</button><button v-if="sessionSaved && reviewRemainingCount > 0" class="recall-primary" type="button" @click="emit('advance-review')">默写下一篇</button></div>
       <div v-else class="recall-bottom-actions"><button class="recall-text" type="button" @click="goTo('choose')">← 选择其他文章</button><button class="recall-primary" type="button" @click="startPractice(current, resultPartial)">{{ resultPartial ? `继续强化${resultScopeLabel}` : '再默写一次' }}</button></div>
@@ -1543,6 +1687,10 @@ function assignExistingTime(entry: StudyTimeEntry) {
 .recall-full-para-input{display:block;width:100%;min-height:92px;padding:11px 13px;border:1px solid #d9d2e4;border-radius:8px;background:#fcfbfe;color:var(--ink);font-size:15px;font-weight:400;line-height:1.85;resize:vertical;transition:border-color .14s,background-color .14s,box-shadow .14s}
 .recall-page .recall-full-para-input:focus{outline:none;background:#fff;border-color:#d97706;box-shadow:0 0 0 2px rgba(217,119,6,.18)}
 .recall-partial-save-notice{margin-bottom:16px;padding:10px 13px;border:1px solid #f0ddb8;border-radius:9px;background:#fffaf0;color:#8f5714;font-size:12px;line-height:1.6}
+.recall-time-banner{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;padding:10px 14px;border:1px solid #e6e0ef;border-radius:9px;background:#f7f5fa;color:var(--muted);font-size:12.5px;line-height:1.5}
+.recall-time-banner.saved{border-color:#cde7d8;background:#f0f9f4;color:#2b6b49}
+.recall-time-banner.error{border-color:#f2cdd6;background:#fff5f7;color:#aa4962}
+.recall-time-banner button{flex:none;padding:4px 10px;font-size:12px}
 .recall-inline-literal{color:var(--ink);font-weight:400;user-select:none}
 .recall-inline-blank{display:inline;color:var(--ink);font-weight:400;padding:2px 5px;margin:0 2px;border-bottom:1.5px solid #c9c3d4;border-radius:4px 4px 1px 1px;background:#f9f8fb;outline:none;caret-color:#b45309;box-decoration-break:clone;-webkit-box-decoration-break:clone;transition:background-color .14s,border-color .14s,box-shadow .14s;cursor:text}
 .recall-inline-blank.is-empty{padding-left:5px;padding-right:52px;background:#f9f8fb;border-bottom:1.5px solid #c9c3d4}
