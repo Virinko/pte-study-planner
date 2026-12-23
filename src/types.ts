@@ -115,6 +115,7 @@ export interface AnswerEntry {
   phrases?: AnswerPhrase[];
   logicZh?: string[];
   metaTags?: string[];
+  speakerTarget?: string;
   notes?: string[];
   imageVersion?: string;
   createdAt: string;

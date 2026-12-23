@@ -479,6 +479,7 @@ async function saveAnswer() {
     phrases,
     logicZh,
     metaTags: editingOriginal.value?.metaTags,
+    speakerTarget: editingOriginal.value?.speakerTarget,
     notes: editingOriginal.value?.notes,
     createdAt: now,
     updatedAt: now,

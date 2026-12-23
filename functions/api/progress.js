@@ -117,6 +117,9 @@ function sanitizeOptionalAnswerFields(input) {
     const metaTags = [...new Set(input.metaTags.map((item) => item.trim()).filter(Boolean))];
     if (metaTags.length) fields.metaTags = metaTags;
   }
+  if (typeof input.speakerTarget === 'string' && input.speakerTarget.trim()) {
+    fields.speakerTarget = input.speakerTarget.trim();
+  }
   if (Array.isArray(input.notes)) {
     const notes = input.notes.map((item) => item.trim()).filter(Boolean);
     if (notes.length) fields.notes = notes;
@@ -140,6 +143,7 @@ function isDiAnswerEdit(entry) {
     || !isValidOptionalPhrases(entry.phrases)
     || !isValidOptionalStringList(entry.logicZh)
     || !isValidOptionalStringList(entry.metaTags)
+    || (entry.speakerTarget !== undefined && typeof entry.speakerTarget !== 'string')
     || !isValidOptionalStringList(entry.notes)) return false;
   return isValidOptionalImage(entry.image);
 }
@@ -161,7 +165,7 @@ function upsertDiAnswer(progress, input, timestamp) {
   };
   if (existing) {
     const cleaned = { ...existing };
-    for (const key of ['question', 'questionZh', 'answerZh', 'phrases', 'logicZh', 'metaTags', 'notes']) {
+    for (const key of ['question', 'questionZh', 'answerZh', 'phrases', 'logicZh', 'metaTags', 'speakerTarget', 'notes']) {
       if (Object.hasOwn(input, key)) delete cleaned[key];
     }
     return { answerEntries: entries.map((entry) => entry === existing ? { ...cleaned, ...fields } : entry) };
@@ -193,6 +197,7 @@ function isSyncAnswersPayload(payload) {
       || !isValidOptionalPhrases(item.phrases)
       || !isValidOptionalStringList(item.logicZh)
       || !isValidOptionalStringList(item.metaTags)
+      || (item.speakerTarget !== undefined && typeof item.speakerTarget !== 'string')
       || !isValidOptionalStringList(item.notes)
       || (item.sortOrder !== undefined && !Number.isSafeInteger(item.sortOrder))
       || !isValidOptionalImage(item.image)) return false;

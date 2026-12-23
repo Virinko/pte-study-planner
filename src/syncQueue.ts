@@ -114,6 +114,7 @@ export function sameDiAnswerContent(a: AnswerEntry | undefined, b: AnswerEntry |
     && equal(a?.phrases, b?.phrases)
     && equal(a?.logicZh, b?.logicZh)
     && equal(a?.metaTags, b?.metaTags)
+    && a?.speakerTarget === b?.speakerTarget
     && equal(a?.notes, b?.notes);
 }
 

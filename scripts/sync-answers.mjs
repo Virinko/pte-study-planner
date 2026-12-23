@@ -203,6 +203,15 @@ export function loadRtsEntries(projectDir = join(DEFAULT_SCRATCH_ROOT, 'pte-rts-
     const zhTitle = String(item.zhTitle || item.zh_title || '').trim();
     const title = enTitle && zhTitle ? `${enTitle} / ${zhTitle}` : enTitle || zhTitle || `RTS ${idx + 1}`;
     const answerLines = Array.isArray(item.answer) ? item.answer : [String(item.answer || '')];
+    const rawCategories = Array.isArray(item.metaTags)
+      ? item.metaTags
+      : Array.isArray(item.categories)
+        ? item.categories
+        : item.category || item.scene
+          ? [item.category || item.scene]
+          : [];
+    const metaTags = [...new Set(rawCategories.map((c) => String(c ?? '').trim()).filter(Boolean))];
+    const speakerTarget = String(item.speakerTarget || item.target || '').trim();
     return {
       title,
       platformRefs: [{ platform: '多墨', questionNumber: qNum }],
@@ -210,7 +219,8 @@ export function loadRtsEntries(projectDir = join(DEFAULT_SCRATCH_ROOT, 'pte-rts-
       ...(item.promptZh ? { questionZh: String(item.promptZh).trim() } : {}),
       answer: answerLines.map((line) => String(line).trim()).filter(Boolean).join('\n'),
       ...(item.answerZh ? { answerZh: String(item.answerZh).trim() } : {}),
-      ...(item.target ? { metaTags: [String(item.target).trim()] } : {}),
+      ...(metaTags.length ? { metaTags } : {}),
+      ...(speakerTarget ? { speakerTarget } : {}),
       sortOrder: Number.isSafeInteger(item.number) ? item.number : idx + 1,
     };
   });
@@ -248,7 +258,12 @@ function loadGenericJson(inputPath, defaultPlatform = '多墨', { includeImages 
       ...(item.answerZh ? { answerZh: String(item.answerZh).trim() } : {}),
       ...(normalizePhrases(item.phrases) ? { phrases: normalizePhrases(item.phrases) } : {}),
       ...(Array.isArray(item.logicZh || item.zh_logic) && (item.logicZh || item.zh_logic).length ? { logicZh: (item.logicZh || item.zh_logic).map(String) } : {}),
-      ...(Array.isArray(item.metaTags) && item.metaTags.length ? { metaTags: item.metaTags.map(String) } : item.type ? { metaTags: [String(item.type)] } : {}),
+      ...(Array.isArray(item.metaTags) && item.metaTags.length
+        ? { metaTags: item.metaTags.map(String) }
+        : item.category || item.scene || item.type
+          ? { metaTags: [String(item.category || item.scene || item.type)] }
+          : {}),
+      ...(item.speakerTarget || item.target ? { speakerTarget: String(item.speakerTarget || item.target).trim() } : {}),
       ...(Array.isArray(item.notes) && item.notes.length ? { notes: item.notes.map(String) } : {}),
       sortOrder: Number.isSafeInteger(item.sortOrder) ? item.sortOrder : Number.isSafeInteger(item.number) ? item.number : idx + 1,
       ...(image !== undefined ? { image } : {}),

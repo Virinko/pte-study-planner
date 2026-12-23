@@ -178,6 +178,8 @@ test('answer entries preserve shadowing fields and multi-type image versions', (
         questionZh: '中文题干',
         answer: 'English answer',
         answerZh: '中文答案',
+        metaTags: ['求助 / 借物'],
+        speakerTarget: 'Colleague（同事）',
         createdAt,
       },
     ],
@@ -193,5 +195,7 @@ test('answer entries preserve shadowing fields and multi-type image versions', (
   assert.deepEqual(rl.notes, ['备注一']);
   assert.equal(rts.questionZh, '中文题干');
   assert.equal(rts.answerZh, '中文答案');
+  assert.deepEqual(rts.metaTags, ['求助 / 借物']);
+  assert.equal(rts.speakerTarget, 'Colleague（同事）');
   assert.deepEqual(normalizeData(data), data);
 });

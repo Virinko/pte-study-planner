@@ -377,12 +377,15 @@ test('syncAnswers upserts with images, preserves unrelated types, enforces revis
         title: 'Fresh RL',
         platformRefs: [{ platform: '萤火虫', questionNumber: '041099' }],
         answer: 'Fresh RL answer.',
+        metaTags: ['求助 / 借物'],
+        speakerTarget: 'Colleague（同事）',
       }],
     },
   });
   assert.equal(replaceRl.status, 200);
   const res3 = await replaceRl.json();
   assert.deepEqual(res3.progress.answerEntries.filter((e) => e.examType === 'RL').map((e) => e.title), ['Fresh RL']);
+  assert.equal(res3.progress.answerEntries.find((e) => e.examType === 'RL')?.speakerTarget, 'Colleague（同事）');
   assert.equal(res3.progress.answerEntries.find((e) => e.id === 'we-keep')?.answer, 'WE body.');
   assert.equal((await getImage(rl1.imageVersion)).status, 404);
   assert.equal((await getImage(rl2.imageVersion)).status, 404);

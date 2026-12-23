@@ -12382,6 +12382,17 @@ dialog.settings-dialog form {
   font-weight: 500;
 }
 
+.shadowing-speaker-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f3f5f9;
+  color: #4b5568;
+  font-size: 12px;
+  font-weight: 500;
+}
+
 .shadowing-word-count {
   font-size: 12px;
   font-weight: 400;

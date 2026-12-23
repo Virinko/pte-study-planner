@@ -104,6 +104,8 @@ const typeEntries = computed(() => [...(props.data.answerEntries || [])]
   .filter((entry) => entry.examType === selectedType.value)
   .sort(compareAnswerOrder));
 
+const MAX_SIDEBAR_TAG_PILLS = 6;
+
 const availableTags = computed(() => {
   const tags = new Set<string>();
   for (const entry of typeEntries.value) {
@@ -111,7 +113,7 @@ const availableTags = computed(() => {
       if (tag.trim()) tags.add(tag.trim());
     }
   }
-  return tags.size ? ['全部', ...tags] : [];
+  return tags.size > 0 && tags.size <= MAX_SIDEBAR_TAG_PILLS ? ['全部', ...tags] : [];
 });
 
 watch(availableTags, (tags) => {
@@ -156,6 +158,8 @@ const visibleEntries = computed(() => {
       entry.question || '',
       entry.answer,
       ...entry.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber} ${ref.questionNumber}`),
+      ...(entry.metaTags || []),
+      entry.speakerTarget || '',
       ...(entry.phrases || []).flatMap((phrase) => [phrase.en, phrase.zh]),
     ].some((value) => value.toLocaleLowerCase().includes(keyword));
   });
@@ -566,6 +570,7 @@ onBeforeUnmount(() => {
                     {{ ref.platform }} #{{ ref.questionNumber }}
                   </span>
                   <span v-for="tag in currentEntry.metaTags || []" :key="tag" class="shadowing-meta-tag">{{ tag }}</span>
+                  <span v-if="currentEntry.speakerTarget" class="shadowing-speaker-tag">对象：{{ currentEntry.speakerTarget }}</span>
                   <span v-if="currentWordCount" class="shadowing-word-count shadowing-zh-only">· {{ currentWordCount }} 词</span>
                 </div>
                 <h3 class="shadowing-title-en">{{ currentGlobalNumber }} · {{ currentTitleParts.primary }}</h3>

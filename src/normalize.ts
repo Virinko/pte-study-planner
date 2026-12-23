@@ -217,6 +217,9 @@ function normalizeAnswerEntries(source: unknown): AnswerEntry[] {
       const phrases = normalizeAnswerPhrases(answer.phrases);
       const logicZh = normalizeStringList(answer.logicZh);
       const metaTags = normalizeStringList(answer.metaTags, true);
+      const speakerTarget = typeof answer.speakerTarget === 'string' && answer.speakerTarget.trim()
+        ? answer.speakerTarget.trim()
+        : undefined;
       const notes = normalizeStringList(answer.notes);
       const imageVersion = typeof answer.imageVersion === 'string' && answer.imageVersion.trim()
         ? answer.imageVersion.trim()
@@ -233,6 +236,7 @@ function normalizeAnswerEntries(source: unknown): AnswerEntry[] {
         ...(phrases ? { phrases } : {}),
         ...(logicZh ? { logicZh } : {}),
         ...(metaTags ? { metaTags } : {}),
+        ...(speakerTarget ? { speakerTarget } : {}),
         ...(notes ? { notes } : {}),
         ...(imageVersion ? { imageVersion } : {}),
         createdAt,
