@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { BookOpen, ChevronLeft, ChevronRight, Clock, Eye, EyeOff, Headphones, Pause, Play, RotateCcw, Save, Search } from '@lucide/vue';
 import DiAnswerImage from './DiAnswerImage.vue';
 import { todayIso } from './planner';
@@ -61,7 +61,7 @@ const selectedType = ref(savedPos.examType || 'DI');
 const selectedAnswerId = ref(savedPos.answerId || '');
 const search = ref('');
 const selectedTag = ref('全部');
-const selectedGroupIndex = ref(0);
+const navListRef = ref<HTMLElement | null>(null);
 const enOnly = ref(false);
 const hideImage = ref(false);
 const hidePrompt = ref(false);
@@ -122,35 +122,11 @@ watch(availableTags, (tags) => {
   }
 });
 
-const groups = computed(() => {
-  const total = typeEntries.value.length;
-  if (total <= GROUP_SIZE) return [];
-  const list: { index: number; label: string; start: number; end: number; count: number }[] = [];
-  for (let start = 0; start < total; start += GROUP_SIZE) {
-    const end = Math.min(total, start + GROUP_SIZE);
-    const pad = total >= 100 ? 3 : 2;
-    list.push({
-      index: list.length,
-      label: `第 ${String(start + 1).padStart(pad, '0')}–${String(end).padStart(pad, '0')} 题`,
-      start,
-      end,
-      count: end - start,
-    });
-  }
-  return list;
-});
-
 const isFiltering = computed(() => Boolean(search.value.trim()) || selectedTag.value !== '全部');
 
 const visibleEntries = computed(() => {
   const keyword = search.value.trim().toLocaleLowerCase();
-  const base = isFiltering.value || !groups.value.length
-    ? typeEntries.value
-    : typeEntries.value.slice(
-        (groups.value[selectedGroupIndex.value]?.start ?? 0),
-        (groups.value[selectedGroupIndex.value]?.end ?? typeEntries.value.length),
-      );
-  return base.filter((entry) => {
+  return typeEntries.value.filter((entry) => {
     if (selectedTag.value !== '全部' && !(entry.metaTags || []).includes(selectedTag.value)) return false;
     if (!keyword) return true;
     return [
@@ -164,6 +140,25 @@ const visibleEntries = computed(() => {
     ].some((value) => value.toLocaleLowerCase().includes(keyword));
   });
 });
+
+const showRangeDividers = computed(() => !isFiltering.value && visibleEntries.value.length > GROUP_SIZE);
+
+function rangeDividerLabel(index: number) {
+  const total = visibleEntries.value.length;
+  const pad = total >= 100 ? 3 : 2;
+  const start = String(index + 1).padStart(pad, '0');
+  const end = String(Math.min(total, index + GROUP_SIZE)).padStart(pad, '0');
+  return `第 ${start}–${end} 题`;
+}
+
+function scrollActiveIntoView(behavior: ScrollBehavior = 'smooth') {
+  nextTick(() => {
+    const activeEl = navListRef.value?.querySelector('.shadowing-nav-item.is-active');
+    if (activeEl instanceof HTMLElement) {
+      activeEl.scrollIntoView({ block: 'nearest', behavior });
+    }
+  });
+}
 
 const currentEntry = computed<AnswerEntry | null>(() => {
   if (!visibleEntries.value.length) return null;
@@ -245,34 +240,27 @@ watch(() => props.target, (target) => {
   }
   if (target.answerId) {
     selectedAnswerId.value = target.answerId;
-    const idx = typeEntries.value.findIndex((entry) => entry.id === target.answerId);
-    if (idx >= 0) selectedGroupIndex.value = Math.floor(idx / GROUP_SIZE);
-  } else {
-    selectedGroupIndex.value = 0;
   }
+  scrollActiveIntoView('auto');
 }, { immediate: true });
+
+watch(() => props.active, (active) => {
+  if (active) scrollActiveIntoView('auto');
+});
 
 function selectExamType(type: string) {
   if (selectedType.value === type) return;
   selectedType.value = type;
   search.value = '';
   selectedTag.value = '全部';
-  selectedGroupIndex.value = 0;
   selectedAnswerId.value = '';
   timerStatus.value = '';
   timerError.value = false;
-}
-
-function selectGroup(index: number) {
-  selectedGroupIndex.value = index;
-  const first = typeEntries.value[index * GROUP_SIZE];
-  if (first) selectedAnswerId.value = first.id;
+  scrollActiveIntoView('auto');
 }
 
 function selectEntry(entry: AnswerEntry) {
   selectedAnswerId.value = entry.id;
-  const idx = typeEntries.value.findIndex((item) => item.id === entry.id);
-  if (idx >= 0 && groups.value.length) selectedGroupIndex.value = Math.floor(idx / GROUP_SIZE);
 }
 
 function stepEntry(delta: -1 | 1) {
@@ -280,27 +268,13 @@ function stepEntry(delta: -1 | 1) {
   const nextIndex = currentIndexInVisible.value + delta;
   if (nextIndex >= 0 && nextIndex < list.length) {
     selectEntry(list[nextIndex]);
+    scrollActiveIntoView('smooth');
     window.scrollTo({ top: 0, behavior: 'smooth' });
-    return;
-  }
-  if (!isFiltering.value && groups.value.length) {
-    const nextGroup = selectedGroupIndex.value + delta;
-    if (nextGroup >= 0 && nextGroup < groups.value.length) {
-      selectedGroupIndex.value = nextGroup;
-      const slice = typeEntries.value.slice(groups.value[nextGroup].start, groups.value[nextGroup].end);
-      const target = delta > 0 ? slice[0] : slice[slice.length - 1];
-      if (target) {
-        selectedAnswerId.value = target.id;
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-    }
   }
 }
 
-const canStepPrev = computed(() => currentIndexInVisible.value > 0
-  || (!isFiltering.value && groups.value.length > 0 && selectedGroupIndex.value > 0));
-const canStepNext = computed(() => (currentIndexInVisible.value >= 0 && currentIndexInVisible.value < visibleEntries.value.length - 1)
-  || (!isFiltering.value && groups.value.length > 0 && selectedGroupIndex.value < groups.value.length - 1));
+const canStepPrev = computed(() => currentIndexInVisible.value > 0);
+const canStepNext = computed(() => currentIndexInVisible.value >= 0 && currentIndexInVisible.value < visibleEntries.value.length - 1);
 
 function platformClass(platform: PracticePlatform) {
   if (platform === '多墨') return 'is-duomo';
@@ -481,18 +455,6 @@ onBeforeUnmount(() => {
           <input v-model="search" type="search" placeholder="搜索标题、题号、词组或正文…" aria-label="搜索跟读题目">
         </label>
 
-        <select
-          v-if="groups.length && !isFiltering"
-          :value="selectedGroupIndex"
-          class="shadowing-group-select"
-          aria-label="选择题组"
-          @change="selectGroup(Number(($event.target as HTMLSelectElement).value))"
-        >
-          <option v-for="group in groups" :key="group.index" :value="group.index">
-            {{ group.label }}（{{ group.count }} 题）
-          </option>
-        </select>
-
         <div v-if="availableTags.length" class="shadowing-tag-filters" role="group" aria-label="按标签筛选">
           <button
             v-for="tag in availableTags"
@@ -507,21 +469,24 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="visibleEntries.length" class="shadowing-nav-list">
-          <button
-            v-for="entry in visibleEntries"
-            :key="entry.id"
-            type="button"
-            class="shadowing-nav-item"
-            :class="{ 'is-active': currentEntry?.id === entry.id }"
-            @click="selectEntry(entry)"
-          >
-            <span class="shadowing-nav-num">{{ entryNumberLabel(entry) }}</span>
-            <span class="shadowing-nav-title">{{ splitTitleParts(entry.title).primary }}</span>
-            <span v-if="entry.imageVersion || entry.phrases?.length" class="shadowing-nav-flags">
-              {{ [entry.imageVersion ? '图' : '', entry.phrases?.length ? '词' : ''].filter(Boolean).join('·') }}
-            </span>
-          </button>
+        <div v-if="visibleEntries.length" ref="navListRef" class="shadowing-nav-list">
+          <template v-for="(entry, index) in visibleEntries" :key="entry.id">
+            <div v-if="showRangeDividers && index % GROUP_SIZE === 0" class="shadowing-range-divider" aria-hidden="true">
+              {{ rangeDividerLabel(index) }}
+            </div>
+            <button
+              type="button"
+              class="shadowing-nav-item"
+              :class="{ 'is-active': currentEntry?.id === entry.id }"
+              @click="selectEntry(entry)"
+            >
+              <span class="shadowing-nav-num">{{ entryNumberLabel(entry) }}</span>
+              <span class="shadowing-nav-title">{{ splitTitleParts(entry.title).primary }}</span>
+              <span v-if="entry.imageVersion || entry.phrases?.length" class="shadowing-nav-flags">
+                {{ [entry.imageVersion ? '图' : '', entry.phrases?.length ? '词' : ''].filter(Boolean).join('·') }}
+              </span>
+            </button>
+          </template>
         </div>
         <p v-else class="shadowing-nav-empty">没有符合条件的题目</p>
       </aside>

@@ -12113,17 +12113,30 @@ dialog.settings-dialog form {
   outline: none;
 }
 
-.shadowing-group-select {
-  width: 100%;
-  padding: 7px 10px;
-  border-radius: 9px;
-  border: 1px solid #e2dce9;
-  background: #ffffff;
-  color: #1e2433;
-  font: inherit;
-  font-size: 13px;
+.shadowing-range-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 6px 4px;
+  margin-top: 2px;
+  font-size: 11px;
   font-weight: 500;
-  cursor: pointer;
+  color: #9ba3b4;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.shadowing-range-divider:first-child {
+  padding-top: 2px;
+  margin-top: 0;
+}
+
+.shadowing-range-divider::after {
+  content: '';
+  flex: 1 1 auto;
+  height: 1px;
+  background: #f0ecf6;
 }
 
 .shadowing-tag-filters {
