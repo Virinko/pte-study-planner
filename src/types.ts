@@ -99,13 +99,23 @@ export interface PlatformQuestionRef {
   platform: PracticePlatform;
   questionNumber: string;
 }
+export interface AnswerPhrase {
+  en: string;
+  zh: string;
+}
 export interface AnswerEntry {
   id: string;
   examType: string;
   platformRefs: PlatformQuestionRef[];
   title: string;
   question?: string;
+  questionZh?: string;
   answer: string;
+  answerZh?: string;
+  phrases?: AnswerPhrase[];
+  logicZh?: string[];
+  metaTags?: string[];
+  notes?: string[];
   imageVersion?: string;
   createdAt: string;
   updatedAt?: string;

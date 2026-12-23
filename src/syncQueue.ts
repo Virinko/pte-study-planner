@@ -30,7 +30,7 @@ export function describe(op: Operation) {
     case 'step': return `${JSON.parse(op.step.scope)[1]} ${op.step.delta > 0 ? '+' : ''}${op.step.delta} 题`;
     case 'timer': return `${op.entry.taskName} · ${Math.floor(op.entry.durationSeconds / 60)} 分 ${op.entry.durationSeconds % 60} 秒${op.step ? ' · +' + op.step.delta + ' 题' : ''}`;
     case 'rts': return `导入 ${op.answers.length} 条 RTS 答案`;
-    case 'di': return 'DI · ' + op.entry.title;
+    case 'di': return `${op.entry.examType || 'DI'} · ${op.entry.title}`;
     case 'edit': return [...new Set(op.edits.map(item => labels[item.part]))].join('、');
   }
 }
@@ -103,8 +103,18 @@ export function timerScope(data: StudyData, entry: StudyTimeEntry) {
 }
 
 export function sameDiAnswerContent(a: AnswerEntry | undefined, b: AnswerEntry | undefined) {
-  return a?.title === b?.title && a?.answer === b?.answer && a?.imageVersion === b?.imageVersion
-    && equal(a?.platformRefs, b?.platformRefs);
+  return a?.examType === b?.examType
+    && a?.title === b?.title
+    && a?.question === b?.question
+    && a?.questionZh === b?.questionZh
+    && a?.answer === b?.answer
+    && a?.answerZh === b?.answerZh
+    && a?.imageVersion === b?.imageVersion
+    && equal(a?.platformRefs, b?.platformRefs)
+    && equal(a?.phrases, b?.phrases)
+    && equal(a?.logicZh, b?.logicZh)
+    && equal(a?.metaTags, b?.metaTags)
+    && equal(a?.notes, b?.notes);
 }
 
 export function project(data: StudyData, item: Pending): StudyData | null {
@@ -154,7 +164,9 @@ export function project(data: StudyData, item: Pending): StudyData | null {
     case 'di': {
       const old = data.answerEntries.find(entry => entry.id === op.entry.id);
       if (!sameDiAnswerContent(old, op.original)) return null;
-      const entry = old ? { ...old, ...op.entry, createdAt: old.createdAt } : op.entry;
+      const entry = old
+        ? { ...op.entry, createdAt: old.createdAt, sortOrder: old.sortOrder }
+        : op.entry;
       return { ...data, answerEntries: old ? data.answerEntries.map(value => value === old ? entry : value) : [entry, ...data.answerEntries] };
     }
     case 'rts': {
@@ -177,7 +189,16 @@ export function uploadBody(data: StudyData, batch: Pending[], baseRevision: numb
       const relatedChanges = linked && op.related ? Object.fromEntries(op.related.map(({ part }) => [part, linked[part]])) : undefined;
       return { ...base, timerEntry: op.entry, focusStep: op.step, relatedChanges };
     }
-    case 'di': return { ...base, diAnswer: { ...op.entry, edit: !!op.original, image: op.image?.split(',')[1] ?? op.image } };
+    case 'di': {
+      const cleared = op.original ? {
+        ...(op.original.question && !op.entry.question ? { question: '' } : {}),
+        ...(op.original.questionZh && !op.entry.questionZh ? { questionZh: '' } : {}),
+        ...(op.original.answerZh && !op.entry.answerZh ? { answerZh: '' } : {}),
+        ...(op.original.phrases?.length && !op.entry.phrases?.length ? { phrases: [] } : {}),
+        ...(op.original.logicZh?.length && !op.entry.logicZh?.length ? { logicZh: [] } : {}),
+      } : {};
+      return { ...base, diAnswer: { ...op.entry, ...cleared, edit: !!op.original, image: op.image?.split(',')[1] ?? op.image } };
+    }
     case 'rts': return { ...base, rtsAnswers: op.answers };
     case 'edit': {
       const next = project(data, batch[0]);

@@ -172,6 +172,30 @@ function normalizeDailyNoteEntry(source: unknown, fallbackDate: string): DailyNo
   };
 }
 
+function normalizeAnswerPhrases(source: unknown): AnswerEntry['phrases'] {
+  if (!Array.isArray(source)) return undefined;
+  const phrases = source
+    .map((item) => {
+      if (Array.isArray(item)) {
+        return { en: String(item[0] ?? '').trim(), zh: String(item[1] ?? '').trim() };
+      }
+      if (item && typeof item === 'object') {
+        const record = item as { en?: unknown; zh?: unknown };
+        return { en: String(record.en ?? '').trim(), zh: String(record.zh ?? '').trim() };
+      }
+      return { en: '', zh: '' };
+    })
+    .filter((item) => item.en);
+  return phrases.length ? phrases : undefined;
+}
+
+function normalizeStringList(source: unknown, dedupe = false): string[] | undefined {
+  if (!Array.isArray(source)) return undefined;
+  const items = source.map((item) => String(item ?? '').trim()).filter(Boolean);
+  const result = dedupe ? [...new Set(items)] : items;
+  return result.length ? result : undefined;
+}
+
 function normalizeAnswerEntries(source: unknown): AnswerEntry[] {
   if (!Array.isArray(source)) return [];
   const entries = source
@@ -187,14 +211,30 @@ function normalizeAnswerEntries(source: unknown): AnswerEntry[] {
           questionNumber: String(ref?.questionNumber || '').trim(),
         }))
         .filter((ref) => ref.questionNumber);
+      const question = typeof answer.question === 'string' && answer.question.trim() ? answer.question.trim() : undefined;
+      const questionZh = typeof answer.questionZh === 'string' && answer.questionZh.trim() ? answer.questionZh.trim() : undefined;
+      const answerZh = typeof answer.answerZh === 'string' && answer.answerZh.trim() ? answer.answerZh.trim() : undefined;
+      const phrases = normalizeAnswerPhrases(answer.phrases);
+      const logicZh = normalizeStringList(answer.logicZh);
+      const metaTags = normalizeStringList(answer.metaTags, true);
+      const notes = normalizeStringList(answer.notes);
+      const imageVersion = typeof answer.imageVersion === 'string' && answer.imageVersion.trim()
+        ? answer.imageVersion.trim()
+        : undefined;
       return {
         id: answer.id || crypto.randomUUID(),
         examType: answer.examType?.trim() || 'DI',
         platformRefs,
         title: answer.title?.trim() || '未命名答案',
-        question: typeof answer.question === 'string' ? answer.question.trim() : undefined,
+        ...(question ? { question } : {}),
+        ...(questionZh ? { questionZh } : {}),
         answer: answer.answer || '',
-        ...(answer.examType?.trim() === 'DI' && typeof answer.imageVersion === 'string' ? { imageVersion: answer.imageVersion } : {}),
+        ...(answerZh ? { answerZh } : {}),
+        ...(phrases ? { phrases } : {}),
+        ...(logicZh ? { logicZh } : {}),
+        ...(metaTags ? { metaTags } : {}),
+        ...(notes ? { notes } : {}),
+        ...(imageVersion ? { imageVersion } : {}),
         createdAt,
         updatedAt: answer.updatedAt,
         sortOrder: Number.isFinite(answer.sortOrder) ? Math.floor(answer.sortOrder as number) : undefined,

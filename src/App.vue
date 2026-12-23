@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { BookOpen, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
+import { BookOpen, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Clock, Copy, Ellipsis, ChartColumn, Headphones, NotebookPen, Library, PenLine, Hourglass, Minus, Pause, Play, Plus, RotateCcw, Save, Sparkles, Trash2, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import RecallPage from './RecallPage.vue';
+import ShadowingPage, { type ShadowingTarget } from './ShadowingPage.vue';
 import FamiliarityPill from './FamiliarityPill.vue';
 import FloatingTimer from './FloatingTimer.vue';
 import ProgressPage from './ProgressPage.vue';
@@ -43,6 +44,7 @@ const tabs = [
   ['notes', '每日备注'],
   ['answers', '答案库'],
   ['recall', '默写检查'],
+  ['shadowing', '跟读练习'],
 ] as const;
 const sidebarItems: { key: (typeof tabs)[number][0]; label: string; icon: typeof CalendarDays }[] = [
   { key: 'today', label: '今日任务', icon: ClipboardList },
@@ -51,6 +53,7 @@ const sidebarItems: { key: (typeof tabs)[number][0]; label: string; icon: typeof
   { key: 'notes', label: '每日备注', icon: NotebookPen },
   { key: 'answers', label: '答案库', icon: Library },
   { key: 'recall', label: '默写检查', icon: PenLine },
+  { key: 'shadowing', label: '跟读练习', icon: Headphones },
 ];
 type PomodoroDurationSeconds = 5 | 1500 | 1800 | 2700;
 type PomodoroStage = 'focus' | 'break';
@@ -239,6 +242,16 @@ function loadRunningPomodoro(): RunningPomodoro | null {
 const data = ref<StudyData>(load());
 const tab = ref<(typeof tabs)[number][0]>('today');
 const recallReviewTarget = ref<RecallReviewTarget | null>(null);
+const shadowingTarget = ref<ShadowingTarget | null>(null);
+
+function openShadowingFromAnswers(payload: { examType: string; answerId?: string }) {
+  shadowingTarget.value = {
+    requestId: crypto.randomUUID(),
+    examType: payload.examType,
+    answerId: payload.answerId,
+  };
+  tab.value = 'shadowing';
+}
 const manualAmounts = ref<Record<string, number>>({});
 const reviewAmounts = ref<Record<string, number>>({});
 const selectedReviewSubItems = ref<Record<string, string[]>>({});
@@ -3701,6 +3714,16 @@ const settingsCallbacks = {
       </section>
     </dialog>
     <RecallPage v-show="tab === 'recall'" :data="data" :active="tab === 'recall'" :today-task-ids="activeTodayTaskRows.map(task => task.id)" :save-progress="saveLocal" :review-target="recallReviewTarget" @advance-review="advanceRecallReview" @return-review="tab = 'today'" />
+    <ShadowingPage
+      v-show="tab === 'shadowing'"
+      :active="tab === 'shadowing'"
+      :data="data"
+      :today-task-ids="activeTodayTaskRows.map(task => task.id)"
+      :save-progress="saveLocal"
+      :app-password="appPassword"
+      :pending-images="pendingImages"
+      :target="shadowingTarget"
+    />
 
     <section v-if="tab === 'today'" class="page dashboard-page">
       <section class="dashboard-card today-card">
@@ -4536,6 +4559,7 @@ const settingsCallbacks = {
       :pending-images="pendingImages"
       :save-di-answer-to-cloud="saveDiAnswerToCloud"
       :save-rts-import-to-cloud="saveRtsImportToCloud"
+      @open-shadowing="openShadowingFromAnswers"
     />
 
     <div v-if="reviewCalendarTask" class="modal review-calendar-modal" role="dialog" aria-modal="true" aria-labelledby="review-calendar-title" @click.self="closeReviewCalendar" @keydown.esc="closeReviewCalendar">

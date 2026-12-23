@@ -243,3 +243,147 @@ test('mock timer appends separate sessions while preserving the schedule and leg
   assert.deepEqual(progress.timeLogs[date].map((log) => log.type), ['task', 'mock', 'mock']);
   assert.deepEqual(progress.timeLogs[date].slice(1).map((log) => log.mockExamId), [mock.id, mock.id]);
 });
+
+
+test('syncAnswers upserts with images, preserves unrelated types, enforces revisions, and deduplicates retries', async () => {
+  const existingWe = {
+    id: 'we-keep', examType: 'WE', title: 'Keep WE Essay', question: 'Essay prompt',
+    answer: 'WE body.', platformRefs: [{ platform: '多墨', questionNumber: '9001' }], sortOrder: 1,
+    createdAt: '2026-11-20T00:00:00.000Z',
+  };
+  const existingRl = {
+    id: 'rl-existing', examType: 'RL', title: 'Old RL Title',
+    answer: 'Old RL answer.', platformRefs: [{ platform: '萤火虫', questionNumber: '041001' }], sortOrder: 1,
+    createdAt: '2026-11-21T00:00:00.000Z',
+  };
+  const backup = JSON.stringify({ ...JSON.parse(raw), answerEntries: [existingWe, existingRl] });
+  const env = {
+    APP_PASSWORD: password,
+    MIGRATION_SHA256: createHash('sha256').update(backup).digest('hex'),
+    PROGRESS_DB: new TestD1(),
+    PROGRESS_KV: { get: async () => backup },
+  };
+  const get = () => onRequestGet({ request: request('GET'), env });
+  const post = (body) => onRequestPost({ request: request('POST', body), env });
+  const getImage = (version) => onRequestGet({
+    request: new Request(`https://test.example/api/progress?diImage=${version}`, {
+      headers: { 'x-app-password': password },
+    }), env,
+  });
+
+  await get();
+
+  // Reject invalid syncAnswers payloads (426)
+  assert.equal((await post({
+    mutationId: crypto.randomUUID(), baseRevision: 1,
+    syncAnswers: { examType: 'RL', entries: [] },
+  })).status, 426);
+  assert.equal((await post({
+    mutationId: crypto.randomUUID(), baseRevision: 1,
+    syncAnswers: {
+      examType: 'RL',
+      entries: [
+        { title: 'A', answer: 'A', platformRefs: [{ platform: '萤火虫', questionNumber: '041001' }] },
+        { title: 'B', answer: 'B', platformRefs: [{ platform: '萤火虫', questionNumber: '#041001' }] },
+      ],
+    },
+  })).status, 426);
+
+  // Incremental upsert: updates existing RL (#041001) + adds new RL (#041011) with image & logicZh
+  const batch1 = {
+    mutationId: crypto.randomUUID(),
+    baseRevision: 1,
+    syncAnswers: {
+      examType: 'RL',
+      entries: [
+        {
+          title: 'Australian Export / 澳大利亚出口',
+          platformRefs: [{ platform: '萤火虫', questionNumber: '#041001' }],
+          answer: 'Sentence 1.\nSentence 2.',
+          phrases: [{ en: 'Australians', zh: '澳大利亚人' }],
+          metaTags: ['近似音频'],
+          image: '/9j/2Q==',
+        },
+        {
+          title: 'Monkey and Typewriter / 猴子打字',
+          platformRefs: [{ platform: '萤火虫', questionNumber: '041011' }],
+          answer: 'This lecture provides information about **chance**.',
+          phrases: [{ en: 'the monkey', zh: '猴子' }],
+          logicZh: ['第一步逻辑', '第二步逻辑'],
+          metaTags: ['原音频'],
+          notes: ['原词组无误'],
+          image: '/9j/AAD/2Q==',
+        },
+      ],
+    },
+  };
+  const saved1 = await post(batch1);
+  assert.equal(saved1.status, 200);
+  const res1 = await saved1.json();
+  assert.equal(res1.revision, 2);
+  // Idempotent retry with same mutationId returns identical revision without duplication
+  const retry1 = await post(batch1);
+  assert.equal(retry1.status, 200);
+  assert.equal((await retry1.json()).revision, 2);
+
+  // Stale baseRevision fails with 409
+  assert.equal((await post({ ...batch1, mutationId: crypto.randomUUID(), baseRevision: 1 })).status, 409);
+
+  const rl1 = res1.progress.answerEntries.find((entry) => entry.id === 'rl-existing');
+  const rl2 = res1.progress.answerEntries.find((entry) => entry.title.includes('Monkey'));
+  const we = res1.progress.answerEntries.find((entry) => entry.id === 'we-keep');
+  assert.ok(rl1 && rl2 && we);
+  assert.equal(rl1.createdAt, existingRl.createdAt);
+  assert.equal(rl1.title, 'Australian Export / 澳大利亚出口');
+  assert.deepEqual(rl1.phrases, [{ en: 'Australians', zh: '澳大利亚人' }]);
+  assert.ok(rl1.imageVersion);
+  assert.ok(rl2.imageVersion);
+  assert.notEqual(rl1.imageVersion, rl2.imageVersion);
+  assert.deepEqual(rl2.logicZh, ['第一步逻辑', '第二步逻辑']);
+  assert.equal((await getImage(rl1.imageVersion)).status, 200);
+  assert.equal((await getImage(rl2.imageVersion)).status, 200);
+  assert.equal(we.answer, 'WE body.');
+  assert.deepEqual(res1.progress.tasks, [{ id: 'one', done: 1 }]);
+
+  // Text-only update preserves existing RL image
+  const updateTextOnly = await post({
+    mutationId: crypto.randomUUID(),
+    baseRevision: 2,
+    syncAnswers: {
+      examType: 'RL',
+      entries: [{
+        title: 'Australian Export / 澳大利亚出口',
+        platformRefs: [{ platform: '萤火虫', questionNumber: '041001' }],
+        answer: 'Updated sentence.',
+        phrases: [{ en: 'Australians', zh: '澳大利亚人' }],
+      }],
+    },
+  });
+  assert.equal(updateTextOnly.status, 200);
+  const res2 = await updateTextOnly.json();
+  const rl1After = res2.progress.answerEntries.find((entry) => entry.id === 'rl-existing');
+  assert.equal(rl1After.answer, 'Updated sentence.');
+  assert.equal(rl1After.imageVersion, rl1.imageVersion);
+  assert.equal((await getImage(rl1.imageVersion)).status, 200);
+
+  // replaceExamType: true replaces ONLY RL and cleans up old RL images while keeping WE untouched
+  const replaceRl = await post({
+    mutationId: crypto.randomUUID(),
+    baseRevision: 3,
+    syncAnswers: {
+      examType: 'RL',
+      replaceExamType: true,
+      entries: [{
+        title: 'Fresh RL',
+        platformRefs: [{ platform: '萤火虫', questionNumber: '041099' }],
+        answer: 'Fresh RL answer.',
+      }],
+    },
+  });
+  assert.equal(replaceRl.status, 200);
+  const res3 = await replaceRl.json();
+  assert.deepEqual(res3.progress.answerEntries.filter((e) => e.examType === 'RL').map((e) => e.title), ['Fresh RL']);
+  assert.equal(res3.progress.answerEntries.find((e) => e.id === 'we-keep')?.answer, 'WE body.');
+  assert.equal((await getImage(rl1.imageVersion)).status, 404);
+  assert.equal((await getImage(rl2.imageVersion)).status, 404);
+});

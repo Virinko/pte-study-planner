@@ -151,3 +151,47 @@ test('weekday/weekend schedule fields and day-type overrides normalize safely an
 
   assert.deepEqual(normalizeData(data), data);
 });
+
+
+test('answer entries preserve shadowing fields and multi-type image versions', () => {
+  const data = normalizeData({
+    answerEntries: [
+      {
+        id: 'rl-1',
+        examType: 'RL',
+        title: 'Monkey and Typewriter / 猴子打字',
+        platformRefs: [{ platform: '萤火虫', questionNumber: '041011' }],
+        answer: 'This lecture provides information about **chance**.',
+        phrases: [['the monkey', '猴子'], { en: 'run the numbers', zh: '计算一下' }, { en: ' ', zh: '空' }],
+        logicZh: ['第一步', '  ', '第二步'],
+        metaTags: ['原音频', '原音频'],
+        notes: ['备注一'],
+        imageVersion: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        createdAt,
+      },
+      {
+        id: 'rts-1',
+        examType: 'RTS',
+        title: 'Ask for Help / 向同事寻求帮助',
+        platformRefs: [{ platform: '多墨', questionNumber: '11129' }],
+        question: 'English prompt',
+        questionZh: '中文题干',
+        answer: 'English answer',
+        answerZh: '中文答案',
+        createdAt,
+      },
+    ],
+  });
+  const [rl, rts] = data.answerEntries;
+  assert.equal(rl.imageVersion, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+  assert.deepEqual(rl.phrases, [
+    { en: 'the monkey', zh: '猴子' },
+    { en: 'run the numbers', zh: '计算一下' },
+  ]);
+  assert.deepEqual(rl.logicZh, ['第一步', '第二步']);
+  assert.deepEqual(rl.metaTags, ['原音频']);
+  assert.deepEqual(rl.notes, ['备注一']);
+  assert.equal(rts.questionZh, '中文题干');
+  assert.equal(rts.answerZh, '中文答案');
+  assert.deepEqual(normalizeData(data), data);
+});

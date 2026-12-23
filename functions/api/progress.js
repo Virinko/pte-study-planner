@@ -8,8 +8,9 @@ const PART_NAMES = new Set([
   'progressRestarts',
 ]);
 const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
-const ANSWER_PLATFORMS = new Set(['多墨', '萤火虫', '猩际']);
+const ANSWER_PLATFORMS = new Set(['多墨', '萤火虫', '猩际', '影子三千']);
 const MAX_DI_IMAGE_BASE64_LENGTH = 1024 * 1024;
+const MAX_SYNC_ANSWERS_BATCH = 30;
 
 const json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
@@ -81,35 +82,209 @@ function isRtsAnswer(entry) {
     && entry.platformRefs.every((ref) => rtsQuestionNumber(ref.questionNumber));
 }
 
-function isDiEntry(entry) {
-  return entry && (typeof entry.examType === 'string' ? entry.examType.trim() || 'DI' : 'DI') === 'DI';
-}
-
-function isDiAnswerEdit(entry) {
-  if (!hasAnswerFields(entry) || typeof entry.edit !== 'boolean' || typeof entry.id !== 'string'
-    || !entry.id.trim() || (!entry.edit && !UUID_PATTERN.test(entry.id))) return false;
-  const image = entry.image;
+function isValidOptionalImage(image) {
   return image === undefined || image === null || (typeof image === 'string'
     && image.length <= MAX_DI_IMAGE_BASE64_LENGTH && image.length % 4 === 0
     && image.startsWith('/9j/') && /^[A-Za-z0-9+/]+={0,2}$/.test(image));
 }
 
+function isValidOptionalPhrases(phrases) {
+  return phrases === undefined || (Array.isArray(phrases) && phrases.every((item) => item && typeof item === 'object'
+    && typeof item.en === 'string' && item.en.trim()
+    && (item.zh === undefined || typeof item.zh === 'string')));
+}
+
+function isValidOptionalStringList(list) {
+  return list === undefined || (Array.isArray(list) && list.every((item) => typeof item === 'string'));
+}
+
+function sanitizeOptionalAnswerFields(input) {
+  const fields = {};
+  if (typeof input.question === 'string' && input.question.trim()) fields.question = input.question.trim();
+  if (typeof input.questionZh === 'string' && input.questionZh.trim()) fields.questionZh = input.questionZh.trim();
+  if (typeof input.answerZh === 'string' && input.answerZh.trim()) fields.answerZh = input.answerZh.trim();
+  if (Array.isArray(input.phrases)) {
+    const phrases = input.phrases
+      .map((item) => ({ en: String(item.en ?? '').trim(), zh: String(item.zh ?? '').trim() }))
+      .filter((item) => item.en);
+    if (phrases.length) fields.phrases = phrases;
+  }
+  if (Array.isArray(input.logicZh)) {
+    const logicZh = input.logicZh.map((item) => item.trim()).filter(Boolean);
+    if (logicZh.length) fields.logicZh = logicZh;
+  }
+  if (Array.isArray(input.metaTags)) {
+    const metaTags = [...new Set(input.metaTags.map((item) => item.trim()).filter(Boolean))];
+    if (metaTags.length) fields.metaTags = metaTags;
+  }
+  if (Array.isArray(input.notes)) {
+    const notes = input.notes.map((item) => item.trim()).filter(Boolean);
+    if (notes.length) fields.notes = notes;
+  }
+  return fields;
+}
+
+function isDiEntry(entry) {
+  const type = typeof entry?.examType === 'string' ? entry.examType.trim() || 'DI' : 'DI';
+  return Boolean(entry) && (type === 'DI' || type === 'RL');
+}
+
+function isDiAnswerEdit(entry) {
+  const examType = entry?.examType === undefined ? 'DI' : (typeof entry.examType === 'string' ? entry.examType.trim() : '');
+  if (!hasAnswerFields(entry) || typeof entry.edit !== 'boolean' || typeof entry.id !== 'string'
+    || !entry.id.trim() || (!entry.edit && !UUID_PATTERN.test(entry.id))
+    || !examType || (examType !== 'DI' && examType !== 'RL')
+    || (entry.question !== undefined && typeof entry.question !== 'string')
+    || (entry.questionZh !== undefined && typeof entry.questionZh !== 'string')
+    || (entry.answerZh !== undefined && typeof entry.answerZh !== 'string')
+    || !isValidOptionalPhrases(entry.phrases)
+    || !isValidOptionalStringList(entry.logicZh)
+    || !isValidOptionalStringList(entry.metaTags)
+    || !isValidOptionalStringList(entry.notes)) return false;
+  return isValidOptionalImage(entry.image);
+}
+
 function upsertDiAnswer(progress, input, timestamp) {
   const entries = progress.answerEntries || [];
+  const targetType = typeof input.examType === 'string' && input.examType.trim() ? input.examType.trim() : 'DI';
   const existing = entries.find((entry) => entry.id === input.id);
-  if (input.edit ? !isDiEntry(existing) : Boolean(existing)) return null;
+  if (input.edit ? (!existing || (existing.examType?.trim() || 'DI') !== targetType) : Boolean(existing)) return null;
+  const optionalFields = sanitizeOptionalAnswerFields(input);
   const fields = {
     id: input.id,
-    examType: 'DI',
+    examType: targetType,
     title: input.title.trim(),
     answer: input.answer.trim(),
     platformRefs: input.platformRefs.map(({ platform, questionNumber }) => ({ platform, questionNumber: questionNumber.trim() })),
+    ...optionalFields,
     updatedAt: timestamp,
   };
-  if (existing) return { answerEntries: entries.map((entry) => entry === existing ? { ...entry, ...fields } : entry) };
-  const firstOrder = entries.reduce((order, entry) => isDiEntry(entry) && Number.isFinite(entry.sortOrder)
+  if (existing) {
+    const cleaned = { ...existing };
+    for (const key of ['question', 'questionZh', 'answerZh', 'phrases', 'logicZh', 'metaTags', 'notes']) {
+      if (Object.hasOwn(input, key)) delete cleaned[key];
+    }
+    return { answerEntries: entries.map((entry) => entry === existing ? { ...cleaned, ...fields } : entry) };
+  }
+  const firstOrder = entries.reduce((order, entry) => (entry?.examType?.trim() || 'DI') === targetType && Number.isFinite(entry.sortOrder)
     ? Math.min(order, Math.floor(entry.sortOrder)) : order, 0);
   return { answerEntries: [{ ...fields, createdAt: timestamp, sortOrder: firstOrder - 1 }, ...entries] };
+}
+
+function isSyncAnswersPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const examType = typeof payload.examType === 'string' ? payload.examType.trim() : '';
+  const replaceExamType = payload.replaceExamType ?? false;
+  if (!examType || examType.length > 24 || typeof replaceExamType !== 'boolean') return false;
+  if (!Array.isArray(payload.entries) || payload.entries.length > MAX_SYNC_ANSWERS_BATCH) return false;
+  if (!replaceExamType && payload.entries.length === 0) return false;
+  const seenRefs = new Set();
+  const seenIds = new Set();
+  for (const item of payload.entries) {
+    if (!hasAnswerFields(item)) return false;
+    if (item.id !== undefined && (typeof item.id !== 'string' || !UUID_PATTERN.test(item.id))) return false;
+    if (item.id) {
+      if (seenIds.has(item.id)) return false;
+      seenIds.add(item.id);
+    }
+    if ((item.question !== undefined && typeof item.question !== 'string')
+      || (item.questionZh !== undefined && typeof item.questionZh !== 'string')
+      || (item.answerZh !== undefined && typeof item.answerZh !== 'string')
+      || !isValidOptionalPhrases(item.phrases)
+      || !isValidOptionalStringList(item.logicZh)
+      || !isValidOptionalStringList(item.metaTags)
+      || !isValidOptionalStringList(item.notes)
+      || (item.sortOrder !== undefined && !Number.isSafeInteger(item.sortOrder))
+      || !isValidOptionalImage(item.image)) return false;
+    for (const ref of item.platformRefs) {
+      const normalizedNumber = rtsQuestionNumber(ref.questionNumber);
+      if (!normalizedNumber) return false;
+      const key = `${ref.platform}:${normalizedNumber}`;
+      if (seenRefs.has(key)) return false;
+      seenRefs.add(key);
+    }
+  }
+  return true;
+}
+
+function applySyncAnswers(progress, payload, timestamp) {
+  const entries = progress.answerEntries || [];
+  const examType = payload.examType.trim();
+  const replaceExamType = Boolean(payload.replaceExamType);
+  const referenceKey = (ref) => `${ref?.platform || '多墨'}:${rtsQuestionNumber(ref?.questionNumber)}`;
+  const sameType = [];
+  const others = [];
+  for (const entry of entries) {
+    if ((entry?.examType?.trim() || 'DI') === examType) sameType.push(entry);
+    else others.push(entry);
+  }
+  const byId = new Map(sameType.map((entry) => [entry.id, entry]));
+  const byRef = new Map();
+  if (!replaceExamType) {
+    for (const entry of sameType) {
+      const refs = Array.isArray(entry.platformRefs) ? entry.platformRefs : [entry];
+      for (const ref of refs) byRef.set(referenceKey(ref), entry);
+    }
+  }
+  let nextOrder = sameType.reduce((max, entry) => Number.isFinite(entry.sortOrder)
+    ? Math.max(max, Math.floor(entry.sortOrder)) : max, -1) + 1;
+  const updatedById = new Map();
+  const added = [];
+  const imageUpserts = [];
+  const imageRemovals = [];
+  const usedExistingIds = new Set();
+
+  for (let index = 0; index < payload.entries.length; index++) {
+    const item = payload.entries[index];
+    let existing = null;
+    if (!replaceExamType) {
+      if (item.id && byId.has(item.id)) existing = byId.get(item.id);
+      if (!existing) {
+        for (const ref of item.platformRefs) {
+          const match = byRef.get(referenceKey(ref));
+          if (match) {
+            existing = match;
+            break;
+          }
+        }
+      }
+      if (existing && usedExistingIds.has(existing.id)) return null;
+      if (existing) usedExistingIds.add(existing.id);
+    }
+    const id = existing?.id || item.id || crypto.randomUUID();
+    const sortOrder = item.sortOrder !== undefined
+      ? item.sortOrder
+      : existing && Number.isFinite(existing.sortOrder)
+        ? Math.floor(existing.sortOrder)
+        : replaceExamType ? index : nextOrder++;
+    const nextEntry = {
+      id,
+      examType,
+      title: item.title.trim(),
+      answer: item.answer.trim(),
+      platformRefs: item.platformRefs.map((ref) => ({ platform: ref.platform, questionNumber: rtsQuestionNumber(ref.questionNumber) })),
+      ...sanitizeOptionalAnswerFields(item),
+      createdAt: existing?.createdAt || timestamp,
+      updatedAt: timestamp,
+      sortOrder,
+    };
+    if (existing) updatedById.set(existing.id, nextEntry);
+    else added.push(nextEntry);
+    if (typeof item.image === 'string') {
+      imageUpserts.push({ answerId: id, version: crypto.randomUUID(), body: item.image });
+    } else if (item.image === null) {
+      imageRemovals.push(id);
+    }
+  }
+
+  const nextSameType = replaceExamType
+    ? added
+    : [...sameType.map((entry) => updatedById.get(entry.id) || entry), ...added];
+  return {
+    changes: { answerEntries: [...nextSameType, ...others] },
+    imageUpserts,
+    imageRemovals,
+  };
 }
 
 function appendRtsAnswers(progress, answers, timestamp) {
@@ -171,7 +346,7 @@ async function readProgress(db, ids = []) {
 
 function progressWithImages({ progress, images }) {
   if (!Array.isArray(progress.answerEntries) || !images.size) return progress;
-  return { ...progress, answerEntries: progress.answerEntries.map((entry) => isDiEntry(entry) && images.has(entry.id)
+  return { ...progress, answerEntries: progress.answerEntries.map((entry) => entry && images.has(entry.id)
     ? { ...entry, imageVersion: images.get(entry.id) } : entry) };
 }
 
@@ -234,12 +409,12 @@ export async function onRequestPost({ request, env }) {
   } catch {
     return json({ ok: false, error: 'Invalid JSON' }, 400);
   }
-  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers, diAnswer, manualSteps, focusStep, stepIds, relatedChanges } = mutation || {};
+  const { mutationId, baseRevision, changes, timerEntry, rtsAnswers, diAnswer, syncAnswers, manualSteps, focusStep, stepIds, relatedChanges } = mutation || {};
   const validChanges = changes && typeof changes === 'object' && !Array.isArray(changes)
     && Object.keys(changes).length && Object.keys(changes).every((name) => PART_NAMES.has(name));
   if (typeof mutationId !== 'string' || !UUID_PATTERN.test(mutationId)
     || !Number.isSafeInteger(baseRevision) || baseRevision < 1
-    || [changes, timerEntry, rtsAnswers, diAnswer, manualSteps].filter((operation) => operation !== undefined).length !== 1
+    || [changes, timerEntry, rtsAnswers, diAnswer, syncAnswers, manualSteps].filter((operation) => operation !== undefined).length !== 1
     || (manualSteps !== undefined && !validManualSteps(manualSteps))
     || (stepIds !== undefined && (!manualSteps || !Array.isArray(stepIds) || stepIds.length !== manualSteps.length
       || stepIds[0] !== mutationId || new Set(stepIds).size !== stepIds.length
@@ -251,7 +426,8 @@ export async function onRequestPost({ request, env }) {
     || (changes !== undefined && !validChanges)
     || (timerEntry !== undefined && !isTimerEntry(timerEntry, mutationId))
     || (rtsAnswers !== undefined && (!Array.isArray(rtsAnswers) || !rtsAnswers.length || !rtsAnswers.every(isRtsAnswer)))
-    || (diAnswer !== undefined && !isDiAnswerEdit(diAnswer))) {
+    || (diAnswer !== undefined && !isDiAnswerEdit(diAnswer))
+    || (syncAnswers !== undefined && !isSyncAnswersPayload(syncAnswers))) {
     return json({ ok: false, error: '此页面版本不支持安全保存，请刷新页面' }, 426);
   }
   try {
@@ -264,6 +440,8 @@ export async function onRequestPost({ request, env }) {
 
     const updatedAt = new Date().toISOString();
     let confirmedChanges = changes;
+    const syncImageUpserts = [];
+    const syncImageRemovals = [];
     if (manualSteps) {
       confirmedChanges = applyManualSteps(current.progress, manualSteps);
       if (!confirmedChanges) return json({ ok: false, error: '任务或可调整题量已变化，请核对进度', incompatible: true }, 409);
@@ -279,7 +457,13 @@ export async function onRequestPost({ request, env }) {
       }
     } else if (diAnswer) {
       confirmedChanges = upsertDiAnswer(current.progress, diAnswer, updatedAt);
-      if (!confirmedChanges) return json({ ok: false, error: 'DI 答案已变化，请重新拉取' }, 409);
+      if (!confirmedChanges) return json({ ok: false, error: '答案已变化，请重新拉取' }, 409);
+    } else if (syncAnswers) {
+      const synced = applySyncAnswers(current.progress, syncAnswers, updatedAt);
+      if (!synced) return json({ ok: false, error: '答案同步批次存在冲突，请重新核对题号' }, 409);
+      confirmedChanges = synced.changes;
+      syncImageUpserts.push(...synced.imageUpserts);
+      syncImageRemovals.push(...synced.imageRemovals);
     }
 
     const applied = 'EXISTS (SELECT 1 FROM progress_meta WHERE mutation_id = ? AND NOT EXISTS (SELECT 1 FROM progress_mutations WHERE id = progress_meta.mutation_id))';
@@ -287,13 +471,21 @@ export async function onRequestPost({ request, env }) {
     if (typeof diAnswer?.image === 'string') {
       imageStatements.push(env.PROGRESS_DB.prepare(`INSERT INTO di_answer_images (answer_id, version, body) SELECT ?, ?, ? WHERE ${applied} ON CONFLICT(answer_id) DO UPDATE SET version = excluded.version, body = excluded.body`).bind(diAnswer.id, mutationId, diAnswer.image, mutationId));
     }
+    for (const item of syncImageUpserts) {
+      imageStatements.push(env.PROGRESS_DB.prepare(`INSERT INTO di_answer_images (answer_id, version, body) SELECT ?, ?, ? WHERE ${applied} ON CONFLICT(answer_id) DO UPDATE SET version = excluded.version, body = excluded.body`).bind(item.answerId, item.version, item.body, mutationId));
+    }
     if (Object.hasOwn(confirmedChanges, 'answerEntries')) {
       const { answerEntries } = confirmedChanges;
-      const ids = new Set(Array.isArray(answerEntries) ? answerEntries.filter(isDiEntry).map((entry) => entry.id) : []);
-      const removed = [...current.images.keys()].filter((id) => !ids.has(id));
+      const keptIds = new Set(Array.isArray(answerEntries) ? answerEntries.filter((entry) => entry && typeof entry.id === 'string').map((entry) => entry.id) : []);
+      const upsertedIds = new Set(syncImageUpserts.map((item) => item.answerId));
+      const removed = [...current.images.keys()].filter((id) => !keptIds.has(id) && !upsertedIds.has(id));
       if (diAnswer?.image === null) removed.push(diAnswer.id);
-      if (removed.length) {
-        imageStatements.push(env.PROGRESS_DB.prepare(`DELETE FROM di_answer_images WHERE answer_id IN (SELECT value FROM json_each(?)) AND ${applied}`).bind(JSON.stringify(removed), mutationId));
+      for (const id of syncImageRemovals) {
+        if (!upsertedIds.has(id)) removed.push(id);
+      }
+      const uniqueRemoved = [...new Set(removed)];
+      if (uniqueRemoved.length) {
+        imageStatements.push(env.PROGRESS_DB.prepare(`DELETE FROM di_answer_images WHERE answer_id IN (SELECT value FROM json_each(?)) AND ${applied}`).bind(JSON.stringify(uniqueRemoved), mutationId));
       }
       if (Array.isArray(answerEntries)) {
         // Image references come from the server-owned image table, including after an older client's edit.

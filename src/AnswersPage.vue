@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue';
-import { BookOpen, ChevronLeft, ClipboardList, FileDown, GripVertical, PencilLine, Plus, Save, Sparkles, Trash2, X } from '@lucide/vue';
+import { BookOpen, ChevronLeft, ClipboardList, FileDown, GripVertical, Headphones, PencilLine, Plus, Save, Sparkles, Trash2, X } from '@lucide/vue';
 import DiAnswerImage from './DiAnswerImage.vue';
 import { localDiImageKey, prepareDiAnswerImage } from './diAnswerImage';
 import { previewRtsAnswerImport } from './rtsAnswerImport';
 import { examTypeOptions } from './normalize';
-import type { AnswerEntry, PlatformQuestionRef, PracticePlatform, StudyData } from './types';
+import type { AnswerEntry, AnswerPhrase, PlatformQuestionRef, PracticePlatform, StudyData } from './types';
 
 type RtsAnswer = Pick<AnswerEntry, 'id' | 'title' | 'answer' | 'platformRefs'>;
 type ReportError = (message: string) => void;
+
+const emit = defineEmits<{ 'open-shadowing': [payload: { examType: string; answerId?: string }] }>();
 
 const props = defineProps<{
   active: boolean;
@@ -56,10 +58,15 @@ function fixedAnswerPlatformRefs(source: PlatformQuestionRef[] = []): PlatformQu
 }
 
 const answerExamType = ref('DI');
+const supportsAnswerImage = computed(() => answerExamType.value === 'DI' || answerExamType.value === 'RL');
 const answerPlatformRefs = ref<PlatformQuestionRef[]>(fixedAnswerPlatformRefs());
 const answerTitle = ref('');
 const answerQuestion = ref('');
+const answerQuestionZh = ref('');
 const answerContent = ref('');
+const answerContentZh = ref('');
+const answerPhrasesText = ref('');
+const answerLogicZhText = ref('');
 const editingAnswerId = ref('');
 const editingOriginal = ref<AnswerEntry>();
 const answerImageDraft = ref<string | null>();
@@ -134,7 +141,11 @@ function resetAnswerDraft(preserveExamType = false) {
   answerPlatformRefs.value = fixedAnswerPlatformRefs();
   answerTitle.value = '';
   answerQuestion.value = '';
+  answerQuestionZh.value = '';
   answerContent.value = '';
+  answerContentZh.value = '';
+  answerPhrasesText.value = '';
+  answerLogicZhText.value = '';
   editingAnswerId.value = '';
   editingOriginal.value = undefined;
   answerDraftId = '';
@@ -143,6 +154,30 @@ function resetAnswerDraft(preserveExamType = false) {
   answerImageBusy.value = false;
   answerImageError.value = '';
   answerEditorError.value = '';
+}
+
+function formatPhrasesForEditor(phrases?: AnswerPhrase[]) {
+  if (!phrases?.length) return '';
+  return phrases.map((item) => item.zh ? `${item.en} | ${item.zh}` : item.en).join('\n');
+}
+
+function parsePhrasesFromEditor(text: string): AnswerPhrase[] | undefined {
+  const phrases = text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const parts = line.split(/\s*[|｜]\s*/);
+      return { en: (parts[0] || '').trim(), zh: parts.slice(1).join(' | ').trim() };
+    })
+    .filter((item) => item.en);
+  return phrases.length ? phrases : undefined;
+}
+
+function parseLinesFromEditor(text: string): string[] | undefined {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean);
+  return lines.length ? lines : undefined;
 }
 
 function answerTypeStyle(type: string) {
@@ -222,7 +257,7 @@ async function setAnswerImage(file: File) {
 }
 
 function pasteAnswerImage(event: ClipboardEvent) {
-  if (answerExamType.value !== 'DI') return;
+  if (!supportsAnswerImage.value) return;
   const files = Array.from(event.clipboardData?.items || [])
     .filter((item) => item.kind === 'file' && item.type.startsWith('image/'));
   if (!files.length) {
@@ -233,7 +268,7 @@ function pasteAnswerImage(event: ClipboardEvent) {
   }
   event.preventDefault();
   if (files.length > 1) {
-    answerImageError.value = '一条 DI 答案只能添加一张图片，请复制单张图片。';
+    answerImageError.value = `一条 ${answerExamType.value} 答案只能添加一张图片，请复制单张图片。`;
     return;
   }
   const file = files[0].getAsFile();
@@ -427,18 +462,29 @@ async function saveAnswer() {
     return;
   }
   const now = new Date().toISOString();
+  const examType = answerExamType.value.trim() || 'DI';
+  const questionZh = answerQuestionZh.value.trim() || undefined;
+  const answerZh = answerContentZh.value.trim() || undefined;
+  const phrases = parsePhrasesFromEditor(answerPhrasesText.value);
+  const logicZh = parseLinesFromEditor(answerLogicZhText.value);
   const entry: AnswerEntry = {
     id: editingAnswerId.value || (answerDraftId ||= crypto.randomUUID()),
-    examType: answerExamType.value.trim() || 'DI',
+    examType,
     platformRefs,
     title,
-    question: answerExamType.value.trim().toUpperCase() === 'WE' ? question : undefined,
+    question: question || undefined,
+    questionZh,
     answer,
+    answerZh,
+    phrases,
+    logicZh,
+    metaTags: editingOriginal.value?.metaTags,
+    notes: editingOriginal.value?.notes,
     createdAt: now,
     updatedAt: now,
-    ...(editingAnswerId.value ? {} : { sortOrder: nextAnswerSortOrder(answerExamType.value.trim() || 'DI') }),
+    ...(editingAnswerId.value ? {} : { sortOrder: nextAnswerSortOrder(examType) }),
   };
-  if (entry.examType === 'DI' && !IS_LOCAL_DEV) {
+  if (supportsAnswerImage.value && !IS_LOCAL_DEV) {
     if (await props.saveDiAnswerToCloud(entry, editingOriginal.value, answerImageDraft.value, (message) => {
       answerEditorError.value = message;
     })) closeAnswerEditor();
@@ -448,6 +494,9 @@ async function saveAnswer() {
     const latest = props.data.answerEntries.find(item => item.id === entry.id);
     const original = editingOriginal.value;
     if (!latest || latest.answer !== original.answer || latest.title !== original.title || latest.question !== original.question
+      || latest.questionZh !== original.questionZh || latest.answerZh !== original.answerZh
+      || JSON.stringify(latest.phrases) !== JSON.stringify(original.phrases)
+      || JSON.stringify(latest.logicZh) !== JSON.stringify(original.logicZh)
       || JSON.stringify(latest.platformRefs) !== JSON.stringify(original.platformRefs)) {
       answerEditorError.value = '这条答案已变化，请保留输入内容并核对最新答案。';
       return;
@@ -455,7 +504,7 @@ async function saveAnswer() {
   }
   const previousImage = editingOriginal.value?.imageVersion;
   const newImage = IS_LOCAL_DEV && typeof answerImageDraft.value === 'string' ? answerImageDraft.value : undefined;
-  if (entry.examType === 'DI') {
+  if (supportsAnswerImage.value) {
     entry.imageVersion = newImage ? crypto.randomUUID() : answerImageDraft.value === null ? undefined : previousImage;
   }
   const answerEntries = editingAnswerId.value
@@ -481,7 +530,11 @@ function editAnswer(entry: AnswerEntry) {
   answerPlatformRefs.value = fixedAnswerPlatformRefs(entry.platformRefs);
   answerTitle.value = entry.title;
   answerQuestion.value = entry.question || '';
+  answerQuestionZh.value = entry.questionZh || '';
   answerContent.value = entry.answer;
+  answerContentZh.value = entry.answerZh || '';
+  answerPhrasesText.value = formatPhrasesForEditor(entry.phrases);
+  answerLogicZhText.value = (entry.logicZh || []).join('\n');
   editingAnswerId.value = entry.id;
   editingOriginal.value = entry;
   answerEditorOpen.value = true;
@@ -694,6 +747,7 @@ async function exportAnswersToPdf() {
           </div>
         </div>
         <div class="answer-detail-actions">
+          <button type="button" :disabled="!selectedAnswerCount" @click="emit('open-shadowing', { examType: selectedAnswerType })"><Headphones :size="15" />去跟读</button>
           <button type="button" title="打开打印窗口，选择保存为 PDF" :disabled="!selectedAnswerCount || isExportingAnswersPdf" @click="exportAnswersToPdf"><FileDown :size="15" />{{ isExportingAnswersPdf ? '打开中…' : 'PDF' }}</button>
           <button type="button" :disabled="!selectedAnswerCount" @click="exportAnswersToTxt"><FileDown :size="15" />TXT</button>
           <button v-if="selectedAnswerType === 'RTS'" ref="rtsImportButton" type="button" @click="openRtsImport"><ClipboardList :size="15" />批量导入</button>
@@ -746,6 +800,11 @@ async function exportAnswersToPdf() {
             </div>
 
             <div class="answer-row-content">
+              <div v-if="entry.metaTags?.length || entry.phrases?.length || entry.logicZh?.length" class="answer-row-badges">
+                <span v-for="tag in entry.metaTags || []" :key="tag" class="answer-row-badge is-meta">{{ tag }}</span>
+                <span v-if="entry.phrases?.length" class="answer-row-badge">{{ entry.phrases.length }} 条词组</span>
+                <span v-if="entry.logicZh?.length" class="answer-row-badge is-logic">含中文逻辑</span>
+              </div>
               <p v-if="entry.question" class="answer-row-question" :title="entry.question"><span>题目：{{ entry.question }}</span></p>
               <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :draft="pendingImages[entry.imageVersion]" :password="appPassword" />
               <p class="answer-row-preview">{{ entry.answer }}</p>
@@ -759,6 +818,7 @@ async function exportAnswersToPdf() {
                   <button type="button" :disabled="index === 0" aria-label="上移答案" @click="moveAnswer(entry.id, -1)">↑</button>
                   <button type="button" :disabled="index === answerRows.length - 1" aria-label="下移答案" @click="moveAnswer(entry.id, 1)">↓</button>
                 </template>
+                <button type="button" @click="emit('open-shadowing', { examType: entry.examType, answerId: entry.id })"><Headphones :size="14" />跟读</button>
                 <button type="button" @click="editAnswer(entry)"><PencilLine :size="14" />编辑</button>
                 <button type="button" @click="deleteAnswer(entry.id)"><Trash2 :size="14" />删除</button>
               </div>
@@ -794,11 +854,11 @@ async function exportAnswersToPdf() {
               <input v-model="ref.questionNumber" type="text" :placeholder="ref.platform + '题号'">
             </label>
           </div>
-          <label v-if="selectedAnswerType === 'WE'" class="answer-editor-field">
-            <span>WE 题目</span>
-            <textarea v-model="answerQuestion" required placeholder="输入本篇 WE 的题目"></textarea>
+          <label v-if="selectedAnswerType === 'WE' || selectedAnswerType === 'RTS'" class="answer-editor-field">
+            <span>{{ selectedAnswerType === 'WE' ? 'WE 题目' : '英文原题（可选）' }}</span>
+            <textarea v-model="answerQuestion" :required="selectedAnswerType === 'WE'" :placeholder="selectedAnswerType === 'WE' ? '输入本篇 WE 的题目' : '输入 RTS 英文原题'"></textarea>
           </label>
-          <section v-if="selectedAnswerType === 'DI'" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
+          <section v-if="supportsAnswerImage" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
             <span id="di-image-label">题目图片（可选）</span>
             <div class="di-image-input" role="group" aria-labelledby="di-image-label" tabindex="0">
               <div class="di-image-controls">
@@ -809,14 +869,35 @@ async function exportAnswersToPdf() {
                   <button v-if="answerImageDraft || answerImageVersion" type="button" :disabled="answerImageBusy || !canSaveDiAnswer()" @click="removeAnswerImage">移除图片</button>
                 </div>
               </div>
-              <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || 'DI 题目图片'" :draft="answerImageDraft || (answerImageVersion ? pendingImages[answerImageVersion] : undefined)" :version="answerImageVersion" :password="appPassword" />
+              <DiAnswerImage v-if="answerImageDraft || answerImageVersion" :title="answerTitle.trim() || `${selectedAnswerType} 题目图片`" :draft="answerImageDraft || (answerImageVersion ? pendingImages[answerImageVersion] : undefined)" :version="answerImageVersion" :password="appPassword" />
             </div>
             <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
           </section>
           <label class="answer-editor-field">
             <span>答案内容</span>
-            <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在导出的 PDF 和 TXT 中保留。"></textarea>
+            <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在跟读页和导出的 PDF / TXT 中保留。"></textarea>
           </label>
+          <details v-if="selectedAnswerType === 'DI' || selectedAnswerType === 'RL' || selectedAnswerType === 'RTS' || answerPhrasesText || answerContentZh || answerLogicZhText || answerQuestionZh" class="answer-editor-extras">
+            <summary>跟读扩展内容（词组 / 译文 / 中文逻辑）</summary>
+            <div class="answer-editor-extras-body">
+              <label v-if="selectedAnswerType === 'DI' || selectedAnswerType === 'RL' || answerPhrasesText" class="answer-editor-field">
+                <span>跟读词组（每行一条，格式：英文 | 中文）</span>
+                <textarea v-model="answerPhrasesText" placeholder="例如：music streaming | 音乐流媒体"></textarea>
+              </label>
+              <label v-if="selectedAnswerType === 'RL' || answerLogicZhText" class="answer-editor-field">
+                <span>原音频中文逻辑梳理（每行一条）</span>
+                <textarea v-model="answerLogicZhText" placeholder="原音频题可在此填写中文逻辑要点"></textarea>
+              </label>
+              <label v-if="selectedAnswerType === 'RTS' || answerQuestionZh" class="answer-editor-field">
+                <span>题干中文翻译（可选）</span>
+                <textarea v-model="answerQuestionZh" placeholder="输入英文原题对应的中文翻译"></textarea>
+              </label>
+              <label v-if="selectedAnswerType === 'RTS' || answerContentZh" class="answer-editor-field">
+                <span>答案中文翻译（可选）</span>
+                <textarea v-model="answerContentZh" placeholder="输入英文答案对应的中文翻译"></textarea>
+              </label>
+            </div>
+          </details>
           <p v-if="answerEditorError" class="rts-import-error" role="alert">{{ answerEditorError }}</p>
         </div>
         <div class="answer-editor-footer">
