@@ -734,6 +734,23 @@ const todayEstimateSummary = computed(() => {
   const totalRemainingMinutes = rows.reduce((sum, row) => sum + row.remainingMinutes, 0);
   const totalActualSeconds = rows.reduce((sum, row) => sum + row.actualSeconds, 0);
   const totalActualMinutes = Math.round(totalActualSeconds / 60);
+  let nonSpeakingMinutes = 0;
+  let nonSpeakingRemainingMinutes = 0;
+  let nonSpeakingCount = 0;
+  let speakingMinutes = 0;
+  let speakingRemainingMinutes = 0;
+  let speakingCount = 0;
+  for (const row of rows) {
+    if (speakingExamTypes.has(row.task.initials)) {
+      speakingMinutes += row.estimate.minutes;
+      speakingRemainingMinutes += row.remainingMinutes;
+      speakingCount += 1;
+    } else {
+      nonSpeakingMinutes += row.estimate.minutes;
+      nonSpeakingRemainingMinutes += row.remainingMinutes;
+      nonSpeakingCount += 1;
+    }
+  }
   const completedPortionMinutes = Math.max(0, totalMinutes - totalRemainingMinutes);
   const paceDiffMinutes = totalActualMinutes > 0 && completedPortionMinutes > 0
     ? totalActualMinutes - completedPortionMinutes
@@ -746,6 +763,12 @@ const todayEstimateSummary = computed(() => {
     totalRemainingMinutes,
     totalActualSeconds,
     totalActualMinutes,
+    nonSpeakingMinutes,
+    nonSpeakingRemainingMinutes,
+    nonSpeakingCount,
+    speakingMinutes,
+    speakingRemainingMinutes,
+    speakingCount,
     paceDiffMinutes,
     donePercent,
   };
@@ -4222,6 +4245,30 @@ const settingsCallbacks = {
                 <span class="today-estimate-label">预计还剩</span>
                 <strong class="today-estimate-remain" :class="{ 'is-done': todayEstimateSummary.totalRemainingMinutes === 0 }">
                   {{ todayEstimateSummary.totalRemainingMinutes === 0 ? '已全部达成' : `约 ${formatEstimateMinutes(todayEstimateSummary.totalRemainingMinutes)}` }}
+                </strong>
+              </div>
+              <span class="today-estimate-sep" aria-hidden="true" />
+              <div
+                class="today-estimate-stat"
+                :title="`非口语 ${todayEstimateSummary.nonSpeakingCount} 项 · 剩余约 ${formatEstimateMinutes(todayEstimateSummary.nonSpeakingRemainingMinutes)}`"
+              >
+                <span class="today-estimate-label today-estimate-label-with-dot">
+                  <i class="today-estimate-dot is-other" aria-hidden="true" />非口语预计
+                </span>
+                <strong class="today-estimate-group-value is-other">
+                  {{ todayEstimateSummary.nonSpeakingMinutes > 0 ? `约 ${formatEstimateMinutes(todayEstimateSummary.nonSpeakingMinutes)}` : '0分' }}
+                </strong>
+              </div>
+              <span class="today-estimate-sep" aria-hidden="true" />
+              <div
+                class="today-estimate-stat"
+                :title="`口语 ${todayEstimateSummary.speakingCount} 项 · 剩余约 ${formatEstimateMinutes(todayEstimateSummary.speakingRemainingMinutes)}`"
+              >
+                <span class="today-estimate-label today-estimate-label-with-dot">
+                  <i class="today-estimate-dot is-speaking" aria-hidden="true" />口语预计
+                </span>
+                <strong class="today-estimate-group-value is-speaking">
+                  {{ todayEstimateSummary.speakingMinutes > 0 ? `约 ${formatEstimateMinutes(todayEstimateSummary.speakingMinutes)}` : '0分' }}
                 </strong>
               </div>
             </div>

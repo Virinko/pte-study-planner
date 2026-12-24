@@ -13278,6 +13278,42 @@ dialog.settings-dialog form {
   color: #15803d;
 }
 
+.today-estimate-label-with-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.today-estimate-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.today-estimate-dot.is-other {
+  background: #2a93b8;
+}
+
+.today-estimate-dot.is-speaking {
+  background: #a965c8;
+}
+
+.today-estimate-group-value {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.today-estimate-group-value.is-other {
+  color: #1f6f8b;
+}
+
+.today-estimate-group-value.is-speaking {
+  color: #7d45a0;
+}
+
 .today-estimate-pace {
   padding: 1px 7px;
   border-radius: 99px;
