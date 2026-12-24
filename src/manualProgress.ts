@@ -1,5 +1,5 @@
 import { isCurrentTaskProgressLog, passProgress, taskProgressCompleted, taskRemaining, taskTotalTarget, withPassProgress } from './planner.ts';
-import { normalizeTask } from './normalize.ts';
+import { normalizeTask, taskFrequencyTypes } from './normalize.ts';
 import type { StudyData, Task } from './types';
 
 export function taskWithProgressDelta(task: Task, delta: number): Task {
@@ -28,7 +28,7 @@ export function roundLogMetadata(task: Task) {
 // changes the meaning of a click and must not be silently merged.
 function taskScope(task: Task) {
   return JSON.stringify([
-    task.progressCycle || 0, task.name, task.platform, task.frequencyType, task.target,
+    task.progressCycle || 0, task.name, task.platform, taskFrequencyTypes(task), task.target,
     task.passTargets, task.passTargets ? passProgress(task).index : null,
     task.roundModeEnabled, task.roundCycle, task.roundStage, task.roundPass, task.roundTarget,
   ]);

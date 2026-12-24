@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { BookOpen, ChevronLeft, ChevronRight, Clock, Eye, EyeOff, Headphones, Pause, Play, RotateCcw, Save, Search } from '@lucide/vue';
 import DiAnswerImage from './DiAnswerImage.vue';
+import { formatTaskFrequencies } from './normalize';
 import { todayIso } from './planner';
 import type { AnswerEntry, PracticePlatform, StudyData, StudyTimeEntry } from './types';
 
@@ -299,7 +300,8 @@ const matchingTodayTasks = computed(() => {
 });
 
 function taskOptionLabel(task: StudyData['tasks'][number]) {
-  const name = task.name.includes(task.frequencyType) ? task.name : `${task.name} ${task.frequencyType}`;
+  const frequencyLabel = formatTaskFrequencies(task);
+  const name = task.name.includes(frequencyLabel) ? task.name : `${task.name} ${frequencyLabel}`;
   return `${name} · ${task.platform}`;
 }
 

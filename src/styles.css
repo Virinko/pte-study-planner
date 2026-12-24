@@ -1681,8 +1681,313 @@ input[type="number"]::-webkit-inner-spin-button {
   font-size: 12px;
 }
 
-.settings-task-table .task-table-row:not(.is-completed):is(:hover, :has(.task-action-menu)) {
+.settings-task-table .task-table-row:not(.is-completed):is(:hover, :has(.task-action-menu), :has(.frequency-popover)) {
   background: #f8f5ff;
+}
+
+.settings-task-table .task-table-row:has(.frequency-popover) {
+  position: relative;
+  z-index: 20;
+}
+
+.frequency-picker {
+  position: relative;
+  min-width: 0;
+  width: 100%;
+}
+
+.frequency-picker-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 34px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: #172033;
+  font-size: clamp(12px, 1vw, 13px);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color .15s ease, background .15s ease, color .15s ease, box-shadow .15s ease;
+}
+
+.frequency-picker-trigger:hover {
+  border-color: #dfd6f6;
+  background: #fff;
+}
+
+.frequency-picker-trigger[aria-expanded="true"],
+.frequency-picker-trigger:focus-visible {
+  border-color: #7c56e8;
+  background: #f6f1ff;
+  color: #5b3cc4;
+  box-shadow: 0 0 0 2px rgba(124, 86, 232, .16);
+  outline: none;
+}
+
+.frequency-trigger-single {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.frequency-trigger-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.frequency-trigger-chip {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #efe7ff;
+  color: #5b3cc4;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frequency-trigger-chip.is-count {
+  flex: none;
+  background: #e4d6ff;
+  font-variant-numeric: tabular-nums;
+}
+
+.frequency-picker-chevron {
+  flex: none;
+  color: #7b8494;
+  transition: transform .16s ease, color .16s ease;
+}
+
+.frequency-picker-trigger[aria-expanded="true"] .frequency-picker-chevron {
+  transform: rotate(180deg);
+  color: #663db5;
+}
+
+.frequency-popover {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: 280px;
+  padding: 12px;
+  border: 1px solid #e6dff2;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 14px 32px rgba(42, 30, 74, .16), 0 2px 8px rgba(42, 30, 74, .06);
+  display: grid;
+  gap: 10px;
+}
+
+.frequency-popover.above {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+.frequency-popover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #f0ebf8;
+}
+
+.frequency-popover-head strong {
+  display: block;
+  color: #1f2433;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.frequency-popover-head > div > span {
+  display: block;
+  margin-top: 2px;
+  color: #7c7488;
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.frequency-popover-count {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f3ecff;
+  color: #6241c6;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.frequency-popover-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.frequency-option-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid #e7e2f0;
+  border-radius: 10px;
+  background: #fbfafd;
+  color: #3a4256;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .14s ease, background .14s ease, color .14s ease, box-shadow .14s ease;
+}
+
+.frequency-option-item.is-full {
+  justify-content: space-between;
+}
+
+.frequency-option-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.frequency-option-item small {
+  color: #847d92;
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.frequency-option-item:hover {
+  border-color: #bca5f2;
+  background: #f8f4ff;
+}
+
+.frequency-option-item[aria-pressed="true"] {
+  border-color: #7c56e8;
+  background: #f4eeff;
+  color: #5b3cc4;
+  box-shadow: 0 0 0 1px rgba(124, 86, 232, .18);
+}
+
+.frequency-option-item[aria-pressed="true"] small {
+  color: #7657c9;
+}
+
+.frequency-option-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid #cfc6df;
+  border-radius: 5px;
+  background: #fff;
+  color: #fff;
+  transition: border-color .14s ease, background .14s ease;
+}
+
+.frequency-option-item[aria-pressed="true"] .frequency-option-check {
+  border-color: #7c56e8;
+  background: #7c56e8;
+}
+
+.frequency-popover-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #f0ebf8;
+}
+
+.frequency-popover-foot > span {
+  min-width: 0;
+  color: #7c7488;
+  font-size: 11.5px;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.frequency-popover-done {
+  flex: none;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: #7c56e8;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.frequency-popover-done:hover {
+  background: #6a44d6;
+}
+
+.platform-switch-frequency-field {
+  display: grid;
+  gap: 8px;
+}
+
+.platform-switch-frequency-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.platform-switch-frequency-head span {
+  color: #3a4256;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.platform-switch-frequency-head small {
+  color: #6241c6;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.platform-switch-frequency-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.platform-switch-frequency-grid .frequency-option-item.is-full {
+  grid-column: 1 / -1;
+  justify-content: flex-start;
+}
+
+@media (max-width: 1180px) {
+  .frequency-picker-trigger {
+    justify-content: space-between;
+    border-color: #e3e8f3;
+    background: #fff;
+    padding: 4px 10px;
+  }
+
+  .frequency-popover {
+    left: 0;
+    transform: none;
+    width: min(292px, calc(100vw - 48px));
+  }
 }
 
 .settings-task-table .table-select select {

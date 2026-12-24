@@ -6,6 +6,7 @@ import {
   estimateTaskFocusMinutes,
   examTypeOptions,
   formatEstimateMinutes,
+  formatTaskFrequencies,
   frequencyTypes,
   MAX_POMODORO_ESTIMATE_VALUE,
   MAX_POMODORO_MINUTES,
@@ -19,11 +20,13 @@ import {
   pomodoroMinutesForExamType,
   practicePlatforms,
   speakingExamTypes,
+  taskFrequencyTypes,
   taskInitials,
   taskPriorityOptions,
+  toggleTaskFrequencyType,
 } from './normalize';
 import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, isTaskManualDailyAmount, pct, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskScheduleForecast, taskScheduleScope, taskTotalTarget } from './planner';
-import type { FrequencyType, Phase, PhaseSchedule, PomodoroEstimateMode, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
+import type { ActiveFrequencyType, Phase, PhaseSchedule, PomodoroEstimateMode, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
 
 type TodayTargetDiffRow = { task: Task; current: number; latest: number };
 
@@ -106,6 +109,8 @@ const mockSchedules = computed(() => props.phaseProgress.map(phase => {
 }));
 
 const taskMenu = ref<{ id: string; trigger: HTMLButtonElement; above: boolean } | null>(null);
+const frequencyMenu = ref<{ id: string; trigger: HTMLButtonElement; above: boolean } | null>(null);
+const frequencySubOptions = frequencyTypes.filter((item): item is Exclude<ActiveFrequencyType, '全题库'> => item !== '全题库');
 const highlightedTaskId = ref('');
 let highlightTaskTimer: number | undefined;
 const pomodoroDurationDialog = ref<HTMLDialogElement | null>(null);
@@ -264,6 +269,7 @@ function focusTaskRow(taskId: string) {
 defineExpose({ openPomodoroDurationDialog, focusTaskRow });
 
 function toggleTaskMenu(id: string, event: MouseEvent) {
+  frequencyMenu.value = null;
   const trigger = event.currentTarget as HTMLButtonElement;
   const bounds = trigger.getBoundingClientRect();
   const spaceBelow = window.innerHeight - bounds.bottom;
@@ -277,12 +283,61 @@ function closeTaskMenu() {
   taskMenu.value = null;
 }
 
+function toggleFrequencyMenu(id: string, event: MouseEvent) {
+  taskMenu.value = null;
+  const trigger = event.currentTarget as HTMLButtonElement;
+  const bounds = trigger.getBoundingClientRect();
+  const spaceBelow = window.innerHeight - bounds.bottom;
+  frequencyMenu.value = frequencyMenu.value?.id === id ? null : {
+    id, trigger, above: spaceBelow < 290 && bounds.top > spaceBelow,
+  };
+}
+
+function closeFrequencyMenu() {
+  frequencyMenu.value?.trigger.focus({ preventScroll: true });
+  frequencyMenu.value = null;
+}
+
+function handleToggleTaskFrequency(task: Task, option: ActiveFrequencyType) {
+  const current = taskFrequencyTypes(task);
+  const next = toggleTaskFrequencyType(current, option);
+  if (next.length === current.length && next.every((item, index) => item === current[index])) return;
+  updateTask(task.id, {
+    frequencyType: next[0],
+    frequencyTypes: next.length > 1 ? next : undefined,
+  });
+}
+
+function frequencyPopoverHint(task: Task) {
+  const selected = taskFrequencyTypes(task);
+  if (selected.some((item) => !frequencyTypes.includes(item as ActiveFrequencyType))) {
+    return '当前含旧标签，点选任意项即可更新';
+  }
+  if (selected.length === 1 && selected[0] === '全题库') return '点下方细分类可直接切换并多选';
+  if (selected.length > 1) return `已组合：${selected.join(' + ')}`;
+  return '可继续勾选其他频率组合，至少保留 1 项';
+}
+
 watch(() => props.active, (isActive) => {
   taskMenu.value = null;
+  frequencyMenu.value = null;
   if (!isActive) {
     window.clearTimeout(highlightTaskTimer);
     highlightedTaskId.value = '';
   }
+});
+
+watch(frequencyMenu, (menu, _, onCleanup) => {
+  if (!menu) return;
+  function dismissOutside(event: Event) {
+    if (!menu?.trigger.parentElement?.contains(event.target as Node)) frequencyMenu.value = null;
+  }
+  document.addEventListener('pointerdown', dismissOutside);
+  document.addEventListener('focusin', dismissOutside);
+  onCleanup(() => {
+    document.removeEventListener('pointerdown', dismissOutside);
+    document.removeEventListener('focusin', dismissOutside);
+  });
 });
 
 watch(taskMenu, (menu, _, onCleanup) => {
@@ -1030,15 +1085,70 @@ function taskLastStudyDate(task: Task) {
                 <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" />
               </span>
             </label>
-            <label class="select-control table-select table-field" data-label="频率">
-              <select :value="task.frequencyType" @change="updateTask(task.id, { frequencyType: ($event.target as HTMLSelectElement).value as FrequencyType })">
-                <option v-for="frequencyType in frequencyTypes" :key="frequencyType" :value="frequencyType">{{ frequencyType }}</option>
-              </select>
-              <span class="task-select-value" aria-hidden="true">
-                <span>{{ task.frequencyType }}</span>
-                <ChevronDown class="select-control-icon" :size="15" stroke-width="2.4" />
-              </span>
-            </label>
+            <div class="frequency-picker table-field" data-label="频率" @keydown.esc="closeFrequencyMenu">
+              <button
+                class="frequency-picker-trigger"
+                type="button"
+                :title="formatTaskFrequencies(task)"
+                :aria-label="`设置${taskDisplayName(task)}的题库频率`"
+                :aria-expanded="frequencyMenu?.id === task.id"
+                aria-haspopup="dialog"
+                @click="toggleFrequencyMenu(task.id, $event)"
+              >
+                <span v-if="taskFrequencyTypes(task).length === 1" class="frequency-trigger-single">{{ taskFrequencyTypes(task)[0] }}</span>
+                <span v-else-if="taskFrequencyTypes(task).length === 2" class="frequency-trigger-chips">
+                  <span class="frequency-trigger-chip">{{ taskFrequencyTypes(task)[0] }}</span>
+                  <span class="frequency-trigger-chip">{{ taskFrequencyTypes(task)[1] }}</span>
+                </span>
+                <span v-else class="frequency-trigger-chips">
+                  <span class="frequency-trigger-chip">{{ taskFrequencyTypes(task)[0] }}</span>
+                  <span class="frequency-trigger-chip is-count">+{{ taskFrequencyTypes(task).length - 1 }}</span>
+                </span>
+                <ChevronDown class="frequency-picker-chevron" :size="14" stroke-width="2.4" aria-hidden="true" />
+              </button>
+              <div v-if="frequencyMenu?.id === task.id" class="frequency-popover" :class="{ above: frequencyMenu.above }" role="dialog" aria-label="选择题库频率">
+                <div class="frequency-popover-head">
+                  <div>
+                    <strong>选择题库频率</strong>
+                    <span>可多选组合，至少保留 1 项</span>
+                  </div>
+                  <span class="frequency-popover-count">已选 {{ taskFrequencyTypes(task).length }} 项</span>
+                </div>
+                <button
+                  type="button"
+                  class="frequency-option-item is-full"
+                  :aria-pressed="taskFrequencyTypes(task).includes('全题库')"
+                  @click="handleToggleTaskFrequency(task, '全题库')"
+                >
+                  <span class="frequency-option-main">
+                    <span class="frequency-option-check" aria-hidden="true">
+                      <Check v-if="taskFrequencyTypes(task).includes('全题库')" :size="11" stroke-width="3" />
+                    </span>
+                    <span>全题库</span>
+                  </span>
+                  <small>全部题目</small>
+                </button>
+                <div class="frequency-popover-grid">
+                  <button
+                    v-for="option in frequencySubOptions"
+                    :key="option"
+                    type="button"
+                    class="frequency-option-item"
+                    :aria-pressed="taskFrequencyTypes(task).includes(option)"
+                    @click="handleToggleTaskFrequency(task, option)"
+                  >
+                    <span class="frequency-option-check" aria-hidden="true">
+                      <Check v-if="taskFrequencyTypes(task).includes(option)" :size="11" stroke-width="3" />
+                    </span>
+                    <span>{{ option }}</span>
+                  </button>
+                </div>
+                <div class="frequency-popover-foot">
+                  <span>{{ frequencyPopoverHint(task) }}</span>
+                  <button type="button" class="frequency-popover-done" @click="closeFrequencyMenu">完成</button>
+                </div>
+              </div>
+            </div>
             <label class="select-control table-select table-field" data-label="记录">
               <select :value="task.trackingMode" :disabled="task.roundModeEnabled" @change="updateTask(task.id, { trackingMode: ($event.target as HTMLSelectElement).value as TrackingMode })">
                 <option v-for="mode in trackingModes" :key="mode.value" :value="mode.value">{{ mode.label }}</option>
@@ -1232,7 +1342,7 @@ function taskLastStudyDate(task: Task) {
             <div class="shelved-task-name">
               <strong>{{ task.name }}</strong>
               <span v-if="task.passTargets">各遍题量 {{ task.passTargets.join(' / ') }} · 累计 {{ task.completed }} 题</span>
-              <span>{{ task.platform }} · {{ task.frequencyType }}<template v-if="task.roundModeEnabled"> · <b class="completed-round-label" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b></template></span>
+              <span>{{ task.platform }} · {{ formatTaskFrequencies(task) }}<template v-if="task.roundModeEnabled"> · <b class="completed-round-label" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</b></template></span>
             </div>
             <div class="shelved-task-progress">
               <span>{{ task.roundModeEnabled ? '累计练习' : '总进度' }}</span>
@@ -1261,7 +1371,7 @@ function taskLastStudyDate(task: Task) {
           <article v-for="task in shelvedTasks" :key="task.id" class="shelved-task-row">
             <div class="shelved-task-name">
               <strong>{{ task.name }}</strong>
-              <span>{{ task.platform }} · {{ task.frequencyType }}</span>
+              <span>{{ task.platform }} · {{ formatTaskFrequencies(task) }}</span>
             </div>
             <div class="shelved-task-progress">
               <span>已完成</span>
@@ -1291,7 +1401,7 @@ function taskLastStudyDate(task: Task) {
           <details v-for="restart in [...data.progressRestarts].reverse()" :key="restart.id">
             <summary>{{ new Date(restart.restartedAt).toLocaleString('zh-CN') }} · {{ restart.taskId ? restart.tasks[0]?.name : `全部 ${restart.tasks.length} 个题型` }}</summary>
             <div v-for="task in restart.tasks" :key="task.id">
-              <span>{{ task.name }} · {{ task.platform }} · {{ task.frequencyType }}</span>
+              <span>{{ task.name }} · {{ task.platform }} · {{ formatTaskFrequencies(task) }}</span>
               <strong>{{ taskProgressCompleted(task) }} / {{ taskTotalTarget(task) }} {{ task.trackingMode === 'itemized' ? '篇' : '题' }}</strong>
               <small v-if="task.roundModeEnabled">{{ roundStageLabel(task) }}</small>
             </div>

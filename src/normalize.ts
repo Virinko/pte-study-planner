@@ -1,8 +1,10 @@
 import { passProgress, repairRestartedRoundCycles, daysBetweenInclusive, defaultData, taskRoundPlanEndDate, taskRoundStageEndDate, todayIso } from './planner.ts';
-import type { AnswerEntry, DailyNoteEntry, DayScheduleType, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PomodoroEstimateRule, PracticePlatform, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogEntry, TimeLogType, TrackingMode } from './types';
+import type { ActiveFrequencyType, AnswerEntry, DailyNoteEntry, DayScheduleType, Familiarity, FrequencyType, LegacyFrequencyType, MockExam, Phase, PhaseSchedule, PomodoroEstimateRule, PracticePlatform, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogEntry, TimeLogType, TrackingMode } from './types';
 
 export const practicePlatforms: PracticePlatform[] = ['多墨', '猩际', '萤火虫', '影子三千'];
-export const frequencyTypes: FrequencyType[] = ['全题库', '月预测', 'C哥预测', '超高频', '非超高频', '句乐部', '错题复习'];
+export const frequencyTypes: ActiveFrequencyType[] = ['全题库', '超高频', '高频', '中频', '低频', '月预测', 'C哥预测'];
+const legacyFrequencyTypes: LegacyFrequencyType[] = ['非超高频', '句乐部', '错题复习'];
+const allFrequencyTypes: FrequencyType[] = [...frequencyTypes, ...legacyFrequencyTypes];
 export const speakingExamTypes = new Set(['RA', 'RS', 'DI', 'RL', 'ASQ', 'SGD', 'RTS']);
 const taskScoreRows = [
   { name: 'SGD', skill: '听力', percent: 20 },
@@ -425,6 +427,8 @@ export function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Tas
   const manualDailyAmount = scheduleScope === 'split' ? undefined : parseDailyAmount(task.manualDailyAmount);
   const manualWeekdayAmount = scheduleScope === 'split' ? parsedWeekday : undefined;
   const manualWeekendAmount = scheduleScope === 'split' ? parsedWeekend : undefined;
+  const fallbackFrequency = isFrequencyType(task.frequencyType) ? task.frequencyType : inferFrequencyType(name);
+  const normalizedFrequencies = normalizeTaskFrequencyTypes(task.frequencyTypes, fallbackFrequency);
   return {
     id: task.id || crypto.randomUUID(),
     phaseId: task.phaseId || fallbackPhaseId,
@@ -438,7 +442,8 @@ export function normalizeTask(task: Partial<Task>, fallbackPhaseId: string): Tas
     ...(manualWeekdayAmount !== undefined ? { manualWeekdayAmount } : {}),
     ...(manualWeekendAmount !== undefined ? { manualWeekendAmount } : {}),
     platform: isPracticePlatform(task.platform) ? task.platform : '多墨',
-    frequencyType: isFrequencyType(task.frequencyType) ? task.frequencyType : inferFrequencyType(name),
+    frequencyType: normalizedFrequencies[0],
+    ...(normalizedFrequencies.length > 1 ? { frequencyTypes: normalizedFrequencies } : {}),
     trackingMode,
     reviewEnabled: Boolean(task.reviewEnabled),
     subItems,
@@ -682,7 +687,39 @@ function isPracticePlatform(value: unknown): value is PracticePlatform {
 }
 
 function isFrequencyType(value: unknown): value is FrequencyType {
-  return frequencyTypes.includes(value as FrequencyType);
+  return allFrequencyTypes.includes(value as FrequencyType);
+}
+
+export function normalizeTaskFrequencyTypes(source: unknown, fallback: FrequencyType = '全题库'): FrequencyType[] {
+  const validFallback = isFrequencyType(fallback) ? fallback : '全题库';
+  if (!Array.isArray(source)) return [validFallback];
+  const unique = [...new Set(source.filter(isFrequencyType))]
+    .sort((a, b) => allFrequencyTypes.indexOf(a) - allFrequencyTypes.indexOf(b));
+  return unique.length ? unique : [validFallback];
+}
+
+export function taskFrequencyTypes(task: Pick<Task, 'frequencyType' | 'frequencyTypes'>): FrequencyType[] {
+  const fallback = isFrequencyType(task.frequencyType) ? task.frequencyType : '全题库';
+  return normalizeTaskFrequencyTypes(task.frequencyTypes?.length ? task.frequencyTypes : [fallback], fallback);
+}
+
+export function formatTaskFrequencies(task: Pick<Task, 'frequencyType' | 'frequencyTypes'>): string {
+  return taskFrequencyTypes(task).join(' + ');
+}
+
+export function formatTaskFrequencyList(types: readonly FrequencyType[]): string {
+  return normalizeTaskFrequencyTypes([...types], '全题库').join(' + ');
+}
+
+export function toggleTaskFrequencyType(current: readonly FrequencyType[], option: ActiveFrequencyType): FrequencyType[] {
+  if (option === '全题库') return ['全题库'];
+  const activeOnly = current.filter((item): item is ActiveFrequencyType =>
+    item !== '全题库' && frequencyTypes.includes(item as ActiveFrequencyType));
+  if (activeOnly.includes(option)) {
+    if (activeOnly.length <= 1) return activeOnly;
+    return activeOnly.filter((item) => item !== option);
+  }
+  return [...activeOnly, option].sort((a, b) => frequencyTypes.indexOf(a) - frequencyTypes.indexOf(b));
 }
 
 function isTrackingMode(value: unknown): value is TrackingMode {
@@ -713,6 +750,11 @@ function inferFrequencyType(name: string): FrequencyType {
   if (name.includes('句乐部')) return '句乐部';
   if (name.includes('非超高频')) return '非超高频';
   if (name.includes('超高频')) return '超高频';
+  if (name.includes('高频')) return '高频';
+  if (name.includes('中频')) return '中频';
+  if (name.includes('低频')) return '低频';
+  if (name.includes('月预测')) return '月预测';
+  if (name.includes('C哥预测')) return 'C哥预测';
   return '全题库';
 }
 

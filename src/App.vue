@@ -11,18 +11,18 @@ import NotesPage from './NotesPage.vue';
 import AnswersPage from './AnswersPage.vue';
 import {
   DEFAULT_POMODORO_MINUTES, entriesToTimeLogs, estimateRemainingFocusMinutes, estimateTaskFocusMinutes,
-  examTypeFromName, examTypeOptions, formatEstimateMinutes, frequencyTypes,
+  examTypeFromName, examTypeOptions, formatEstimateMinutes, formatTaskFrequencies, formatTaskFrequencyList, frequencyTypes,
   inferStartAt, isFamiliarity, MAX_POMODORO_MINUTES, MIN_POMODORO_MINUTES, normalizeData, normalizeStudyTimeEntries,
   normalizeSubItem, normalizeTask, parseDailyAmount, POMODORO_PRESET_MINUTES,
   pomodoroBreakSecondsForDuration, pomodoroExamTypeKey, pomodoroMinutesForExamType,
-  practicePlatforms, speakingExamTypes, taskInitials,
-  taskPriorityOptions, timerTypeLabels,
+  practicePlatforms, speakingExamTypes, taskFrequencyTypes, taskInitials,
+  taskPriorityOptions, timerTypeLabels, toggleTaskFrequencyType,
 } from './normalize';
 import { createOutbox } from './outbox';
 import { describe, captureEdit, project, sameDiAnswerContent, timerScope, uploadBody, type Operation, type Pending } from './syncQueue';
 import { manualStep, roundLogMetadata, taskWithProgressDelta, type ManualStep } from './manualProgress';
 import { resizePasses, buildSchedule, completeRoundTask, countScheduledDays, currentPhase, effectiveDayType, isCurrentTaskProgressLog, isTaskManualDailyAmount, naturalDayType, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskScheduleForecast, taskScheduleScope, taskSuggestion, taskTargetForDate, taskTotalTarget, todayIso, weekdayLabel } from './planner';
-import type { AnswerEntry, DailyLogEntry, DayScheduleType, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundStage, TaskScheduleScope, TimeLogType } from './types';
+import type { ActiveFrequencyType, AnswerEntry, DailyLogEntry, DayScheduleType, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundStage, TaskScheduleScope, TimeLogType } from './types';
 
 const KEY = 'pte_progress_backup';
 const LEGACY_KEY = 'pte-study-planner-data';
@@ -341,7 +341,7 @@ const roundRemainingInput = ref('');
 const roundAdvanceError = ref('');
 const platformSwitchTaskId = ref('');
 const platformSwitchTarget = ref<PracticePlatform>('猩际');
-const platformSwitchFrequency = ref<FrequencyType>('月预测');
+const platformSwitchFrequencies = ref<FrequencyType[]>(['月预测']);
 const platformSwitchTargetCount = ref(0);
 const platformSwitchPhaseId = ref('');
 const platformSwitchError = ref('');
@@ -1023,10 +1023,11 @@ const platformSwitchTask = computed(() => data.value.tasks.find((task) => task.i
 const platformSwitchExistingTask = computed(() => {
   const source = platformSwitchTask.value;
   if (!source) return undefined;
+  const targetKey = formatTaskFrequencyList(platformSwitchFrequencies.value);
   return data.value.tasks.find((task) => task.id !== source.id
     && task.name === source.name
     && task.platform === platformSwitchTarget.value
-    && task.frequencyType === platformSwitchFrequency.value);
+    && formatTaskFrequencies(task) === targetKey);
 });
 const restoreTask = computed(() => data.value.tasks.find((task) => task.id === restoreTaskId.value));
 const restoreConflictTask = computed(() => {
@@ -3181,9 +3182,14 @@ function restartRoundCycle(task: Task) {
 function openPlatformSwitchModal(task: Task, nextPlatform: PracticePlatform) {
   platformSwitchTaskId.value = task.id;
   platformSwitchTarget.value = nextPlatform;
-  platformSwitchFrequency.value = nextPlatform === '猩际' && task.name === 'DI' ? '月预测' : task.frequencyType;
+  platformSwitchFrequencies.value = nextPlatform === '猩际' && task.name === 'DI' ? ['月预测'] : taskFrequencyTypes(task);
   platformSwitchTargetCount.value = 0;
   platformSwitchPhaseId.value = task.phaseId || phase.value?.id || schedule.value[0]?.id || '';
+  platformSwitchError.value = '';
+}
+
+function togglePlatformSwitchFrequency(option: ActiveFrequencyType) {
+  platformSwitchFrequencies.value = toggleTaskFrequencyType(platformSwitchFrequencies.value, option);
   platformSwitchError.value = '';
 }
 
@@ -3228,6 +3234,7 @@ function submitPlatformSwitch() {
   });
 
   if (!existing) {
+    const nextFrequencies = platformSwitchFrequencies.value.length ? platformSwitchFrequencies.value : (['全题库'] as FrequencyType[]);
     tasks.push({
       id: crypto.randomUUID(),
       phaseId: platformSwitchPhaseId.value,
@@ -3235,7 +3242,8 @@ function submitPlatformSwitch() {
       shelvedAt: undefined,
       name: source.name,
       platform: platformSwitchTarget.value,
-      frequencyType: platformSwitchFrequency.value,
+      frequencyType: nextFrequencies[0],
+      ...(nextFrequencies.length > 1 ? { frequencyTypes: nextFrequencies } : {}),
       trackingMode: source.trackingMode,
       reviewEnabled: source.reviewEnabled,
       startDate: undefined,
@@ -4323,7 +4331,8 @@ function selectedItemTitles(task: Task) {
 }
 
 function taskDisplayName(task: Task) {
-  return task.name.includes(task.frequencyType) ? task.name : `${task.name} ${task.frequencyType}`;
+  const frequencyLabel = formatTaskFrequencies(task);
+  return task.name.includes(frequencyLabel) ? task.name : `${task.name} ${frequencyLabel}`;
 }
 
 const settingsCallbacks = {
@@ -5433,7 +5442,7 @@ const settingsCallbacks = {
           <div v-for="task in filteredTaskProgressRows" :key="task.id" class="dashboard-table-row">
             <strong>{{ task.name }}</strong>
             <span>{{ task.priorityScore ? `${task.priorityScore}%` : '-' }}</span>
-            <span>{{ task.frequencyType }}</span>
+            <span>{{ formatTaskFrequencies(task) }}</span>
             <span v-if="task.roundModeEnabled" class="round-summary-label" :class="roundStageClass(task)">{{ roundStageLabel(task) }}</span>
             <span v-else>{{ task.repeatCount > 1 ? `第 ${task.currentRound} / ${task.repeatCount} 遍` : '-' }}</span>
             <span>{{ task.summaryCompleted }} / {{ task.summaryTarget }}</span>
@@ -6222,7 +6231,7 @@ const settingsCallbacks = {
           <div class="platform-switch-source">
             <div>
               <span>当前任务</span>
-              <strong>{{ platformSwitchTask.platform }} · {{ platformSwitchTask.frequencyType }}</strong>
+              <strong>{{ platformSwitchTask.platform }} · {{ formatTaskFrequencies(platformSwitchTask) }}</strong>
             </div>
             <b>{{ platformSwitchTask.completed }} / {{ taskTotalTarget(platformSwitchTask) }}</b>
           </div>
@@ -6235,17 +6244,31 @@ const settingsCallbacks = {
                 <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
               </span>
             </label>
-            <label>题库类型
-              <span class="select-control">
-                <select v-model="platformSwitchFrequency" @change="platformSwitchError = ''">
-                  <option v-for="frequencyType in frequencyTypes" :key="frequencyType" :value="frequencyType">{{ frequencyType }}</option>
-                </select>
-                <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
-              </span>
-            </label>
             <label v-if="!platformSwitchExistingTask">题库量
               <input v-model.number="platformSwitchTargetCount" type="number" min="1" inputmode="numeric" placeholder="请输入题库数量" @input="platformSwitchError = ''">
             </label>
+          </div>
+          <div class="platform-switch-frequency-field">
+            <div class="platform-switch-frequency-head">
+              <span>题库频率（可多选）</span>
+              <small>{{ formatTaskFrequencyList(platformSwitchFrequencies) }}</small>
+            </div>
+            <div class="platform-switch-frequency-grid" role="group" aria-label="选择题库频率">
+              <button
+                v-for="option in frequencyTypes"
+                :key="option"
+                type="button"
+                class="frequency-option-item"
+                :class="{ 'is-full': option === '全题库' }"
+                :aria-pressed="platformSwitchFrequencies.includes(option)"
+                @click="togglePlatformSwitchFrequency(option)"
+              >
+                <span class="frequency-option-check" aria-hidden="true">
+                  <Check v-if="platformSwitchFrequencies.includes(option)" :size="11" stroke-width="3" />
+                </span>
+                <span>{{ option }}</span>
+              </button>
+            </div>
           </div>
           <div v-if="platformSwitchExistingTask" class="platform-switch-existing" :class="{ active: platformSwitchExistingTask.planStatus === 'active' }">
             <strong>{{ platformSwitchExistingTask.planStatus === 'shelved' ? '找到之前暂不安排的任务' : '当前计划已存在相同任务' }}</strong>

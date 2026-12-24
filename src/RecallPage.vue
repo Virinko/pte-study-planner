@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { isCurrentTaskProgressLog, todayIso } from './planner';
 import { ArrowLeft, ArrowRight, Clock, Eye, EyeOff, Search } from '@lucide/vue';
 import FamiliarityPill from './FamiliarityPill.vue';
-import { familiarityOptions as levels, isFamiliarity } from './normalize';
+import { familiarityOptions as levels, formatTaskFrequencies, isFamiliarity } from './normalize';
 import { matchRecallEntries, matchesRecallSearch } from './recallMatching';
 import { recommendFamiliarity } from './recallRecommendation';
 import { extractTemplateSlots, splitAnswerParagraphs, splitTemplateParagraphs } from './recallTemplate';
@@ -271,7 +271,8 @@ const unassignedRecallEntries = computed(() => props.data.studyTimeEntries.filte
   entry.date === todayIso() && !entry.taskId && entry.durationSeconds > 0
   && recallTypes.some(key => key === entry.examType.toUpperCase()) && entry.note.startsWith('默写检查：')));
 function taskOptionLabel(task: StudyData['tasks'][number]) {
-  const name = task.name.includes(task.frequencyType) ? task.name : `${task.name} ${task.frequencyType}`;
+  const frequencyLabel = formatTaskFrequencies(task);
+  const name = task.name.includes(frequencyLabel) ? task.name : `${task.name} ${frequencyLabel}`;
   return `${name} · ${task.platform}`;
 }
 
