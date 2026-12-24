@@ -96,8 +96,10 @@ const answerPlatformFilter = ref<'全部' | PracticePlatform>('全部');
 const answerManualSortMode = ref(false);
 const answerBulkMode = ref(false);
 const selectedAnswerIds = ref<string[]>([]);
+const expandedQuestionIds = ref<string[]>([]);
 const draggingAnswerId = ref('');
 const isExportingAnswersPdf = ref(false);
+const isFibReadingType = computed(() => selectedAnswerType.value === 'FIB-R' || selectedAnswerType.value === 'FIB-RW');
 
 function compareAnswerOrder(a: AnswerEntry, b: AnswerEntry) {
   const aOrder = a.sortOrder ?? Number.MAX_SAFE_INTEGER;
@@ -210,6 +212,7 @@ function selectAnswerType(type: string) {
   answerManualSortMode.value = false;
   answerBulkMode.value = false;
   selectedAnswerIds.value = [];
+  expandedQuestionIds.value = [];
   draggingAnswerId.value = '';
   answerEditorOpen.value = false;
   resetAnswerDraft(true);
@@ -221,6 +224,7 @@ function returnToAnswerTypes() {
   answerManualSortMode.value = false;
   answerBulkMode.value = false;
   selectedAnswerIds.value = [];
+  expandedQuestionIds.value = [];
   draggingAnswerId.value = '';
   resetAnswerDraft();
 }
@@ -359,6 +363,12 @@ function toggleAnswerSelection(id: string) {
   selectedAnswerIds.value = selectedAnswerIds.value.includes(id)
     ? selectedAnswerIds.value.filter((selectedId) => selectedId !== id)
     : [...selectedAnswerIds.value, id];
+}
+
+function toggleQuestionExpand(id: string) {
+  expandedQuestionIds.value = expandedQuestionIds.value.includes(id)
+    ? expandedQuestionIds.value.filter((expandedId) => expandedId !== id)
+    : [...expandedQuestionIds.value, id];
 }
 
 function deleteSelectedAnswers() {
@@ -567,12 +577,110 @@ function answerPrintHtml(value: string) {
     .join('');
 }
 
-function answerExportFilename(title: string) {
+function answerExportFilename(title: string, ext = 'txt') {
   const safeTitle = title
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
     .replace(/[. ]+$/g, '')
     .trim();
-  return `${safeTitle || 'PTE 答案'}.txt`;
+  return `${safeTitle || 'PTE 答案'}.${ext}`;
+}
+
+function downloadTextFile(content: string, filename: string, mimeType: string) {
+  const blob = new Blob([`\uFEFF${content}`], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportAnswersForAi(entriesInput?: AnswerEntry[]) {
+  const entries = entriesInput ?? answerRows.value;
+  if (!entries.length) {
+    alert(`还没有可导出的 ${selectedAnswerType.value} 答案。`);
+    return;
+  }
+
+  const type = selectedAnswerType.value;
+  const typeLabel = answerTypeNames[type] || type;
+  const now = new Date();
+  const dateStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const generatedAt = now.toLocaleString('zh-CN', { hour12: false });
+  const promptHint = type === 'FIB-R' || type === 'FIB-RW'
+    ? `请根据以下我的 PTE ${type} 错题原句与记录，帮我按「固定搭配 / 词义辨析 / 语法词性 / 逻辑衔接 / 高频生词」归类总结高频失分点，提炼易混词对比表，并给出针对性复习建议。`
+    : `请根据以下我的 PTE ${type}（${typeLabel}）答案与记录，帮我总结高频考点、易错表达和可复用的提分模板。`;
+
+  const sections = entries.map((entry, index) => {
+    const refs = entry.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join('；') || '未填写';
+    const timeText = entry.updatedAt
+      ? new Date(entry.updatedAt).toLocaleString('zh-CN', { hour12: false })
+      : entry.createdAt
+        ? new Date(entry.createdAt).toLocaleString('zh-CN', { hour12: false })
+        : '';
+    const lines = [
+      `## ${index + 1}. ${entry.title}`,
+      '',
+      `- **平台题号**：${refs}`,
+      ...(timeText ? [`- **更新时间**：${timeText}`] : []),
+      ...(entry.metaTags?.length ? [`- **标签**：${entry.metaTags.join('、')}`] : []),
+    ];
+    if (entry.question) {
+      const quoted = entry.question
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map((line) => (line.trim() ? `> ${line}` : '>'))
+        .join('\n');
+      lines.push('', type === 'FIB-R' || type === 'FIB-RW' ? '**原句 / 原文**' : '**题目**', quoted);
+    }
+    lines.push(
+      '',
+      type === 'FIB-R' || type === 'FIB-RW' ? '**我的记录**' : '**答案内容**',
+      entry.answer.replace(/\r\n?/g, '\n'),
+    );
+    if (entry.phrases?.length) {
+      lines.push(
+        '',
+        '**词组 / 搭配**',
+        ...entry.phrases.map((phrase) => phrase.zh ? `- \`${phrase.en}\`：${phrase.zh}` : `- \`${phrase.en}\``),
+      );
+    }
+    if (entry.notes?.length) {
+      lines.push('', '**补充备注**', ...entry.notes.map((note) => `- ${note}`));
+    }
+    return lines.join('\n');
+  });
+
+  const content = [
+    `# PTE ${type} AI 分析素材`,
+    '',
+    `- 题型：${type}（${typeLabel}）`,
+    `- 条目数：${entries.length} 题`,
+    `- 导出时间：${generatedAt}`,
+    '',
+    `> 可直接附给 AI 的分析指令参考：${promptHint}`,
+    '',
+    '---',
+    '',
+    sections.join('\n\n---\n\n'),
+    '',
+  ].join('\n');
+
+  const suffix = entriesInput ? `_已选${entries.length}题` : '';
+  downloadTextFile(
+    content,
+    answerExportFilename(`${type} AI分析素材_${dateStamp}${suffix}`, 'md'),
+    'text/markdown;charset=utf-8',
+  );
+}
+
+function exportSelectedAnswersForAi() {
+  const ids = new Set(selectedAnswerIds.value);
+  const selected = answerRows.value.filter((entry) => ids.has(entry.id));
+  if (!selected.length) return;
+  exportAnswersForAi(selected);
 }
 
 function exportAnswersToTxt() {
@@ -591,7 +699,7 @@ function exportAnswersToTxt() {
     ...entries.flatMap((entry, index) => [
       `【${index + 1}】${entry.examType}｜${entry.title}`,
       `平台题号：${entry.platformRefs.map((ref) => `${ref.platform} #${ref.questionNumber}`).join('；')}`,
-      ...(entry.question ? [`题目：${entry.question.replace(/\r\n?/g, '\n')}`] : []),
+      ...(entry.question ? [`${selectedAnswerType.value === 'FIB-R' || selectedAnswerType.value === 'FIB-RW' ? '原句' : '题目'}：${entry.question.replace(/\r\n?/g, '\n')}`] : []),
       '答案：',
       entry.answer.replace(/\r\n?/g, '\n'),
       '',
@@ -599,15 +707,7 @@ function exportAnswersToTxt() {
       '',
     ]),
   ].join('\n');
-  const blob = new Blob([`\uFEFF${content}`], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = answerExportFilename(exportTitle);
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadTextFile(content, answerExportFilename(exportTitle, 'txt'), 'text/plain;charset=utf-8');
 }
 
 async function exportAnswersToPdf() {
@@ -749,6 +849,7 @@ async function exportAnswersToPdf() {
         </div>
         <div class="answer-detail-actions">
           <button type="button" :disabled="!selectedAnswerCount" @click="emit('open-shadowing', { examType: selectedAnswerType })"><Headphones :size="15" />去跟读</button>
+          <button type="button" title="导出结构化 Markdown 文件，方便直接发给 AI 分析" :disabled="!answerRows.length" @click="exportAnswersForAi()"><Sparkles :size="15" />导出给 AI</button>
           <button type="button" title="打开打印窗口，选择保存为 PDF" :disabled="!selectedAnswerCount || isExportingAnswersPdf" @click="exportAnswersToPdf"><FileDown :size="15" />{{ isExportingAnswersPdf ? '打开中…' : 'PDF' }}</button>
           <button type="button" :disabled="!selectedAnswerCount" @click="exportAnswersToTxt"><FileDown :size="15" />TXT</button>
           <button v-if="selectedAnswerType === 'RTS'" ref="rtsImportButton" type="button" @click="openRtsImport"><ClipboardList :size="15" />批量导入</button>
@@ -766,11 +867,12 @@ async function exportAnswersToPdf() {
             <option v-for="option in answerReferencePlatforms" :key="option" :value="option">{{ option }}</option>
           </select>
           <button type="button" :class="{ 'is-active': answerManualSortMode }" @click="toggleAnswerManualSort"><GripVertical :size="15" />{{ answerManualSortMode ? '完成排序' : '调整排序' }}</button>
-          <button type="button" :class="{ 'is-active': answerBulkMode }" @click="toggleAnswerBulkMode"><Trash2 :size="14" />{{ answerBulkMode ? '取消批量' : '批量删除' }}</button>
+          <button type="button" :class="{ 'is-active': answerBulkMode }" @click="toggleAnswerBulkMode"><ClipboardList :size="14" />{{ answerBulkMode ? '取消批量' : '批量操作' }}</button>
+          <button v-if="answerBulkMode" class="answer-bulk-export-button" type="button" :disabled="!selectedAnswerIds.length" @click="exportSelectedAnswersForAi"><Sparkles :size="14" />导出给 AI ({{ selectedAnswerIds.length }})</button>
           <button v-if="answerBulkMode" class="answer-bulk-delete-button" type="button" :disabled="!selectedAnswerIds.length" @click="deleteSelectedAnswers">删除选中 ({{ selectedAnswerIds.length }})</button>
         </div>
         <p v-if="answerManualSortMode" class="answer-mode-hint">拖动左侧手柄，或使用上下按钮调整当前题型的顺序。</p>
-        <p v-else-if="answerBulkMode" class="answer-mode-hint">勾选要删除的答案，再点击“删除选中”。</p>
+        <p v-else-if="answerBulkMode" class="answer-mode-hint">勾选条目后，可批量导出为 AI 分析文件（.md）或删除选中项。</p>
 
         <div v-if="answerRows.length" class="answer-detail-list" :class="{ 'is-sorting': answerManualSortMode }">
           <article
@@ -806,7 +908,17 @@ async function exportAnswersToPdf() {
                 <span v-if="entry.phrases?.length" class="answer-row-badge">{{ entry.phrases.length }} 条词组</span>
                 <span v-if="entry.logicZh?.length" class="answer-row-badge is-logic">含中文逻辑</span>
               </div>
-              <p v-if="entry.question" class="answer-row-question" :title="entry.question"><span>题目：{{ entry.question }}</span></p>
+              <p
+                v-if="entry.question"
+                class="answer-row-question"
+                :class="{ 'is-expanded': expandedQuestionIds.includes(entry.id) }"
+                :title="expandedQuestionIds.includes(entry.id) ? '点击收起' : '点击展开查看完整内容'"
+                role="button"
+                tabindex="0"
+                @click="toggleQuestionExpand(entry.id)"
+                @keydown.enter.prevent="toggleQuestionExpand(entry.id)"
+                @keydown.space.prevent="toggleQuestionExpand(entry.id)"
+              ><span>{{ isFibReadingType ? '原句：' : '题目：' }}{{ entry.question }}</span></p>
               <DiAnswerImage v-if="entry.imageVersion" :title="entry.title" :version="entry.imageVersion" :draft="pendingImages[entry.imageVersion]" :password="appPassword" />
               <p class="answer-row-preview">{{ entry.answer }}</p>
             </div>
@@ -855,9 +967,9 @@ async function exportAnswersToPdf() {
               <input v-model="ref.questionNumber" type="text" :placeholder="ref.platform + '题号'">
             </label>
           </div>
-          <label v-if="selectedAnswerType === 'WE' || selectedAnswerType === 'RTS'" class="answer-editor-field">
-            <span>{{ selectedAnswerType === 'WE' ? 'WE 题目' : '英文原题（可选）' }}</span>
-            <textarea v-model="answerQuestion" :required="selectedAnswerType === 'WE'" :placeholder="selectedAnswerType === 'WE' ? '输入本篇 WE 的题目' : '输入 RTS 英文原题'"></textarea>
+          <label v-if="selectedAnswerType === 'WE' || selectedAnswerType === 'RTS' || isFibReadingType || answerQuestion" class="answer-editor-field">
+            <span>{{ selectedAnswerType === 'WE' ? 'WE 题目' : isFibReadingType ? '错空原句 / 原文（可选）' : '英文原题（可选）' }}</span>
+            <textarea v-model="answerQuestion" :required="selectedAnswerType === 'WE'" :placeholder="selectedAnswerType === 'WE' ? '输入本篇 WE 的题目' : isFibReadingType ? '可保留插件自动抓取的错空原句或手动补充，导出给 AI 分析时会一并附上' : '输入 RTS 英文原题'"></textarea>
           </label>
           <section v-if="supportsAnswerImage" class="answer-editor-field di-image-field" aria-labelledby="di-image-label">
             <span id="di-image-label">题目图片（可选）</span>
@@ -875,8 +987,8 @@ async function exportAnswersToPdf() {
             <p v-if="answerImageError" class="rts-import-error" role="alert">{{ answerImageError }}</p>
           </section>
           <label class="answer-editor-field">
-            <span>答案内容</span>
-            <textarea v-model="answerContent" required placeholder="在这里录入完整答案，换行会在跟读页和导出的 PDF / TXT 中保留。"></textarea>
+            <span>{{ isFibReadingType ? '错题记录 / 笔记' : '答案内容' }}</span>
+            <textarea v-model="answerContent" required :placeholder="isFibReadingType ? '记录错因、固定搭配、易混词辨析等，换行会在列表和导出的 AI 分析文件中保留。' : '在这里录入完整答案，换行会在跟读页和导出的 PDF / TXT 中保留。'"></textarea>
           </label>
           <details v-if="selectedAnswerType === 'DI' || selectedAnswerType === 'RL' || selectedAnswerType === 'RTS' || answerPhrasesText || answerContentZh || answerLogicZhText || answerQuestionZh" class="answer-editor-extras">
             <summary>跟读扩展内容（词组 / 译文 / 中文逻辑）</summary>

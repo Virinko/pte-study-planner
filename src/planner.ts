@@ -1,4 +1,4 @@
-import type { DailyLogEntry, DayScheduleType, Phase, PhaseSchedule, StudyData, Task, TaskRoundStage, TaskScheduleScope } from './types';
+import type { DailyLogEntry, DayScheduleType, Phase, PhaseSchedule, StudyData, Task, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope } from './types';
 
 const formatLocalDate = (date: Date) => {
   const year = date.getFullYear();
@@ -238,6 +238,112 @@ export function taskRoundDeadlines(task: Task, phase: PhaseSchedule) {
     current: inBuffer,
   });
   return deadlines;
+}
+
+export function createFollowUpTask(source: Task, fallbackPhaseId: string, id: string = crypto.randomUUID()): Task {
+  return {
+    id,
+    phaseId: source.phaseId || fallbackPhaseId,
+    planStatus: 'active',
+    shelvedAt: undefined,
+    name: source.name,
+    platform: source.platform,
+    frequencyType: '全题库',
+    trackingMode: source.trackingMode,
+    reviewEnabled: source.reviewEnabled,
+    startDate: undefined,
+    endDate: undefined,
+    subItems: [],
+    target: 0,
+    repeatCount: 1,
+    completed: 0,
+    progressCycle: 0,
+    completionArchived: true,
+    roundModeEnabled: false,
+    roundCycle: 1,
+    roundStage: 1,
+    roundPass: 1,
+    roundTarget: 0,
+    roundCompleted: 0,
+    roundPracticeTotal: 0,
+    roundCleared: false,
+    roundHistory: [],
+  };
+}
+
+export interface CompleteRoundTaskOptions {
+  remainingMarked?: number;
+  endTask?: boolean;
+  createFollowUp?: boolean;
+  completedAt?: string;
+  historyId?: string;
+  followUpTaskId?: string;
+}
+
+export function completeRoundTask(
+  data: StudyData,
+  taskId: string,
+  options: CompleteRoundTaskOptions = {},
+): { data: StudyData; createdTaskId?: string } | null {
+  const index = data.tasks.findIndex((item) => item.id === taskId);
+  if (index < 0) return null;
+  const task = data.tasks[index];
+  if (!task.roundModeEnabled || task.roundCleared || task.roundCompleted < task.roundTarget) return null;
+
+  const completedAt = options.completedAt || new Date().toISOString();
+  const today = formatLocalDate(new Date(completedAt));
+  const cleared = Boolean(options.endTask) || (task.roundStage !== 3 && options.remainingMarked === 0);
+  const remainingMarked = cleared ? 0 : options.remainingMarked;
+
+  const historyEntry: TaskRoundHistoryEntry = {
+    id: options.historyId || crypto.randomUUID(),
+    cycle: task.roundCycle,
+    stage: task.roundStage,
+    pass: task.roundPass,
+    target: task.roundTarget,
+    completed: task.roundCompleted,
+    remainingMarked,
+    completedAt,
+  };
+
+  let patch: Partial<Task>;
+  if (cleared) {
+    patch = { roundCleared: true, roundTarget: 0, roundCompleted: 0, roundStageEndDate: undefined, completionArchived: true };
+  } else if (task.roundStage === 1) {
+    patch = { roundStage: 2, roundPass: 1, roundTarget: remainingMarked || 0, roundCompleted: 0 };
+  } else if (task.roundStage === 2) {
+    patch = { roundStage: 3, roundPass: 1, roundTarget: remainingMarked || 0, roundCompleted: 0 };
+  } else if (task.roundStage === 3) {
+    patch = { roundStage: 4, roundPass: 1, roundTarget: task.roundTarget, roundCompleted: 0 };
+  } else {
+    patch = { roundStage: 4, roundPass: task.roundPass + 1, roundTarget: remainingMarked || 0, roundCompleted: 0 };
+  }
+
+  let nextTask: Task = {
+    ...task,
+    ...patch,
+    roundHistory: [...task.roundHistory, historyEntry],
+  };
+
+  if (!cleared) {
+    const schedule = buildSchedule(data);
+    const targetPhase = schedule.find((item) => item.id === nextTask.phaseId) || schedule[0];
+    const plannedNextStageStartDate = task.roundStageEndDate ? addDays(task.roundStageEndDate, 1) : today;
+    const nextStageStartDate = plannedNextStageStartDate < today ? today : plannedNextStageStartDate;
+    if (targetPhase) {
+      nextTask = { ...nextTask, roundStageEndDate: taskRoundStageEndDate(nextTask, targetPhase, nextStageStartDate) };
+    }
+  }
+
+  const tasks = data.tasks.map((item) => item.id === task.id ? nextTask : item);
+  let createdTaskId: string | undefined;
+  if (cleared && options.createFollowUp) {
+    const followUp = createFollowUpTask(task, data.phases[0]?.id || '', options.followUpTaskId);
+    tasks.splice(index + 1, 0, followUp);
+    createdTaskId = followUp.id;
+  }
+
+  return { data: { ...data, tasks }, createdTaskId };
 }
 
 export function restartTaskProgress(data: StudyData, restartedAt = new Date().toISOString(), taskId?: string): StudyData {

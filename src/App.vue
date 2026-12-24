@@ -21,8 +21,8 @@ import {
 import { createOutbox } from './outbox';
 import { describe, captureEdit, project, sameDiAnswerContent, timerScope, uploadBody, type Operation, type Pending } from './syncQueue';
 import { manualStep, roundLogMetadata, taskWithProgressDelta, type ManualStep } from './manualProgress';
-import { resizePasses, buildSchedule, countScheduledDays, currentPhase, effectiveDayType, isCurrentTaskProgressLog, isTaskManualDailyAmount, naturalDayType, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskScheduleForecast, taskScheduleScope, taskSuggestion, taskTargetForDate, taskTotalTarget, todayIso, weekdayLabel } from './planner';
-import type { AnswerEntry, DailyLogEntry, DayScheduleType, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogType } from './types';
+import { resizePasses, buildSchedule, completeRoundTask, countScheduledDays, currentPhase, effectiveDayType, isCurrentTaskProgressLog, isTaskManualDailyAmount, naturalDayType, restartTaskProgress, daysBetweenInclusive, defaultData, manualTaskDailyTarget, pct, taskCoverageCompleted, taskCoverageTarget, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRemaining, taskRoundCompleted, taskRoundDeadlines, taskRoundStageEndDate, taskScheduleForecast, taskScheduleScope, taskSuggestion, taskTargetForDate, taskTotalTarget, todayIso, weekdayLabel } from './planner';
+import type { AnswerEntry, DailyLogEntry, DayScheduleType, Familiarity, FrequencyType, PhaseSchedule, PracticePlatform, RecallReviewTarget, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeType, SubItem, SubItemStatus, Task, TaskRoundStage, TaskScheduleScope, TimeLogType } from './types';
 
 const KEY = 'pte_progress_backup';
 const LEGACY_KEY = 'pte-study-planner-data';
@@ -335,6 +335,8 @@ function startNextPass() {
 }
 
 const roundAdvanceTaskId = ref('');
+const roundAdvanceMode = ref<'continue' | 'finish'>('continue');
+const roundFinishCreateNext = ref(true);
 const roundRemainingInput = ref('');
 const roundAdvanceError = ref('');
 const platformSwitchTaskId = ref('');
@@ -1014,6 +1016,9 @@ const parsedRoundTarget = computed(() => {
   if (task && target !== undefined && target >= task.roundCompleted && target <= task.target) return target;
 });
 const roundAdvanceTask = computed(() => data.value.tasks.find((task) => task.id === roundAdvanceTaskId.value));
+const isEndingRoundAdvance = computed(() =>
+  roundAdvanceMode.value === 'finish'
+  || (roundRemainingInput.value !== '' && Number(roundRemainingInput.value) === 0));
 const platformSwitchTask = computed(() => data.value.tasks.find((task) => task.id === platformSwitchTaskId.value));
 const platformSwitchExistingTask = computed(() => {
   const source = platformSwitchTask.value;
@@ -3084,60 +3089,78 @@ function openRoundAdvance(task: Task) {
     return;
   }
   roundAdvanceTaskId.value = task.id;
+  roundAdvanceMode.value = 'continue';
+  roundFinishCreateNext.value = true;
   roundRemainingInput.value = '';
   roundAdvanceError.value = '';
 }
 
 function closeRoundAdvance() {
   roundAdvanceTaskId.value = '';
+  roundAdvanceMode.value = 'continue';
+  roundFinishCreateNext.value = true;
   roundRemainingInput.value = '';
   roundAdvanceError.value = '';
+}
+
+function selectRoundAdvanceMode(mode: 'continue' | 'finish') {
+  roundAdvanceMode.value = mode;
+  roundAdvanceError.value = '';
+  if (mode === 'finish') roundFinishCreateNext.value = true;
+}
+
+function handleRoundRemainingInput() {
+  roundAdvanceError.value = '';
+  if (roundRemainingInput.value !== '' && Number(roundRemainingInput.value) === 0) {
+    roundFinishCreateNext.value = false;
+  }
 }
 
 function submitRoundAdvance() {
   const task = roundAdvanceTask.value;
   if (!task) return;
+  if (roundAdvanceMode.value === 'finish') {
+    const result = advanceRoundTask(task, { endTask: true, createFollowUp: roundFinishCreateNext.value });
+    if (!result) return;
+    closeRoundAdvance();
+    if (result.createdTaskId) {
+      tab.value = 'settings';
+      void nextTick(() => settingsPageRef.value?.focusTaskRow(result.createdTaskId!));
+    }
+    return;
+  }
+  if (roundRemainingInput.value === '') {
+    roundAdvanceError.value = `请输入 0 到 ${task.roundTarget} 之间的整数，或选择「直接结束本任务」。`;
+    return;
+  }
   const remaining = Math.floor(Number(roundRemainingInput.value));
   if (!Number.isFinite(remaining) || remaining < 0 || remaining > task.roundTarget) {
     roundAdvanceError.value = `请输入 0 到 ${task.roundTarget} 之间的整数。`;
     return;
   }
-  advanceRoundTask(task, remaining);
+  const result = advanceRoundTask(task, {
+    remainingMarked: remaining,
+    ...(remaining === 0 ? { endTask: true, createFollowUp: roundFinishCreateNext.value } : {}),
+  });
+  if (!result) return;
   closeRoundAdvance();
+  if (result.createdTaskId) {
+    tab.value = 'settings';
+    void nextTick(() => settingsPageRef.value?.focusTaskRow(result.createdTaskId!));
+  }
 }
 
-function advanceRoundTask(task: Task, remainingMarked?: number) {
-  if (!task.roundModeEnabled || task.roundCleared || task.roundCompleted < task.roundTarget) return;
-  const historyEntry: TaskRoundHistoryEntry = {
-    id: crypto.randomUUID(),
-    cycle: task.roundCycle,
-    stage: task.roundStage,
-    pass: task.roundPass,
-    target: task.roundTarget,
-    completed: task.roundCompleted,
-    remainingMarked,
-    completedAt: new Date().toISOString(),
-  };
-  const cleared = task.roundStage !== 3 && remainingMarked === 0;
-  let patch: Partial<Task>;
-  if (cleared) {
-    patch = { roundCleared: true, roundTarget: 0, roundCompleted: 0, roundStageEndDate: undefined, completionArchived: true };
-  } else if (task.roundStage === 1) {
-    patch = { roundStage: 2, roundPass: 1, roundTarget: remainingMarked || 0, roundCompleted: 0 };
-  } else if (task.roundStage === 2) {
-    patch = { roundStage: 3, roundPass: 1, roundTarget: remainingMarked || 0, roundCompleted: 0 };
-  } else if (task.roundStage === 3) {
-    patch = { roundStage: 4, roundPass: 1, roundTarget: task.roundTarget, roundCompleted: 0 };
-  } else {
-    patch = { roundStage: 4, roundPass: task.roundPass + 1, roundTarget: remainingMarked || 0, roundCompleted: 0 };
+function advanceRoundTask(
+  task: Task,
+  options: { remainingMarked?: number; endTask?: boolean; createFollowUp?: boolean } = {},
+) {
+  const result = completeRoundTask(data.value, task.id, options);
+  if (!result) return null;
+  if (!saveLocal(result.data)) {
+    roundAdvanceError.value = '进度暂时无法保存，请查看页面上的同步状态后重试。';
+    return null;
   }
-  const normalizedNextTask = normalizeTask({ ...task, ...patch, roundHistory: [...task.roundHistory, historyEntry] }, data.value.phases[0]?.id || '');
-  const plannedNextStageStartDate = task.roundStageEndDate ? addDays(task.roundStageEndDate, 1) : todayIso();
-  const nextStageStartDate = plannedNextStageStartDate < todayIso() ? todayIso() : plannedNextStageStartDate;
-  const nextTask = cleared
-    ? normalizedNextTask
-    : resetRoundStageEndDate(normalizedNextTask, schedule.value, nextStageStartDate);
-  saveLocal({ ...data.value, tasks: data.value.tasks.map((item) => item.id === task.id ? nextTask : item) });
+  return result;
 }
 
 function restartRoundCycle(task: Task) {
@@ -6066,25 +6089,70 @@ const settingsCallbacks = {
       </form>
     </div>
 
-    <div v-if="roundAdvanceTask" class="modal settings-overlay">
+    <div v-if="roundAdvanceTask" class="modal settings-overlay" @keydown.esc="closeRoundAdvance">
       <form class="modal-box settings-dialog round-flow-modal" @submit.prevent="submitRoundAdvance">
         <header>
           <button class="modal-close-button" type="button" title="关闭弹窗" @click="closeRoundAdvance">×</button>
           <span class="settings-eyebrow">完成{{ roundAdvanceTask.roundStage === 4 ? '本遍巩固' : `第 ${roundAdvanceTask.roundStage} 轮` }}</span>
           <h3>{{ roundAdvanceTask.platform }} · {{ taskDisplayName(roundAdvanceTask) }}</h3>
-          <p>本轮 {{ roundAdvanceTask.roundCompleted }} / {{ roundAdvanceTask.roundTarget }} 已完成，请填写刷题平台当前剩余的标记题数量。</p>
+          <p>本轮 {{ roundAdvanceTask.roundCompleted }} / {{ roundAdvanceTask.roundTarget }} 已完成，请选择继续刷还是直接结束本任务。</p>
         </header>
         <div class="settings-dialog-body">
-          <label class="round-flow-field">
-            <span>平台剩余标记数</span>
-            <input v-model="roundRemainingInput" type="number" min="0" :max="roundAdvanceTask.roundTarget" inputmode="numeric" placeholder="输入 0 表示清零" @input="roundAdvanceError = ''">
-          </label>
-          <p class="round-flow-note">{{ roundAdvanceTask.roundStage === 4 ? '大于 0 将进入错题缓冲，每天建议刷剩余题量的一半；若剩余天数不足，会提高推荐量。等于 0 后停止。' : '系统会把这个数字作为下一轮的目标题量。' }}</p>
+          <div class="round-advance-mode-grid" role="group" aria-label="本轮完成后的处理方式">
+            <button
+              type="button"
+              :aria-pressed="roundAdvanceMode === 'continue'"
+              @click="selectRoundAdvanceMode('continue')"
+            >
+              <strong>{{ roundAdvanceTask.roundStage === 4 ? '继续刷错题' : '继续下一轮' }}</strong>
+              <small>填写平台剩余标记数</small>
+            </button>
+            <button
+              type="button"
+              :aria-pressed="roundAdvanceMode === 'finish'"
+              @click="selectRoundAdvanceMode('finish')"
+            >
+              <strong>直接结束本任务</strong>
+              <small>彻底结束并归档到已完成</small>
+            </button>
+          </div>
+          <template v-if="roundAdvanceMode === 'continue'">
+            <label class="round-flow-field">
+              <span>平台剩余标记数</span>
+              <input v-model="roundRemainingInput" type="number" min="0" :max="roundAdvanceTask.roundTarget" inputmode="numeric" placeholder="输入剩余标记题数（0 表示清零）" @input="handleRoundRemainingInput">
+            </label>
+            <p class="round-flow-note">{{ roundAdvanceTask.roundStage === 4 ? '大于 0 将进入错题缓冲，每天建议刷剩余题量的一半；若剩余天数不足，会提高推荐量。' : '系统会把这个数字作为下一轮的目标题量。' }}</p>
+          </template>
+          <div v-if="isEndingRoundAdvance" class="round-finish-followup">
+            <p class="round-finish-summary">当前「{{ roundAdvanceTask.platform }} · {{ taskDisplayName(roundAdvanceTask) }}」将彻底结束并收纳到「已完成」，历史轮刷与今日练习记录全部保留。</p>
+            <div class="round-finish-question">之后还需要继续练习 {{ roundAdvanceTask.name }} 吗？</div>
+            <div class="round-finish-options" role="group" aria-label="是否继续练习该题型">
+              <button
+                type="button"
+                :aria-pressed="roundFinishCreateNext"
+                @click="roundFinishCreateNext = true; roundAdvanceError = ''"
+              >
+                <span class="round-finish-option-head">
+                  <strong>需要，新建 {{ roundAdvanceTask.name }} 任务去设置</strong>
+                  <em>前往计划设置</em>
+                </span>
+                <small>自动创建新的 {{ roundAdvanceTask.name }} 任务，跳转到计划设置页填写题库类型、题库量等配置。</small>
+              </button>
+              <button
+                type="button"
+                :aria-pressed="!roundFinishCreateNext"
+                @click="roundFinishCreateNext = false; roundAdvanceError = ''"
+              >
+                <strong>不需要，仅结束当前任务</strong>
+                <small>归档到已完成即可，不再新增任务。</small>
+              </button>
+            </div>
+          </div>
           <p v-if="roundAdvanceError" class="correction-error">{{ roundAdvanceError }}</p>
         </div>
         <div class="settings-actions">
           <button class="ghost" type="button" @click="closeRoundAdvance">取消</button>
-          <button class="primary" type="submit">{{ Number(roundRemainingInput) === 0 && roundRemainingInput !== '' ? '确认清零' : '进入下一轮' }}</button>
+          <button class="primary" type="submit">{{ isEndingRoundAdvance ? (roundFinishCreateNext ? '结束并去计划设置' : '确认结束任务') : (roundAdvanceTask.roundStage === 4 ? '进入下一遍' : '进入下一轮') }}</button>
         </div>
       </form>
     </div>

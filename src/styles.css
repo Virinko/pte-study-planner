@@ -1570,6 +1570,13 @@ input[type="number"]::-webkit-inner-spin-button {
   border-bottom-color: #cfe9d9;
 }
 
+.settings-task-table .task-table-row.is-highlighted {
+  background: #f6f1ff;
+  border-bottom-color: #d8c8f7;
+  box-shadow: inset 3px 0 0 #7c56e8;
+  transition: background .25s ease, box-shadow .25s ease;
+}
+
 .task-table-row:last-of-type {
   border-bottom: 0;
 }
@@ -10306,6 +10313,110 @@ textarea:focus {
   line-height: 1.6;
 }
 
+.round-advance-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.round-advance-mode-grid button,
+.round-finish-options button {
+  display: grid;
+  justify-items: start;
+  gap: 3px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #e4dcf0;
+  border-radius: 10px;
+  background: #fff;
+  color: #4b5563;
+  text-align: left;
+  transition: border-color .14s, background .14s, color .14s, box-shadow .14s;
+}
+
+.round-advance-mode-grid button strong,
+.round-finish-options button strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: #2f2840;
+}
+
+.round-advance-mode-grid button small,
+.round-finish-options button small {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: #756d83;
+}
+
+.round-advance-mode-grid button:hover,
+.round-finish-options button:hover {
+  border-color: #b79ff2;
+}
+
+.round-advance-mode-grid button[aria-pressed="true"],
+.round-finish-options button[aria-pressed="true"] {
+  border-color: #7c56e8;
+  background: #f6f1ff;
+  box-shadow: 0 0 0 1px rgba(124, 86, 232, .22);
+}
+
+.round-advance-mode-grid button[aria-pressed="true"] strong,
+.round-finish-options button[aria-pressed="true"] strong {
+  color: #5b3cc4;
+}
+
+.round-advance-mode-grid button[aria-pressed="true"] small,
+.round-finish-options button[aria-pressed="true"] small {
+  color: #6b5a94;
+}
+
+.round-finish-followup {
+  display: grid;
+  gap: 10px;
+}
+
+.round-finish-summary {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e6dff2;
+  border-radius: 10px;
+  background: #faf8ff;
+  color: #5d5370;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.round-finish-question {
+  color: #2f2840;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.round-finish-options {
+  display: grid;
+  gap: 8px;
+}
+
+.round-finish-option-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.round-finish-option-head em {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #ebe1ff;
+  color: #5b3cc4;
+  font-size: 11.5px;
+  font-style: normal;
+  font-weight: 500;
+}
+
 @container (max-width: 860px) {
   .round-plan-summary {
     grid-template-columns: minmax(0, 1fr);
@@ -10955,27 +11066,29 @@ textarea:focus {
   transition: background .14s, border-color .14s, color .14s;
 }
 
-.answer-detail-actions button:hover,
-.answer-detail-toolbar button:hover,
-.answer-detail-row .answer-row-actions button:hover,
-.answer-editor-footer button:hover {
+.answer-detail-actions button:not(:disabled):hover,
+.answer-detail-toolbar button:not(:disabled):hover,
+.answer-detail-row .answer-row-actions button:not(:disabled):hover,
+.answer-editor-footer button:not(:disabled):hover {
   color: var(--answer-purple);
   background: #faf8ff;
   border-color: var(--answer-purple-border);
 }
 
-.answer-detail-actions .answer-primary-button,
-.answer-editor-footer .answer-primary-button {
+.answer-detail-actions button.answer-primary-button,
+.answer-editor-footer button.answer-primary-button {
   color: #fff;
   background: linear-gradient(135deg, #654ec8, #795edd);
   border-color: transparent;
   box-shadow: 0 2px 8px rgba(101, 78, 200, .22);
 }
 
-.answer-detail-actions .answer-primary-button:hover,
-.answer-editor-footer .answer-primary-button:hover {
+.answer-detail-actions button.answer-primary-button:not(:disabled):hover,
+.answer-editor-footer button.answer-primary-button:not(:disabled):hover {
   color: #fff;
-  filter: brightness(.95);
+  background: linear-gradient(135deg, #5a43be, #6e52d4);
+  border-color: transparent;
+  box-shadow: 0 4px 12px rgba(101, 78, 200, .3);
 }
 
 .answer-detail-actions button:disabled,
@@ -11019,17 +11132,37 @@ textarea:focus {
   width: 130px;
 }
 
-.answer-detail-toolbar button.is-active {
+.answer-detail-toolbar button.is-active,
+.answer-detail-toolbar button.is-active:not(:disabled):hover {
   color: var(--answer-purple);
   background: var(--answer-purple-soft);
   border-color: var(--answer-purple-border);
   font-weight: 600;
 }
 
-.answer-detail-toolbar .answer-bulk-delete-button {
+.answer-detail-toolbar button.answer-bulk-export-button {
+  color: var(--answer-ink-accent, #2A93B8);
+  background: var(--answer-soft, #e7f5fa);
+  border-color: color-mix(in srgb, var(--answer-accent, #2A93B8) 28%, #ffffff);
+  font-weight: 500;
+}
+
+.answer-detail-toolbar button.answer-bulk-export-button:not(:disabled):hover {
+  color: var(--answer-ink-accent, #2A93B8);
+  background: color-mix(in srgb, var(--answer-accent, #2A93B8) 20%, #ffffff);
+  border-color: color-mix(in srgb, var(--answer-accent, #2A93B8) 42%, #ffffff);
+}
+
+.answer-detail-toolbar button.answer-bulk-delete-button {
   color: #c23b5b;
   background: #fdf1f3;
   border-color: #f4ced7;
+}
+
+.answer-detail-toolbar button.answer-bulk-delete-button:not(:disabled):hover {
+  color: #a92b4a;
+  background: #fae4e9;
+  border-color: #ebb2c0;
 }
 
 .answer-mode-hint {
@@ -11195,6 +11328,7 @@ textarea:focus {
   border-radius: 8px;
   font-size: 12.5px;
   line-height: 1.6;
+  cursor: pointer;
 }
 
 .answer-detail-row .answer-row-question span {
@@ -11204,6 +11338,14 @@ textarea:focus {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow-wrap: anywhere;
+}
+
+.answer-detail-row .answer-row-question.is-expanded span {
+  height: auto;
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+  white-space: pre-wrap;
 }
 
 .answer-detail-row .answer-row-preview {
@@ -11252,8 +11394,10 @@ textarea:focus {
   border-color: #f4ced7;
 }
 
-.answer-detail-row .answer-row-actions button:last-child:hover {
+.answer-detail-row .answer-row-actions button:last-child:not(:disabled):hover {
+  color: #a92b4a;
   background: #fdf1f3;
+  border-color: #ebb2c0;
 }
 
 .answer-detail-empty {

@@ -106,6 +106,8 @@ const mockSchedules = computed(() => props.phaseProgress.map(phase => {
 }));
 
 const taskMenu = ref<{ id: string; trigger: HTMLButtonElement; above: boolean } | null>(null);
+const highlightedTaskId = ref('');
+let highlightTaskTimer: number | undefined;
 const pomodoroDurationDialog = ref<HTMLDialogElement | null>(null);
 const pomodoroDialogTaskId = ref('');
 const pomodoroDialogExamType = ref('');
@@ -245,7 +247,21 @@ function savePomodoroDurationDialog() {
   closePomodoroDurationDialog();
 }
 
-defineExpose({ openPomodoroDurationDialog });
+function focusTaskRow(taskId: string) {
+  highlightedTaskId.value = taskId;
+  window.clearTimeout(highlightTaskTimer);
+  highlightTaskTimer = window.setTimeout(() => {
+    if (highlightedTaskId.value === taskId) highlightedTaskId.value = '';
+  }, 6000);
+  void nextTick(() => {
+    const row = document.querySelector<HTMLElement>(`.settings-task-table .task-table-row[data-task-id="${CSS.escape(taskId)}"]`);
+    if (!row) return;
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    row.querySelector<HTMLInputElement>('label[data-label="题库量"] input')?.focus({ preventScroll: true });
+  });
+}
+
+defineExpose({ openPomodoroDurationDialog, focusTaskRow });
 
 function toggleTaskMenu(id: string, event: MouseEvent) {
   const trigger = event.currentTarget as HTMLButtonElement;
@@ -261,7 +277,13 @@ function closeTaskMenu() {
   taskMenu.value = null;
 }
 
-watch(() => props.active, () => { taskMenu.value = null; });
+watch(() => props.active, (isActive) => {
+  taskMenu.value = null;
+  if (!isActive) {
+    window.clearTimeout(highlightTaskTimer);
+    highlightedTaskId.value = '';
+  }
+});
 
 watch(taskMenu, (menu, _, onCleanup) => {
   if (!menu) return;
@@ -986,7 +1008,7 @@ function taskLastStudyDate(task: Task) {
           <div class="task-table-head">
             <span>任务</span><span>平台</span><span>频率</span><span>记录</span><span>任务日期</span><span>复习</span><span>题库量</span><span>重复</span><span>轮刷</span><span>完成</span><span>每日题量</span><span>操作</span>
           </div>
-          <div v-for="task in group.tasks" :key="task.id" class="task-table-row" :class="{ 'is-completed': isTaskCompletedOverall(task) }">
+          <div v-for="task in group.tasks" :key="task.id" :data-task-id="task.id" class="task-table-row" :class="{ 'is-completed': isTaskCompletedOverall(task), 'is-highlighted': highlightedTaskId === task.id }">
             <label class="select-control table-select task-type-select table-field" data-label="任务">
               <select :value="task.name" @change="updateTask(task.id, { name: ($event.target as HTMLSelectElement).value })">
                 <option v-if="!examTypeOptions.includes(task.name)" :value="task.name">{{ task.name }}</option>

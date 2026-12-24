@@ -273,12 +273,14 @@ test('syncAnswers upserts with images, preserves unrelated types, enforces revis
 
   await get();
 
-  // Reject invalid syncAnswers payloads (426)
-  assert.equal((await post({
+  // Reject invalid syncAnswers payloads (400 with specific error)
+  const emptyEntries = await post({
     mutationId: crypto.randomUUID(), baseRevision: 1,
     syncAnswers: { examType: 'RL', entries: [] },
-  })).status, 426);
-  assert.equal((await post({
+  });
+  assert.equal(emptyEntries.status, 400);
+  assert.ok((await emptyEntries.json()).error);
+  const dupEntries = await post({
     mutationId: crypto.randomUUID(), baseRevision: 1,
     syncAnswers: {
       examType: 'RL',
@@ -287,7 +289,9 @@ test('syncAnswers upserts with images, preserves unrelated types, enforces revis
         { title: 'B', answer: 'B', platformRefs: [{ platform: '萤火虫', questionNumber: '#041001' }] },
       ],
     },
-  })).status, 426);
+  });
+  assert.equal(dupEntries.status, 400);
+  assert.ok((await dupEntries.json()).error);
 
   // Incremental upsert: updates existing RL (#041001) + adds new RL (#041011) with image & logicZh
   const batch1 = {
@@ -389,4 +393,174 @@ test('syncAnswers upserts with images, preserves unrelated types, enforces revis
   assert.equal(res3.progress.answerEntries.find((e) => e.id === 'we-keep')?.answer, 'WE body.');
   assert.equal((await getImage(rl1.imageVersion)).status, 404);
   assert.equal((await getImage(rl2.imageVersion)).status, 404);
+});
+
+test('FIB-R and FIB-RW extension sync contract: baseline array, 400 validation, 409 syncRevision, idempotency, and field preservation', async () => {
+  const env = {
+    APP_PASSWORD: password,
+    MIGRATION_SHA256: hash,
+    PROGRESS_DB: new TestD1(),
+    PROGRESS_KV: { get: async () => raw },
+  };
+  const get = () => onRequestGet({ request: request('GET'), env });
+  const post = (body) => onRequestPost({ request: request('POST', body), env });
+
+  // GET baseline always returns integer syncRevision and answerEntries array
+  const baselineRes = await get();
+  assert.equal(baselineRes.status, 200);
+  const baseline = await baselineRes.json();
+  assert.equal(baseline.syncRevision, 1);
+  assert.deepEqual(baseline.answerEntries, []);
+
+  // Validation errors return 400 with readable error message
+  const tooManyEntries = Array.from({ length: 31 }, (_, i) => ({
+    title: `Title ${i + 1}`,
+    answer: `Note ${i + 1}`,
+    platformRefs: [{ platform: '多墨', questionNumber: String(1000 + i) }],
+  }));
+  const invalidPayloads = [
+    { mutationId: 'not-a-uuid', baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: [tooManyEntries[0]] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 0, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: [tooManyEntries[0]] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: true, entries: [tooManyEntries[0]] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-R', replaceExamType: true, entries: [tooManyEntries[0]] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: [] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: tooManyEntries } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: [{ title: '   ', answer: 'note', platformRefs: [{ platform: '多墨', questionNumber: '4182' }] }] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: [{ title: 'T', answer: '  ', platformRefs: [{ platform: '多墨', questionNumber: '4182' }] }] } },
+    { mutationId: crypto.randomUUID(), baseRevision: 1, syncAnswers: { examType: 'FIB-RW', replaceExamType: false, entries: [{ title: 'T', answer: 'note', platformRefs: [{ platform: '未知平台', questionNumber: '4182' }] }] } },
+    {
+      mutationId: crypto.randomUUID(),
+      baseRevision: 1,
+      syncAnswers: {
+        examType: 'FIB-RW',
+        replaceExamType: false,
+        entries: [
+          { title: 'A', answer: 'note 1', platformRefs: [{ platform: '多墨', questionNumber: '4182' }] },
+          { title: 'B', answer: 'note 2', platformRefs: [{ platform: '多墨', questionNumber: '#4182' }] },
+        ],
+      },
+    },
+  ];
+  for (const payload of invalidPayloads) {
+    const res = await post(payload);
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.equal(typeof body.error, 'string');
+    assert.ok(body.error.length > 0);
+  }
+
+  // First import batch (FIB-RW) returns top-level syncRevision and answerEntries
+  const batch1Id = crypto.randomUUID();
+  const batch1 = {
+    mutationId: batch1Id,
+    baseRevision: 1,
+    syncAnswers: {
+      examType: 'FIB-RW',
+      replaceExamType: false,
+      entries: [
+        {
+          title: 'Urban Heat Islands',
+          platformRefs: [
+            { platform: '多墨', questionNumber: '4182' },
+            { platform: '萤火虫', questionNumber: '908' },
+          ],
+          question: 'Researchers largely [attribute] this warming trend to concrete.',
+          answer: '第1空：attribute A to B 固定搭配',
+          metaTags: ['固定搭配'],
+          phrases: [{ en: 'attribute A to B', zh: '把A归因于B' }],
+          notes: ['二刷重点'],
+        },
+      ],
+    },
+  };
+  const saved1Res = await post(batch1);
+  assert.equal(saved1Res.status, 200);
+  const saved1 = await saved1Res.json();
+  assert.equal(saved1.syncRevision, 2);
+  assert.equal(saved1.revision, 2);
+  assert.equal(saved1.answerEntries.length, 1);
+  const createdEntry = saved1.answerEntries[0];
+  assert.ok(createdEntry.id);
+  assert.ok(createdEntry.createdAt);
+  assert.equal(createdEntry.examType, 'FIB-RW');
+
+  // Idempotent retry returns 200 with top-level syncRevision and answerEntries
+  const retryRes = await post(batch1);
+  assert.equal(retryRes.status, 200);
+  const retried = await retryRes.json();
+  assert.equal(retried.syncRevision, 2);
+  assert.equal(retried.answerEntries.length, 1);
+
+  // Stale baseRevision returns 409 with syncRevision
+  const conflictRes = await post({
+    mutationId: crypto.randomUUID(),
+    baseRevision: 1,
+    syncAnswers: {
+      examType: 'FIB-RW',
+      replaceExamType: false,
+      entries: [{ title: 'Stale', answer: 'stale', platformRefs: [{ platform: '多墨', questionNumber: '9999' }] }],
+    },
+  });
+  assert.equal(conflictRes.status, 409);
+  const conflictBody = await conflictRes.json();
+  assert.equal(conflictBody.syncRevision, 2);
+  assert.equal(conflictBody.revision, 2);
+  assert.ok(conflictBody.error);
+
+  // Upsert on existing FIB-RW preserves id, createdAt, metaTags, phrases, notes, other platformRefs, and existing question when omitted
+  const upsertRes = await post({
+    mutationId: crypto.randomUUID(),
+    baseRevision: 2,
+    syncAnswers: {
+      examType: 'FIB-RW',
+      replaceExamType: false,
+      entries: [
+        {
+          title: 'Urban Heat Islands',
+          platformRefs: [{ platform: '多墨', questionNumber: '#4182' }],
+          answer: '第1空：attribute A to B 固定搭配\n---\n第2空：adopt vs adapt 词义辨析',
+        },
+      ],
+    },
+  });
+  assert.equal(upsertRes.status, 200);
+  const upserted = await upsertRes.json();
+  assert.equal(upserted.syncRevision, 3);
+  assert.equal(upserted.answerEntries.length, 1);
+  const merged = upserted.answerEntries[0];
+  assert.equal(merged.id, createdEntry.id);
+  assert.equal(merged.createdAt, createdEntry.createdAt);
+  assert.equal(merged.question, 'Researchers largely [attribute] this warming trend to concrete.');
+  assert.equal(merged.answer, '第1空：attribute A to B 固定搭配\n---\n第2空：adopt vs adapt 词义辨析');
+  assert.deepEqual(merged.metaTags, ['固定搭配']);
+  assert.deepEqual(merged.phrases, [{ en: 'attribute A to B', zh: '把A归因于B' }]);
+  assert.deepEqual(merged.notes, ['二刷重点']);
+  assert.deepEqual(merged.platformRefs, [
+    { platform: '萤火虫', questionNumber: '908' },
+    { platform: '多墨', questionNumber: '4182' },
+  ]);
+
+  // Separate FIB-R batch keeps FIB-RW untouched
+  const fibRRes = await post({
+    mutationId: crypto.randomUUID(),
+    baseRevision: 3,
+    syncAnswers: {
+      examType: 'FIB-R',
+      replaceExamType: false,
+      entries: [
+        {
+          title: 'Cognitive Load',
+          platformRefs: [{ platform: '猩际', questionNumber: '2741' }],
+          question: 'Frequent switching proves [detrimental] to memory.',
+          answer: 'detrimental to 固定搭配',
+        },
+      ],
+    },
+  });
+  assert.equal(fibRRes.status, 200);
+  const fibRBody = await fibRRes.json();
+  assert.equal(fibRBody.syncRevision, 4);
+  assert.equal(fibRBody.answerEntries.length, 2);
+  assert.ok(fibRBody.answerEntries.some((entry) => entry.examType === 'FIB-R' && entry.title === 'Cognitive Load'));
+  assert.ok(fibRBody.answerEntries.some((entry) => entry.examType === 'FIB-RW' && entry.id === createdEntry.id));
 });

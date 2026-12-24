@@ -9,6 +9,7 @@ const PART_NAMES = new Set([
 ]);
 const UUID_PATTERN = /^[0-9a-f-]{36}$/i;
 const ANSWER_PLATFORMS = new Set(['多墨', '萤火虫', '猩际', '影子三千']);
+const FIB_APPEND_ONLY_TYPES = new Set(['FIB-R', 'FIB-RW']);
 const MAX_DI_IMAGE_BASE64_LENGTH = 1024 * 1024;
 const MAX_SYNC_ANSWERS_BATCH = 30;
 
@@ -175,20 +176,49 @@ function upsertDiAnswer(progress, input, timestamp) {
   return { answerEntries: [{ ...fields, createdAt: timestamp, sortOrder: firstOrder - 1 }, ...entries] };
 }
 
-function isSyncAnswersPayload(payload) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+function validateSyncAnswersPayload(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return 'syncAnswers 参数格式不正确';
   const examType = typeof payload.examType === 'string' ? payload.examType.trim() : '';
   const replaceExamType = payload.replaceExamType ?? false;
-  if (!examType || examType.length > 24 || typeof replaceExamType !== 'boolean') return false;
-  if (!Array.isArray(payload.entries) || payload.entries.length > MAX_SYNC_ANSWERS_BATCH) return false;
-  if (!replaceExamType && payload.entries.length === 0) return false;
+  if (!examType || examType.length > 24) return 'syncAnswers.examType 不能为空且长度不超过 24 个字符';
+  if (typeof replaceExamType !== 'boolean') return 'syncAnswers.replaceExamType 必须为布尔值';
+  if (FIB_APPEND_ONLY_TYPES.has(examType) && replaceExamType) {
+    return `${examType} 不允许整类覆盖，replaceExamType 必须为 false`;
+  }
+  if (!Array.isArray(payload.entries)) return 'syncAnswers.entries 必须为数组';
+  if (payload.entries.length > MAX_SYNC_ANSWERS_BATCH) {
+    return `syncAnswers.entries 单次最多提交 ${MAX_SYNC_ANSWERS_BATCH} 条`;
+  }
+  if (!replaceExamType && payload.entries.length === 0) return 'syncAnswers.entries 不能为空';
   const seenRefs = new Set();
   const seenIds = new Set();
-  for (const item of payload.entries) {
-    if (!hasAnswerFields(item)) return false;
-    if (item.id !== undefined && (typeof item.id !== 'string' || !UUID_PATTERN.test(item.id))) return false;
+  for (let index = 0; index < payload.entries.length; index++) {
+    const item = payload.entries[index];
+    const rowLabel = `第 ${index + 1} 条`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return `${rowLabel}数据格式不正确`;
+    if (typeof item.title !== 'string' || !item.title.trim()) return `${rowLabel}缺少有效的 title`;
+    if (typeof item.answer !== 'string' || !item.answer.trim()) return `${rowLabel}缺少有效的 answer`;
+    if (!Array.isArray(item.platformRefs) || item.platformRefs.length === 0) {
+      return `${rowLabel}缺少有效的 platformRefs`;
+    }
+    const itemPlatforms = new Set();
+    for (const ref of item.platformRefs) {
+      if (!ref || typeof ref !== 'object' || !ANSWER_PLATFORMS.has(ref.platform)) {
+        return `${rowLabel}包含不支持的平台`;
+      }
+      if (itemPlatforms.has(ref.platform)) return `${rowLabel}包含重复的平台：${ref.platform}`;
+      itemPlatforms.add(ref.platform);
+      const normalizedNumber = typeof ref.questionNumber === 'string' ? rtsQuestionNumber(ref.questionNumber) : '';
+      if (!normalizedNumber) return `${rowLabel}缺少有效的题号`;
+      const key = `${ref.platform}:${normalizedNumber}`;
+      if (seenRefs.has(key)) return `批次内存在重复的平台题号：${ref.platform} #${normalizedNumber}`;
+      seenRefs.add(key);
+    }
+    if (item.id !== undefined && (typeof item.id !== 'string' || !UUID_PATTERN.test(item.id))) {
+      return `${rowLabel}的 id 不是有效的 UUID`;
+    }
     if (item.id) {
-      if (seenIds.has(item.id)) return false;
+      if (seenIds.has(item.id)) return `批次内存在重复的 id：${item.id}`;
       seenIds.add(item.id);
     }
     if ((item.question !== undefined && typeof item.question !== 'string')
@@ -200,16 +230,30 @@ function isSyncAnswersPayload(payload) {
       || (item.speakerTarget !== undefined && typeof item.speakerTarget !== 'string')
       || !isValidOptionalStringList(item.notes)
       || (item.sortOrder !== undefined && !Number.isSafeInteger(item.sortOrder))
-      || !isValidOptionalImage(item.image)) return false;
-    for (const ref of item.platformRefs) {
-      const normalizedNumber = rtsQuestionNumber(ref.questionNumber);
-      if (!normalizedNumber) return false;
-      const key = `${ref.platform}:${normalizedNumber}`;
-      if (seenRefs.has(key)) return false;
-      seenRefs.add(key);
+      || !isValidOptionalImage(item.image)) {
+      return `${rowLabel}包含格式无效的可选字段`;
     }
   }
-  return true;
+  return null;
+}
+
+function mergePlatformRefs(existing, incoming) {
+  const existingRefs = Array.isArray(existing?.platformRefs)
+    ? existing.platformRefs
+    : existing?.questionNumber
+      ? [{ platform: existing.platform || '多墨', questionNumber: existing.questionNumber }]
+      : [];
+  const normalizedIncoming = incoming.map((ref) => ({
+    platform: ref.platform,
+    questionNumber: rtsQuestionNumber(ref.questionNumber),
+  }));
+  if (!existingRefs.length) return normalizedIncoming;
+  const incomingPlatforms = new Set(normalizedIncoming.map((ref) => ref.platform));
+  const kept = existingRefs
+    .filter((ref) => ref && ANSWER_PLATFORMS.has(ref.platform) && !incomingPlatforms.has(ref.platform))
+    .map((ref) => ({ platform: ref.platform, questionNumber: rtsQuestionNumber(ref.questionNumber) }))
+    .filter((ref) => ref.questionNumber);
+  return [...kept, ...normalizedIncoming];
 }
 
 function applySyncAnswers(progress, payload, timestamp) {
@@ -262,12 +306,18 @@ function applySyncAnswers(progress, payload, timestamp) {
       : existing && Number.isFinite(existing.sortOrder)
         ? Math.floor(existing.sortOrder)
         : replaceExamType ? index : nextOrder++;
+    const preserved = existing ? { ...existing } : {};
+    delete preserved.imageVersion;
     const nextEntry = {
+      ...preserved,
       id,
       examType,
       title: item.title.trim(),
       answer: item.answer.trim(),
-      platformRefs: item.platformRefs.map((ref) => ({ platform: ref.platform, questionNumber: rtsQuestionNumber(ref.questionNumber) })),
+      platformRefs: existing ? mergePlatformRefs(existing, item.platformRefs) : item.platformRefs.map((ref) => ({
+        platform: ref.platform,
+        questionNumber: rtsQuestionNumber(ref.questionNumber),
+      })),
       ...sanitizeOptionalAnswerFields(item),
       createdAt: existing?.createdAt || timestamp,
       updatedAt: timestamp,
@@ -350,9 +400,12 @@ async function readProgress(db, ids = []) {
 }
 
 function progressWithImages({ progress, images }) {
-  if (!Array.isArray(progress.answerEntries) || !images.size) return progress;
-  return { ...progress, answerEntries: progress.answerEntries.map((entry) => entry && images.has(entry.id)
-    ? { ...entry, imageVersion: images.get(entry.id) } : entry) };
+  const entries = Array.isArray(progress.answerEntries) ? progress.answerEntries : [];
+  const answerEntries = images.size
+    ? entries.map((entry) => entry && images.has(entry.id)
+      ? { ...entry, imageVersion: images.get(entry.id) } : entry)
+    : entries;
+  return { ...progress, answerEntries };
 }
 
 async function readDiImage(db, version) {
@@ -415,11 +468,22 @@ export async function onRequestPost({ request, env }) {
     return json({ ok: false, error: 'Invalid JSON' }, 400);
   }
   const { mutationId, baseRevision, changes, timerEntry, rtsAnswers, diAnswer, syncAnswers, manualSteps, focusStep, stepIds, relatedChanges } = mutation || {};
+  const operationCount = [changes, timerEntry, rtsAnswers, diAnswer, syncAnswers, manualSteps].filter((operation) => operation !== undefined).length;
+  if (syncAnswers !== undefined && operationCount === 1 && stepIds === undefined && relatedChanges === undefined && focusStep === undefined) {
+    if (typeof mutationId !== 'string' || !UUID_PATTERN.test(mutationId)) {
+      return json({ ok: false, error: 'mutationId 必须是有效的 UUID' }, 400);
+    }
+    if (!Number.isSafeInteger(baseRevision) || baseRevision < 1) {
+      return json({ ok: false, error: 'baseRevision 必须是大于等于 1 的整数' }, 400);
+    }
+    const syncAnswersError = validateSyncAnswersPayload(syncAnswers);
+    if (syncAnswersError) return json({ ok: false, error: syncAnswersError }, 400);
+  }
   const validChanges = changes && typeof changes === 'object' && !Array.isArray(changes)
     && Object.keys(changes).length && Object.keys(changes).every((name) => PART_NAMES.has(name));
   if (typeof mutationId !== 'string' || !UUID_PATTERN.test(mutationId)
     || !Number.isSafeInteger(baseRevision) || baseRevision < 1
-    || [changes, timerEntry, rtsAnswers, diAnswer, syncAnswers, manualSteps].filter((operation) => operation !== undefined).length !== 1
+    || operationCount !== 1
     || (manualSteps !== undefined && !validManualSteps(manualSteps))
     || (stepIds !== undefined && (!manualSteps || !Array.isArray(stepIds) || stepIds.length !== manualSteps.length
       || stepIds[0] !== mutationId || new Set(stepIds).size !== stepIds.length
@@ -432,7 +496,7 @@ export async function onRequestPost({ request, env }) {
     || (timerEntry !== undefined && !isTimerEntry(timerEntry, mutationId))
     || (rtsAnswers !== undefined && (!Array.isArray(rtsAnswers) || !rtsAnswers.length || !rtsAnswers.every(isRtsAnswer)))
     || (diAnswer !== undefined && !isDiAnswerEdit(diAnswer))
-    || (syncAnswers !== undefined && !isSyncAnswersPayload(syncAnswers))) {
+    || (syncAnswers !== undefined && validateSyncAnswersPayload(syncAnswers) !== null)) {
     return json({ ok: false, error: '此页面版本不支持安全保存，请刷新页面' }, 426);
   }
   try {
@@ -440,8 +504,26 @@ export async function onRequestPost({ request, env }) {
     const ids = stepIds || [mutationId];
     const current = await readProgress(env.PROGRESS_DB, ids);
     if (!current) return json({ ok: false, error: '进度尚未迁移' }, 503);
-    if (current.confirmed.length === ids.length) return json({ ok: true, confirmedIds: ids, revision: current.revision, progress: progressWithImages(current), updatedAt: current.progress.updatedAt });
-    if (current.confirmed.length || baseRevision !== current.revision) return json({ ok: false, error: '云端进度已更新，请重新拉取', revision: current.revision }, 409);
+    if (current.confirmed.length === ids.length) {
+      const hydrated = progressWithImages(current);
+      return json({
+        ok: true,
+        confirmedIds: ids,
+        revision: current.revision,
+        syncRevision: current.revision,
+        answerEntries: hydrated.answerEntries,
+        progress: hydrated,
+        updatedAt: current.progress.updatedAt,
+      });
+    }
+    if (current.confirmed.length || baseRevision !== current.revision) {
+      return json({
+        ok: false,
+        error: '云端进度已更新，请重新拉取',
+        revision: current.revision,
+        syncRevision: current.revision,
+      }, 409);
+    }
 
     const updatedAt = new Date().toISOString();
     let confirmedChanges = changes;
@@ -513,10 +595,26 @@ export async function onRequestPost({ request, env }) {
     const result = await env.PROGRESS_DB.batch(statements);
     if (result[0].meta.changes !== 1) {
       const latest = await readProgress(env.PROGRESS_DB, ids);
-      if (latest.confirmed.length !== ids.length) return json({ ok: false, error: '云端进度已更新，请重新拉取' }, 409);
+      if (latest.confirmed.length !== ids.length) {
+        return json({
+          ok: false,
+          error: '云端进度已更新，请重新拉取',
+          revision: latest.revision,
+          syncRevision: latest.revision,
+        }, 409);
+      }
     }
     const saved = await readProgress(env.PROGRESS_DB);
-    return json({ ok: true, confirmedIds: ids, revision: saved.revision, progress: progressWithImages(saved), updatedAt: saved.progress.updatedAt });
+    const hydrated = progressWithImages(saved);
+    return json({
+      ok: true,
+      confirmedIds: ids,
+      revision: saved.revision,
+      syncRevision: saved.revision,
+      answerEntries: hydrated.answerEntries,
+      progress: hydrated,
+      updatedAt: saved.progress.updatedAt,
+    });
   } catch {
     return json({ ok: false, error: '保存云端进度失败' }, 503);
   }
