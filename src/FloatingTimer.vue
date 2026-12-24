@@ -19,6 +19,8 @@ const props = defineProps<{
   progressPercent?: number;
   subtitle?: string;
   roundCount?: number;
+  savedResult?: boolean;
+  canRestart?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -27,6 +29,7 @@ const emit = defineEmits<{
   save: [];
   cancel: [];
   continueNext: [];
+  restartLast: [];
   openMain: [];
   finishBreak: [];
 }>();
@@ -46,7 +49,7 @@ const displayName = computed(() => {
 
 const statusLabel = computed(() => {
   if (props.saving) return '保存中';
-  if (!props.active) return '已结束';
+  if (!props.active) return isPomodoro.value && props.savedResult ? '✓ 已保存' : '已结束';
   if (props.pending) return '待保存';
   if (isPomodoro.value) {
     if (isBreak.value) {
@@ -60,7 +63,8 @@ const statusLabel = computed(() => {
 });
 
 const statusClass = computed(() => {
-  if (!props.active || props.saving || props.pending) return {};
+  if (props.saving || props.pending) return {};
+  if (!props.active) return isPomodoro.value && props.savedResult ? { 'saved-done': true } : {};
   if (isPomodoro.value) {
     if (isBreak.value) {
       if (props.complete) return { 'break-done': true };
@@ -74,7 +78,7 @@ const statusClass = computed(() => {
 
 const shellClass = computed(() => {
   if (!isPomodoro.value) return {};
-  if (!props.active) return { 'is-pomodoro': true };
+  if (!props.active) return props.savedResult ? { 'is-pomodoro': true, 'is-saved': true } : { 'is-pomodoro': true, 'is-ended': true };
   if (isBreak.value && props.complete) return { 'is-pomodoro': true, 'is-break-done': true };
   if (isBreak.value) return { 'is-pomodoro': true, 'is-break': true };
   if (props.paused) return { 'is-pomodoro': true, 'is-paused': true };
@@ -101,6 +105,16 @@ function save() {
 function continueNext() {
   confirmingCancel.value = false;
   emit('continueNext');
+}
+
+function restartLast() {
+  confirmingCancel.value = false;
+  emit('restartLast');
+}
+
+function closePopup() {
+  confirmingCancel.value = false;
+  pipWindow?.close();
 }
 
 function openMain() {
@@ -213,15 +227,15 @@ defineExpose({ open, supported, isOpen, opening, openError });
     </div>
     <main class="floating-timer" :class="shellClass">
       <header>
-        <i :style="{ background: isBreak && !complete ? '#10b981' : accent }" />
+        <i :style="{ background: (isBreak && !complete) || (!active && isPomodoro && savedResult) ? '#10b981' : accent }" />
         <h1 :title="displayName">{{ displayName }}</h1>
         <span class="floating-state" :class="statusClass">
           {{ statusLabel }}
         </span>
       </header>
       <div class="floating-clock-block">
-        <div class="floating-time" :aria-label="isPomodoro ? '剩余时间' : '本次用时'">{{ seconds }}</div>
-        <div v-if="isPomodoro && subtitle" class="floating-subtitle" :title="subtitle">{{ subtitle }}</div>
+        <div class="floating-time" :class="{ 'is-saved': !active && isPomodoro && savedResult }" :aria-label="isPomodoro ? (active ? '剩余时间' : '本次保存用时') : '本次用时'">{{ seconds }}</div>
+        <div v-if="isPomodoro && subtitle" class="floating-subtitle" :class="{ 'is-saved': !active && savedResult }" :title="subtitle">{{ subtitle }}</div>
       </div>
       <div v-if="active && !isPomodoroFinishedPhase" class="floating-actions">
         <button type="button" :disabled="saving || pending" @click="toggle">
@@ -259,6 +273,18 @@ defineExpose({ open, supported, isOpen, opening, openError });
           :disabled="saving"
           @click="finishBreak"
         >{{ complete ? '关闭' : '结束' }}</button>
+      </div>
+      <div v-else-if="!active && isPomodoro" class="floating-actions" :class="canRestart ? 'is-pomo-saved' : 'is-pomo-ended'">
+        <button
+          v-if="canRestart"
+          type="button"
+          class="floating-save is-rose"
+          @click="restartLast"
+        >
+          <RotateCw :size="12" />再来一轮
+        </button>
+        <button type="button" class="floating-fill" @click="openMain">回主窗</button>
+        <button type="button" class="floating-secondary" @click="closePopup">关闭</button>
       </div>
       <p v-if="message" class="floating-message" :title="message" role="status">{{ message }}</p>
     </main>

@@ -141,6 +141,8 @@ export interface ReviewPlan {
   completed: number;
   subItemIds?: string[];
   completedSubItemIds?: string[];
+  customContent?: string;
+  examType?: string;
 }
 export interface RecallReviewTarget { requestId: string; date: string; planId: string; taskId: string; subItemId: string; }
 export interface ReviewPlans { [date: string]: ReviewPlan[]; }

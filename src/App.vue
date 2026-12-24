@@ -11,7 +11,7 @@ import NotesPage from './NotesPage.vue';
 import AnswersPage from './AnswersPage.vue';
 import {
   DEFAULT_POMODORO_MINUTES, entriesToTimeLogs, estimateRemainingFocusMinutes, estimateTaskFocusMinutes,
-  examTypeFromName, formatEstimateMinutes, frequencyTypes,
+  examTypeFromName, examTypeOptions, formatEstimateMinutes, frequencyTypes,
   inferStartAt, isFamiliarity, MAX_POMODORO_MINUTES, MIN_POMODORO_MINUTES, normalizeData, normalizeStudyTimeEntries,
   normalizeSubItem, normalizeTask, parseDailyAmount, POMODORO_PRESET_MINUTES,
   pomodoroBreakSecondsForDuration, pomodoroExamTypeKey, pomodoroMinutesForExamType,
@@ -29,6 +29,8 @@ const LEGACY_KEY = 'pte-study-planner-data';
 const TIMER_KEY = 'pte-study-planner-running-timer';
 const POMODORO_KEY = 'pte-study-planner-running-pomodoro';
 const POMODORO_AUTO_PIP_KEY = 'pte-study-planner-pomodoro-auto-pip';
+const POMODORO_REVIEW_MINUTES_KEY = 'pte-study-planner-review-pomodoro-minutes';
+const FREE_REVIEW_POMODORO_NAME = '自由复习（生词/错题）';
 const APP_PASSWORD_KEY = 'pte_app_password';
 const UNSAVED_DRAFT_KEY = 'pte-unsaved-progress-draft';
 const UNSAVED_DRAFT_REVISION_KEY = 'pte-unsaved-progress-base-revision';
@@ -78,7 +80,9 @@ interface RunningTimer {
 
 interface RunningPomodoro {
   entryId?: string;
+  timeType?: 'main' | 'review';
   taskId: string;
+  reviewPlanId?: string;
   name: string;
   date: string;
   stage: PomodoroStage;
@@ -90,6 +94,14 @@ interface RunningPomodoro {
   startedAt: number;
   accumulatedSeconds: number;
   paused: boolean;
+}
+
+interface LastPomodoroTarget {
+  timeType: 'main' | 'review';
+  taskId: string;
+  reviewPlanId?: string;
+  name: string;
+  durationSeconds: number;
 }
 
 type ReviewPlanRow = ReviewPlan & { dueDate: string; overdue: boolean };
@@ -209,7 +221,7 @@ function loadRunningPomodoro(): RunningPomodoro | null {
     if (!raw) return null;
     const source = JSON.parse(raw) as Partial<RunningPomodoro> & { durationMinutes?: number; mode?: string; plannedSeconds?: number };
     if (!stored && source.mode !== 'pomodoro') return null;
-    if (!source.taskId) return null;
+    if (!source.taskId && source.timeType !== 'review') return null;
     const requestedSeconds = Number(source.durationSeconds || source.plannedSeconds || Number(source.durationMinutes || DEFAULT_POMODORO_MINUTES) * 60);
     const durationSeconds = isValidPomodoroDurationSeconds(requestedSeconds)
       ? requestedSeconds
@@ -223,7 +235,9 @@ function loadRunningPomodoro(): RunningPomodoro | null {
     const roundCount = Number.isInteger(source.roundCount) && (source.roundCount as number) >= 1 ? (source.roundCount as number) : 1;
     const pomodoro: RunningPomodoro = {
       entryId: source.entryId,
-      taskId: source.taskId,
+      timeType: source.timeType === 'review' ? 'review' : 'main',
+      taskId: source.taskId || '',
+      ...(source.reviewPlanId ? { reviewPlanId: source.reviewPlanId } : {}),
       name: source.name || '番茄钟',
       date: source.date || todayIso(),
       stage,
@@ -268,6 +282,9 @@ const reviewCalendarTaskId = ref('');
 const reviewCalendarMonth = ref('');
 const reviewCalendarSelectedDates = ref<string[]>([]);
 const reviewCalendarCloseButton = ref<HTMLButtonElement | null>(null);
+const reviewAddMode = ref<'custom' | 'count'>('custom');
+const reviewCustomExamType = ref('');
+const reviewCustomContent = ref('');
 const reviewAddTaskId = ref('');
 const reviewAddDate = ref<'today' | 'tomorrow'>('today');
 const reviewAddTargetInput = ref(5);
@@ -368,6 +385,10 @@ const lastTimerName = ref('');
 const lastTimerSeconds = ref(0);
 const lastPomodoroName = ref('');
 const lastPomodoroSeconds = ref(0);
+const lastPomodoroSaved = ref(false);
+const lastPomodoroSubtitle = ref('');
+const lastPomodoroTarget = ref<LastPomodoroTarget | null>(null);
+const reviewPomodoroSwitcherOpen = ref(false);
 const showPomodoroModal = ref(false);
 const pomodoroSaveMessage = ref('');
 const pomodoroCustomMinutesInput = ref(String(runningPomodoro.value ? Math.round(runningPomodoro.value.durationSeconds / 60) : DEFAULT_POMODORO_MINUTES));
@@ -379,9 +400,24 @@ const pomodoroAutoPip = ref((() => {
     return true;
   }
 })());
+const reviewPomodoroMinutes = ref((() => {
+  try {
+    const stored = Number(localStorage.getItem(POMODORO_REVIEW_MINUTES_KEY));
+    return Number.isInteger(stored) && stored >= MIN_POMODORO_MINUTES && stored <= MAX_POMODORO_MINUTES ? stored : 15;
+  } catch {
+    return 15;
+  }
+})());
 watch(pomodoroAutoPip, (enabled) => {
   try {
     localStorage.setItem(POMODORO_AUTO_PIP_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota issues for local-only UI preference.
+  }
+});
+watch(reviewPomodoroMinutes, (minutes) => {
+  try {
+    localStorage.setItem(POMODORO_REVIEW_MINUTES_KEY, String(minutes));
   } catch {
     // Ignore storage quota issues for local-only UI preference.
   }
@@ -440,8 +476,9 @@ const detachedMockTimer = computed(() => {
 });
 const detachedPomodoro = computed(() => {
   const pomodoro = runningPomodoro.value;
-  return pomodoro?.firstStartedAt
-    && !scheduledVisibleTodayCards.value.some((task) => task.id === pomodoro.taskId)
+  if (!pomodoro?.firstStartedAt) return null;
+  if (pomodoro.timeType === 'review') return null;
+  return !scheduledVisibleTodayCards.value.some((task) => task.id === pomodoro.taskId)
     ? pomodoro
     : null;
 });
@@ -464,8 +501,37 @@ const runningTimerSeconds = computed(() => currentTimerSeconds());
 const pomodoroElapsedSeconds = computed(() => currentPomodoroSeconds());
 const pomodoroRemainingSeconds = computed(() => Math.max(0, pomodoroPlannedSeconds() - pomodoroElapsedSeconds.value));
 const pomodoroTask = computed(() => data.value.tasks.find((task) => task.id === runningPomodoro.value?.taskId));
-const pomodoroSelectedExamType = computed(() => pomodoroTask.value ? pomodoroExamTypeKey(pomodoroTask.value.name) : '');
-const pomodoroSelectedDefaultMinutes = computed(() => pomodoroDefaultMinutesForTask(pomodoroTask.value));
+const isReviewPomodoro = computed(() => runningPomodoro.value?.timeType === 'review');
+const pomodoroReviewPlan = computed(() => {
+  if (!isReviewPomodoro.value || !runningPomodoro.value?.reviewPlanId) return undefined;
+  return todayReviewPlans.value.find((plan) => plan.id === runningPomodoro.value?.reviewPlanId)
+    || reviewPlanForId(runningPomodoro.value.reviewPlanId);
+});
+const pomodoroReviewPlans = computed(() => {
+  const list = [...todayReviewPlans.value].sort((a, b) => Number(a.completed >= a.target) - Number(b.completed >= b.target));
+  const currentId = runningPomodoro.value?.reviewPlanId;
+  if (isReviewPomodoro.value && currentId && !list.some((plan) => plan.id === currentId)) {
+    const found = reviewPlanForId(currentId);
+    if (found) list.unshift({ ...found, dueDate: currentDate.value, overdue: false });
+  }
+  return list;
+});
+const pomodoroSelectedExamType = computed(() => {
+  if (pomodoroTask.value) return pomodoroExamTypeKey(pomodoroTask.value.name);
+  if (runningPomodoro.value?.name) return pomodoroExamTypeKey(runningPomodoro.value.name);
+  return '';
+});
+const pomodoroSelectedDefaultMinutes = computed(() => {
+  if (pomodoroTask.value) return pomodoroDefaultMinutesForTask(pomodoroTask.value);
+  if (runningPomodoro.value?.name) return pomodoroMinutesForExamType(data.value.settings, runningPomodoro.value.name);
+  return DEFAULT_POMODORO_MINUTES;
+});
+const pomodoroModalHeading = computed(() => {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro) return '';
+  if (pomodoro.timeType === 'review') return `复习 · ${pomodoro.name}`;
+  return pomodoroTask.value ? `${pomodoroTask.value.platform} · ${pomodoro.name}` : pomodoro.name;
+});
 const pomodoroCurrentMinutes = computed(() => {
   const seconds = runningPomodoro.value?.durationSeconds ?? DEFAULT_POMODORO_MINUTES * 60;
   return seconds === 5 ? 0 : Math.round(seconds / 60);
@@ -481,7 +547,7 @@ const pomodoroFloatingProgressPercent = computed(() => {
 });
 const pomodoroFloatingSubtitle = computed(() => {
   const pomodoro = runningPomodoro.value;
-  if (!pomodoro) return '';
+  if (!pomodoro) return lastPomodoroSubtitle.value;
   const focusLabel = pomodoroDurationLabel(pomodoro.durationSeconds);
   const breakLabel = pomodoroBreakDurationLabel(pomodoro.durationSeconds);
   if (pomodoro.stage === 'break') {
@@ -696,11 +762,6 @@ const pomodoroChipTasks = computed(() => {
   }
   return list;
 });
-const pomodoroExamTypeCounts = computed(() => pomodoroChipTasks.value.reduce<Record<string, number>>((acc, task) => {
-  const key = pomodoroExamTypeKey(task.name);
-  acc[key] = (acc[key] || 0) + 1;
-  return acc;
-}, {}));
 const activeTodayLogTotal = computed(() => scheduledTodayTaskRows.value.reduce((sum, task) => sum + Math.max(0, task.todayCompleted), 0));
 const todayTarget = computed(() => scheduledTodayTaskRows.value.reduce((sum, task) => sum + task.dailyTarget, 0));
 const todayPercent = computed(() => pct(activeTodayLogTotal.value, todayTarget.value));
@@ -732,7 +793,13 @@ const todayEstimateSummary = computed(() => {
   const totalMinutes = rows.reduce((sum, row) => sum + row.estimate.minutes, 0);
   const totalBreakMinutes = rows.reduce((sum, row) => sum + row.estimate.breakMinutes, 0);
   const totalRemainingMinutes = rows.reduce((sum, row) => sum + row.remainingMinutes, 0);
-  const totalActualSeconds = rows.reduce((sum, row) => sum + row.actualSeconds, 0);
+  const totalMainActualSeconds = rows.reduce((sum, row) => sum + row.actualSeconds, 0);
+  const totalReviewActualSeconds = todayTimeLogs.value
+    .filter((log) => log.timeType === 'review')
+    .reduce((sum, log) => sum + log.durationSeconds, 0);
+  const totalActualSeconds = totalMainActualSeconds + totalReviewActualSeconds;
+  const totalMainActualMinutes = Math.round(totalMainActualSeconds / 60);
+  const totalReviewActualMinutes = Math.round(totalReviewActualSeconds / 60);
   const totalActualMinutes = Math.round(totalActualSeconds / 60);
   let nonSpeakingMinutes = 0;
   let nonSpeakingRemainingMinutes = 0;
@@ -752,8 +819,8 @@ const todayEstimateSummary = computed(() => {
     }
   }
   const completedPortionMinutes = Math.max(0, totalMinutes - totalRemainingMinutes);
-  const paceDiffMinutes = totalActualMinutes > 0 && completedPortionMinutes > 0
-    ? totalActualMinutes - completedPortionMinutes
+  const paceDiffMinutes = totalMainActualMinutes > 0 && completedPortionMinutes > 0
+    ? totalMainActualMinutes - completedPortionMinutes
     : null;
   const donePercent = totalMinutes > 0 ? pct(completedPortionMinutes, totalMinutes) : 0;
   return {
@@ -763,6 +830,8 @@ const todayEstimateSummary = computed(() => {
     totalRemainingMinutes,
     totalActualSeconds,
     totalActualMinutes,
+    totalMainActualMinutes,
+    totalReviewActualMinutes,
     nonSpeakingMinutes,
     nonSpeakingRemainingMinutes,
     nonSpeakingCount,
@@ -2014,7 +2083,40 @@ function pomodoroDefaultMinutesForTask(task?: Pick<Task, 'name'>) {
 }
 
 function isPomodoroActiveForTask(taskId: string) {
-  return Boolean(runningPomodoro.value?.firstStartedAt && runningPomodoro.value.taskId === taskId);
+  return Boolean(runningPomodoro.value?.firstStartedAt && runningPomodoro.value.timeType !== 'review' && runningPomodoro.value.taskId === taskId);
+}
+
+function isReviewPomodoroActive() {
+  return Boolean(runningPomodoro.value?.firstStartedAt && runningPomodoro.value.timeType === 'review');
+}
+
+function isReviewPomodoroRunning() {
+  return Boolean(isReviewPomodoroActive() && !runningPomodoro.value?.paused && runningPomodoro.value?.stage === 'focus' && !isPomodoroComplete());
+}
+
+function isReviewPomodoroBreak() {
+  return Boolean(isReviewPomodoroActive() && runningPomodoro.value?.stage === 'break');
+}
+
+function isReviewPomodoroPaused() {
+  return Boolean(isReviewPomodoroActive() && runningPomodoro.value?.paused && !isPomodoroComplete());
+}
+
+function reviewPomodoroBadgeLabel() {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro?.firstStartedAt || pomodoro.timeType !== 'review') return '';
+  const remaining = formatPomodoroClock(pomodoroRemainingSeconds.value);
+  if (pomodoro.stage === 'break') {
+    if (isPomodoroComplete()) return '休完';
+    return `休 ${remaining}`;
+  }
+  if (isPomodoroComplete()) return '完成';
+  return remaining;
+}
+
+function reviewPomodoroTooltip() {
+  if (isReviewPomodoroActive()) return `复习番茄钟进行中（${runningPomodoro.value?.name || ''}），点击查看`;
+  return '开启复习番茄钟（支持待复习项或自由复盘生词）';
 }
 
 function isPomodoroRunningForTask(taskId: string) {
@@ -2245,9 +2347,11 @@ function initIdlePomodoroForTask(task: Task) {
   const durationMinutes = pomodoroDefaultMinutesForTask(task);
   nowMs.value = timestamp;
   pomodoroSaveMessage.value = '';
+  reviewPomodoroSwitcherOpen.value = false;
   pomodoroCustomMinutesInput.value = String(durationMinutes);
   runningPomodoro.value = {
     entryId: crypto.randomUUID(),
+    timeType: 'main',
     taskId: task.id,
     name: taskDisplayName(task),
     date: todayIso(),
@@ -2263,18 +2367,103 @@ function initIdlePomodoroForTask(task: Task) {
   persistRunningPomodoro();
 }
 
+function initIdlePomodoroForReviewPlan(plan: ReviewPlan) {
+  const timestamp = Date.now();
+  const displayName = reviewPlanTaskName(plan);
+  const durationMinutes = reviewPomodoroMinutes.value;
+  nowMs.value = timestamp;
+  pomodoroSaveMessage.value = '';
+  reviewPomodoroSwitcherOpen.value = false;
+  pomodoroCustomMinutesInput.value = String(durationMinutes);
+  runningPomodoro.value = {
+    entryId: crypto.randomUUID(),
+    timeType: 'review',
+    taskId: plan.taskId,
+    reviewPlanId: plan.id,
+    name: displayName,
+    date: todayIso(),
+    stage: 'focus',
+    durationSeconds: durationMinutes * 60,
+    roundCount: 1,
+    focusSaved: false,
+    startedAt: timestamp,
+    accumulatedSeconds: 0,
+    paused: true,
+  };
+  clearPomodoroProgressDraft();
+  persistRunningPomodoro();
+}
+
+function initIdleFreeReviewPomodoro() {
+  const timestamp = Date.now();
+  const durationMinutes = reviewPomodoroMinutes.value;
+  nowMs.value = timestamp;
+  pomodoroSaveMessage.value = '';
+  reviewPomodoroSwitcherOpen.value = false;
+  pomodoroCustomMinutesInput.value = String(durationMinutes);
+  runningPomodoro.value = {
+    entryId: crypto.randomUUID(),
+    timeType: 'review',
+    taskId: '',
+    name: FREE_REVIEW_POMODORO_NAME,
+    date: todayIso(),
+    stage: 'focus',
+    durationSeconds: durationMinutes * 60,
+    roundCount: 1,
+    focusSaved: false,
+    startedAt: timestamp,
+    accumulatedSeconds: 0,
+    paused: true,
+  };
+  clearPomodoroProgressDraft();
+  persistRunningPomodoro();
+}
+
+function openReviewPomodoro() {
+  stopPomodoroTitleFlash();
+  pomodoroSaveMessage.value = '';
+  reviewPomodoroSwitcherOpen.value = false;
+  const current = runningPomodoro.value;
+  if (current?.firstStartedAt) {
+    nowMs.value = Date.now();
+    pomodoroCustomMinutesInput.value = String(current.durationSeconds === 5 ? DEFAULT_POMODORO_MINUTES : Math.round(current.durationSeconds / 60));
+    showPomodoroModal.value = true;
+    if (current.timeType !== 'review') {
+      alert(`请先保存或取消当前「${current.name}」番茄钟，再开启复习番茄钟。`);
+    }
+    return;
+  }
+  const targetPlan = pomodoroReviewPlans.value[0];
+  if (targetPlan) initIdlePomodoroForReviewPlan(targetPlan);
+  else initIdleFreeReviewPomodoro();
+  showPomodoroModal.value = true;
+}
+
+function changeReviewPomodoroPlan(planId: string) {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro || pomodoro.firstStartedAt) return;
+  if (planId === '__free__') {
+    initIdleFreeReviewPomodoro();
+    return;
+  }
+  const plan = pomodoroReviewPlans.value.find((item) => item.id === planId);
+  if (!plan) return;
+  initIdlePomodoroForReviewPlan(plan);
+}
+
 function openPomodoro(targetTask?: Task) {
   stopPomodoroTitleFlash();
   pomodoroSaveMessage.value = '';
+  reviewPomodoroSwitcherOpen.value = false;
   const current = runningPomodoro.value;
   if (targetTask) {
-    if (current?.firstStartedAt && current.taskId !== targetTask.id) {
+    if (current?.firstStartedAt && (current.timeType === 'review' || current.taskId !== targetTask.id)) {
       nowMs.value = Date.now();
       showPomodoroModal.value = true;
       alert(`请先保存或取消当前「${current.name}」番茄钟，再切换其他题型。`);
       return;
     }
-    if (current && current.taskId === targetTask.id) {
+    if (current && current.timeType !== 'review' && current.taskId === targetTask.id) {
       nowMs.value = Date.now();
       pomodoroCustomMinutesInput.value = String(current.durationSeconds === 5 ? DEFAULT_POMODORO_MINUTES : Math.round(current.durationSeconds / 60));
       showPomodoroModal.value = true;
@@ -2305,7 +2494,9 @@ function setPomodoroDuration(durationSeconds: number) {
   pomodoroSaveMessage.value = '';
   runningPomodoro.value = { ...pomodoro, durationSeconds };
   if (durationSeconds >= 60) {
-    pomodoroCustomMinutesInput.value = String(Math.round(durationSeconds / 60));
+    const minutes = Math.round(durationSeconds / 60);
+    pomodoroCustomMinutesInput.value = String(minutes);
+    if (pomodoro.timeType === 'review') reviewPomodoroMinutes.value = minutes;
   }
   persistRunningPomodoro();
 }
@@ -2335,23 +2526,6 @@ function saveCurrentPomodoroAsExamDefault() {
     ...(data.value.settings.pomodoroEstimates ? { pomodoroEstimates: data.value.settings.pomodoroEstimates } : {}),
   };
   saveLocal({ ...data.value, settings: nextSettings });
-}
-
-function changePomodoroTask(taskId: string) {
-  const pomodoro = runningPomodoro.value;
-  const task = pomodoroChipTasks.value.find((item) => item.id === taskId) || data.value.tasks.find((item) => item.id === taskId);
-  if (!pomodoro || pomodoro.firstStartedAt || !task) return;
-  const defaultMinutes = pomodoroDefaultMinutesForTask(task);
-  pomodoroSaveMessage.value = '';
-  pomodoroCustomMinutesInput.value = String(defaultMinutes);
-  runningPomodoro.value = {
-    ...pomodoro,
-    taskId: task.id,
-    name: taskDisplayName(task),
-    durationSeconds: defaultMinutes * 60,
-  };
-  clearPomodoroProgressDraft();
-  persistRunningPomodoro();
 }
 
 function openStopwatchFloating() {
@@ -2453,16 +2627,29 @@ function closePomodoroModal() {
 
 function cancelPomodoro(skipConfirm = false) {
   if (!runningPomodoro.value) return;
-  const confirmMessage = runningPomodoro.value.focusSaved
+  const pomodoro = runningPomodoro.value;
+  const confirmMessage = pomodoro.focusSaved
     ? '确定结束当前休息吗？已保存的专注记录不会受影响。'
     : '确定取消本次番茄钟吗？不会保存专注时长和进度。';
-  if (!skipConfirm && runningPomodoro.value.firstStartedAt && !window.confirm(confirmMessage)) return;
+  if (!skipConfirm && pomodoro.firstStartedAt && !window.confirm(confirmMessage)) return;
   stopPomodoroTitleFlash();
-  lastPomodoroName.value = runningPomodoro.value.name;
-  lastPomodoroSeconds.value = 0;
-  pomodoroSaveMessage.value = runningPomodoro.value.focusSaved ? '本次休息已结束。' : '本次番茄钟已取消，未保存记录。';
+  lastPomodoroName.value = pomodoro.name;
+  lastPomodoroSeconds.value = pomodoro.focusSaved ? pomodoro.durationSeconds : 0;
+  lastPomodoroSaved.value = pomodoro.focusSaved;
+  lastPomodoroSubtitle.value = pomodoro.focusSaved
+    ? `已保存本次专注（${pomodoroDurationLabel(pomodoro.durationSeconds)}预设）`
+    : '本次番茄钟已取消，未保存记录';
+  lastPomodoroTarget.value = {
+    timeType: pomodoro.timeType === 'review' ? 'review' : 'main',
+    taskId: pomodoro.taskId,
+    reviewPlanId: pomodoro.reviewPlanId,
+    name: pomodoro.name,
+    durationSeconds: pomodoro.durationSeconds,
+  };
+  pomodoroSaveMessage.value = '';
   runningPomodoro.value = null;
   showPomodoroModal.value = false;
+  reviewPomodoroSwitcherOpen.value = false;
   clearPomodoroProgressDraft();
   persistRunningPomodoro();
 }
@@ -2476,10 +2663,60 @@ function finishPomodoroBreak() {
   }
   stopPomodoroTitleFlash();
   lastPomodoroName.value = pomodoro.name;
-  lastPomodoroSeconds.value = 0;
-  pomodoroSaveMessage.value = '本轮番茄钟已结束。';
+  lastPomodoroSeconds.value = pomodoro.durationSeconds;
+  lastPomodoroSaved.value = true;
+  lastPomodoroSubtitle.value = `已保存本次专注（${pomodoroDurationLabel(pomodoro.durationSeconds)}预设）`;
+  lastPomodoroTarget.value = {
+    timeType: pomodoro.timeType === 'review' ? 'review' : 'main',
+    taskId: pomodoro.taskId,
+    reviewPlanId: pomodoro.reviewPlanId,
+    name: pomodoro.name,
+    durationSeconds: pomodoro.durationSeconds,
+  };
+  pomodoroSaveMessage.value = '';
   runningPomodoro.value = null;
   showPomodoroModal.value = false;
+  reviewPomodoroSwitcherOpen.value = false;
+  clearPomodoroProgressDraft();
+  persistRunningPomodoro();
+}
+
+function restartLastPomodoroFromFloating() {
+  const target = lastPomodoroTarget.value;
+  if (!target) return;
+  if (target.timeType === 'review') {
+    if (target.reviewPlanId && !reviewPlanForId(target.reviewPlanId)) {
+      pomodoroSaveMessage.value = '该复习计划已不存在，请回主窗重新选择。';
+      return;
+    }
+  } else {
+    const task = data.value.tasks.find((item) => item.id === target.taskId && item.planStatus === 'active');
+    if (!task) {
+      pomodoroSaveMessage.value = '该任务已不在计划中，请回主窗重新选择。';
+      return;
+    }
+  }
+  const timestamp = Date.now();
+  stopPomodoroTitleFlash();
+  preparePomodoroCompletionAlert();
+  pomodoroSaveMessage.value = '';
+  nowMs.value = timestamp;
+  runningPomodoro.value = {
+    entryId: crypto.randomUUID(),
+    timeType: target.timeType,
+    taskId: target.taskId,
+    ...(target.reviewPlanId ? { reviewPlanId: target.reviewPlanId } : {}),
+    name: target.name,
+    date: todayIso(),
+    stage: 'focus',
+    durationSeconds: target.durationSeconds,
+    roundCount: 1,
+    focusSaved: false,
+    firstStartedAt: timestamp,
+    startedAt: timestamp,
+    accumulatedSeconds: 0,
+    paused: false,
+  };
   clearPomodoroProgressDraft();
   persistRunningPomodoro();
 }
@@ -2495,11 +2732,12 @@ function updatePomodoroProgressInput(value: string) {
 }
 
 function commitPomodoroFocusRecord(pomodoro: RunningPomodoro, options: { progressDelta?: number; saveTimestamp: number }) {
+  const isReview = pomodoro.timeType === 'review';
   const task = data.value.tasks.find((item) => item.id === pomodoro.taskId);
-  const progressDelta = options.progressDelta ?? 0;
+  const progressDelta = isReview ? 0 : (options.progressDelta ?? 0);
   const durationSeconds = pomodoro.stage === 'break' ? pomodoro.durationSeconds : currentPomodoroSeconds();
   const saveFocusTime = durationSeconds > 0 && !pomodoro.focusSaved;
-  if (!saveFocusTime && progressDelta <= 0) return true;
+  if (!saveFocusTime && progressDelta <= 0) return { ok: true, savedSeconds: 0 };
   const endAt = new Date(pomodoro.focusCompletedAt || options.saveTimestamp).toISOString();
   const startAt = pomodoro.firstStartedAt
     ? new Date(pomodoro.firstStartedAt).toISOString()
@@ -2511,24 +2749,29 @@ function commitPomodoroFocusRecord(pomodoro: RunningPomodoro, options: { progres
   const nextDailyLogs = progressDelta > 0 && task
     ? { ...data.value.dailyLogs, [progressDate]: [...(data.value.dailyLogs[progressDate] || []), { taskId: task.id, count: progressDelta, ...roundLogMetadata(task) }] }
     : data.value.dailyLogs;
+  const entryTimeType: StudyTimeType = isReview ? 'review' : 'main';
+  const reviewPlan = isReview && pomodoro.reviewPlanId ? reviewPlanForId(pomodoro.reviewPlanId) : undefined;
+  const resolvedExamType = task
+    ? taskInitials(task.name)
+    : (reviewPlan?.examType || (isReview && !pomodoro.reviewPlanId ? '复习' : examTypeFromName(pomodoro.name)));
   const studyTimeEntries = saveFocusTime
     ? [...studyTimeEntriesFromData(data.value), {
       id: pomodoro.entryId || crypto.randomUUID(),
       date: pomodoro.date || todayIso(),
       taskId: pomodoro.taskId,
-      reviewPlanId: '',
+      reviewPlanId: isReview ? (pomodoro.reviewPlanId || '') : '',
       taskName: pomodoro.name,
-      examType: task ? taskInitials(task.name) : examTypeFromName(pomodoro.name),
+      examType: resolvedExamType,
       durationSeconds,
-      timeType: 'main' as const,
+      timeType: entryTimeType,
       source: 'timer' as const,
-      note: `番茄钟 · ${pomodoroDurationLabel(pomodoro.durationSeconds)}`,
+      note: `${isReview ? '复习番茄钟' : '番茄钟'} · ${pomodoroDurationLabel(pomodoro.durationSeconds)}`,
       startAt,
       endAt,
       createdAt: endAt,
     }]
     : studyTimeEntriesFromData(data.value);
-  return saveLocal({
+  const ok = saveLocal({
     ...data.value,
     tasks: nextTasks,
     dailyLogs: nextDailyLogs,
@@ -2542,14 +2785,16 @@ function commitPomodoroFocusRecord(pomodoro: RunningPomodoro, options: { progres
     } : undefined,
     step: !saveFocusTime && progressDelta && task ? manualStep(task, progressDate, progressDelta) : undefined,
   });
+  return { ok, savedSeconds: saveFocusTime ? durationSeconds : 0 };
 }
 
 function savePomodoro(options: { fromFloating?: boolean; finishAfterSave?: boolean } = {}) {
   const pomodoro = runningPomodoro.value;
   if (!pomodoro) return;
+  const isReview = pomodoro.timeType === 'review';
   const task = data.value.tasks.find((item) => item.id === pomodoro.taskId);
   let progressDelta = 0;
-  if (!options.fromFloating && task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
+  if (!isReview && !options.fromFloating && task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
     const endpoint = Number(pomodoroProgressInput.value);
     const currentQuestion = taskQuestionProgress(task);
     if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskSummaryTarget(task)) {
@@ -2564,15 +2809,28 @@ function savePomodoro(options: { fromFloating?: boolean; finishAfterSave?: boole
   pomodoroSaveMessage.value = '';
   nowMs.value = saveTimestamp;
   const keepBreakRunning = !options.finishAfterSave && pomodoro.stage === 'break' && !isPomodoroComplete();
-  const saved = commitPomodoroFocusRecord(pomodoro, { progressDelta, saveTimestamp });
-  if (!saved) {
+  const result = commitPomodoroFocusRecord(pomodoro, { progressDelta, saveTimestamp });
+  if (!result.ok) {
     pomodoroSaveMessage.value = '暂未能提交保存，本次专注记录已保留，请核对同步状态。';
     return;
   }
+  const totalSavedSeconds = result.savedSeconds || (pomodoro.focusSaved ? pomodoro.durationSeconds : 0);
   lastPomodoroName.value = pomodoro.name;
-  lastPomodoroSeconds.value = 0;
+  lastPomodoroSeconds.value = totalSavedSeconds;
+  lastPomodoroSaved.value = totalSavedSeconds > 0;
+  lastPomodoroSubtitle.value = totalSavedSeconds > 0
+    ? `已保存本次专注（${pomodoroDurationLabel(pomodoro.durationSeconds)}预设）`
+    : '本次专注时长为 0，未新增记录';
+  lastPomodoroTarget.value = {
+    timeType: isReview ? 'review' : 'main',
+    taskId: pomodoro.taskId,
+    reviewPlanId: pomodoro.reviewPlanId,
+    name: pomodoro.name,
+    durationSeconds: pomodoro.durationSeconds,
+  };
   runningPomodoro.value = keepBreakRunning ? { ...pomodoro, focusSaved: true } : null;
   if (!options.fromFloating) showPomodoroModal.value = false;
+  reviewPomodoroSwitcherOpen.value = false;
   clearPomodoroProgressDraft();
   persistRunningPomodoro();
 }
@@ -2581,9 +2839,10 @@ function continueNextPomodoroRound() {
   const pomodoro = runningPomodoro.value;
   if (!pomodoro) return;
   if (pomodoro.stage !== 'break' && !isPomodoroComplete()) return;
+  const isReview = pomodoro.timeType === 'review';
   const task = data.value.tasks.find((item) => item.id === pomodoro.taskId);
   let progressDelta = 0;
-  if (showPomodoroModal.value && task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
+  if (!isReview && showPomodoroModal.value && task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
     const endpoint = Number(pomodoroProgressInput.value);
     const currentQuestion = taskQuestionProgress(task);
     if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskSummaryTarget(task)) {
@@ -2597,8 +2856,8 @@ function continueNextPomodoroRound() {
   pomodoroSaveMessage.value = '';
   nowMs.value = timestamp;
   if (!pomodoro.focusSaved || progressDelta > 0) {
-    const saved = commitPomodoroFocusRecord(pomodoro, { progressDelta, saveTimestamp: timestamp });
-    if (!saved) {
+    const result = commitPomodoroFocusRecord(pomodoro, { progressDelta, saveTimestamp: timestamp });
+    if (!result.ok) {
       pomodoroSaveMessage.value = '上一轮暂未能保存，记录已保留，请先核对云端同步状态。';
       return;
     }
@@ -2606,7 +2865,9 @@ function continueNextPomodoroRound() {
   preparePomodoroCompletionAlert();
   runningPomodoro.value = {
     entryId: crypto.randomUUID(),
+    timeType: pomodoro.timeType === 'review' ? 'review' : 'main',
     taskId: pomodoro.taskId,
+    ...(pomodoro.reviewPlanId ? { reviewPlanId: pomodoro.reviewPlanId } : {}),
     name: pomodoro.name,
     date: todayIso(),
     stage: 'focus',
@@ -3352,7 +3613,7 @@ function addReviewPlan() {
   if (!task || target <= 0) return;
   const date = reviewAddDate.value === 'tomorrow' ? addDays(todayIso(), 1) : todayIso();
   const plans = data.value.reviewPlans[date] || [];
-  const existing = plans.find((plan) => plan.taskId === task.id);
+  const existing = plans.find((plan) => plan.taskId === task.id && !plan.customContent && !(plan.subItemIds?.length));
   const nextPlans = existing
     ? plans.map((plan) => plan.id === existing.id ? { ...plan, target: plan.target + target } : plan)
     : [
@@ -3367,6 +3628,38 @@ function addReviewPlan() {
         },
       ];
   saveLocal({ ...data.value, reviewPlans: { ...data.value.reviewPlans, [date]: nextPlans } });
+}
+
+function addCustomReviewPlan() {
+  const content = reviewCustomContent.value.trim();
+  if (!content) return;
+  const examType = reviewCustomExamType.value ? pomodoroExamTypeKey(reviewCustomExamType.value) : '';
+  const matchedTask = examType
+    ? activePlanTasks.value.find((task) => pomodoroExamTypeKey(task.name) === examType)
+    : undefined;
+  const date = reviewAddDate.value === 'tomorrow' ? addDays(todayIso(), 1) : todayIso();
+  const plans = data.value.reviewPlans[date] || [];
+  const nextPlan: ReviewPlan = {
+    id: crypto.randomUUID(),
+    taskId: matchedTask?.id || '',
+    taskName: examType ? `${examType} · ${content}` : content,
+    sourceDate: todayIso(),
+    target: 1,
+    completed: 0,
+    customContent: content,
+    ...(examType ? { examType } : {}),
+  };
+  if (saveLocal({ ...data.value, reviewPlans: { ...data.value.reviewPlans, [date]: [nextPlan, ...plans] } })) {
+    reviewCustomContent.value = '';
+  }
+}
+
+function isCustomReviewPlan(plan: ReviewPlan) {
+  return Boolean(plan.customContent?.trim());
+}
+
+function toggleCustomReviewPlan(date: string, plan: ReviewPlan, checked: boolean) {
+  updateReviewPlan(date, plan.id, { completed: checked ? 1 : 0 });
 }
 
 function setReviewTarget(date: string, plan: ReviewPlan, value: string) {
@@ -3392,6 +3685,9 @@ function reviewPlanDate(plan: ReviewPlan & { dueDate?: string }) {
 }
 
 function reviewPlanTaskName(plan: ReviewPlan) {
+  if (plan.customContent?.trim()) {
+    return plan.examType ? `${plan.examType} · ${plan.customContent.trim()}` : plan.customContent.trim();
+  }
   const task = data.value.tasks.find((item) => item.id === plan.taskId);
   return task ? taskDisplayName(task) : plan.taskName;
 }
@@ -4042,11 +4338,14 @@ const settingsCallbacks = {
       :progress-percent="pomodoroFloatingProgressPercent"
       :subtitle="pomodoroFloatingSubtitle"
       :round-count="runningPomodoro?.roundCount ?? 1"
+      :saved-result="lastPomodoroSaved"
+      :can-restart="Boolean(lastPomodoroTarget)"
       @tick="handleFloatingTick"
       @toggle="handleFloatingToggle"
       @save="handleFloatingSave"
       @cancel="handleFloatingCancel"
       @continue-next="continueNextPomodoroRound"
+      @restart-last="restartLastPomodoroFromFloating"
       @open-main="openPomodoroMainFromFloating"
       @finish-break="finishPomodoroBreak"
     />
@@ -4223,10 +4522,19 @@ const settingsCallbacks = {
                 </div>
               </div>
               <span class="today-estimate-sep" aria-hidden="true" />
-              <div class="today-estimate-stat">
+              <div
+                class="today-estimate-stat"
+                :title="todayEstimateSummary.totalReviewActualMinutes > 0
+                  ? `主任务 ${formatEstimateMinutes(todayEstimateSummary.totalMainActualMinutes)} + 复习 ${formatEstimateMinutes(todayEstimateSummary.totalReviewActualMinutes)}`
+                  : `今日主任务已计时 ${formatEstimateMinutes(todayEstimateSummary.totalMainActualMinutes)}`"
+              >
                 <span class="today-estimate-label">今日已计时</span>
                 <div class="today-estimate-stat-row">
                   <strong class="today-estimate-actual">{{ formatEstimateMinutes(todayEstimateSummary.totalActualMinutes) }}</strong>
+                  <span
+                    v-if="todayEstimateSummary.totalReviewActualMinutes > 0"
+                    class="today-estimate-review-chip"
+                  >含复习 {{ formatEstimateMinutes(todayEstimateSummary.totalReviewActualMinutes) }}</span>
                   <span
                     v-if="todayEstimateSummary.paceDiffMinutes !== null"
                     class="today-estimate-pace"
@@ -4855,32 +5163,79 @@ const settingsCallbacks = {
             <p>复习量独立记录，不计入主任务完成率。</p>
           </div>
           <div class="review-title-metrics">
+            <button
+              class="task-pomodoro-btn review-pomodoro-btn"
+              type="button"
+              :class="{
+                'is-active': isReviewPomodoroActive(),
+                'is-running': isReviewPomodoroRunning(),
+                'is-break': isReviewPomodoroBreak(),
+                'is-paused': isReviewPomodoroPaused(),
+              }"
+              :title="reviewPomodoroTooltip()"
+              :aria-label="reviewPomodoroTooltip()"
+              @click="openReviewPomodoro"
+            >
+              <span class="task-pomodoro-icon" aria-hidden="true">🍅</span>
+              <span v-if="isReviewPomodoroActive()" class="task-pomodoro-time">{{ reviewPomodoroBadgeLabel() }}</span>
+            </button>
             <span>今日待复习 <strong>{{ todayReviewPlanDone }} / {{ todayReviewTarget }}</strong></span>
             <span>明日待复习 <strong>{{ tomorrowReviewTarget }}</strong></span>
           </div>
         </div>
         <div class="review-columns">
           <div class="review-add-panel">
-            <div class="review-add-copy">
-              <strong>新增复习计划</strong>
-              <span>背诵型复习请到对应题型详情里勾选已完成篇目。</span>
+            <div class="review-add-head">
+              <div class="review-add-title-row">
+                <strong>新增复习</strong>
+                <div class="review-add-mode-tabs" role="tablist" aria-label="复习添加方式">
+                  <button type="button" :aria-selected="reviewAddMode === 'custom'" :class="{ active: reviewAddMode === 'custom' }" @click="reviewAddMode = 'custom'">自定义内容</button>
+                  <button type="button" :aria-selected="reviewAddMode === 'count'" :class="{ active: reviewAddMode === 'count' }" @click="reviewAddMode = 'count'">按题量复习</button>
+                </div>
+              </div>
+              <span class="review-add-hint">背诵型篇目复习请到对应题型详情里勾选已完成篇目。</span>
             </div>
-            <div class="review-add-form">
+            <form v-if="reviewAddMode === 'custom'" class="review-add-form is-custom" @submit.prevent="addCustomReviewPlan">
               <label class="select-control">
-                <select v-model="reviewAddDate">
+                <select v-model="reviewAddDate" aria-label="复习日期">
                   <option value="today">今日复习</option>
                   <option value="tomorrow">明日复习</option>
                 </select>
                 <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
               </label>
               <label class="select-control">
-                <select v-model="reviewAddTaskId">
+                <select v-model="reviewCustomExamType" aria-label="关联题型">
+                  <option value="">不限题型</option>
+                  <option v-for="type in examTypeOptions" :key="type" :value="type">{{ type }}</option>
+                </select>
+                <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
+              </label>
+              <input
+                v-model="reviewCustomContent"
+                class="review-custom-input"
+                type="text"
+                maxlength="80"
+                placeholder="输入复习内容，如：复习刚做的生词、易错拼写"
+                aria-label="复习内容"
+              >
+              <button type="submit" :disabled="!reviewCustomContent.trim()">添加</button>
+            </form>
+            <div v-else class="review-add-form">
+              <label class="select-control">
+                <select v-model="reviewAddDate" aria-label="复习日期">
+                  <option value="today">今日复习</option>
+                  <option value="tomorrow">明日复习</option>
+                </select>
+                <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
+              </label>
+              <label class="select-control">
+                <select v-model="reviewAddTaskId" aria-label="选择任务">
                   <option value="">选择任务</option>
                   <option v-for="task in countReviewEnabledTasks" :key="task.id" :value="task.id">{{ taskDisplayName(task) }}</option>
                 </select>
                 <ChevronDown class="select-control-icon" :size="16" stroke-width="2.4" aria-hidden="true" />
               </label>
-              <input v-model.number="reviewAddTargetInput" type="number" min="0">
+              <input v-model.number="reviewAddTargetInput" type="number" min="0" aria-label="复习题量">
               <button type="button" @click="addReviewPlan">添加</button>
             </div>
           </div>
@@ -4889,8 +5244,26 @@ const settingsCallbacks = {
               <h3>今日待复习</h3>
             </div>
             <div v-if="todayReviewPlans.length" class="review-list">
-              <article v-for="plan in todayReviewPlans" :key="plan.id" class="review-task-card" :class="{ 'itemized-review-card': isItemizedReviewPlan(plan) }">
-                <header v-if="isItemizedReviewPlan(plan)" class="review-itemized-head">
+              <article v-for="plan in todayReviewPlans" :key="plan.id" class="review-task-card" :class="{ 'itemized-review-card': isItemizedReviewPlan(plan), 'custom-review-card': isCustomReviewPlan(plan), 'is-done': isCustomReviewPlan(plan) && plan.completed >= plan.target }">
+                <div v-if="isCustomReviewPlan(plan)" class="custom-review-row">
+                  <label class="custom-review-check">
+                    <input
+                      type="checkbox"
+                      :checked="plan.completed >= plan.target"
+                      @change="toggleCustomReviewPlan(reviewPlanDate(plan), plan, ($event.target as HTMLInputElement).checked)"
+                    >
+                    <b v-if="plan.examType" class="custom-review-badge" :style="{ background: taskTypeColor(plan.examType) }">{{ plan.examType }}</b>
+                    <span class="custom-review-text" :class="{ 'is-done': plan.completed >= plan.target }">{{ plan.customContent }}</span>
+                    <span v-if="plan.completed >= plan.target" class="review-status status-ok">已完成</span>
+                    <span v-else-if="plan.overdue" class="review-status status-overdue">已逾期</span>
+                  </label>
+                  <div class="custom-review-actions">
+                    <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
+                    <button class="timer-entry-button compact" :class="{ 'is-running': isTimerRunning('review', plan.id), 'is-paused': isTimerPaused('review', plan.id) }" type="button" @click="openTimer('review', plan.id, reviewPlanTaskName(plan), plan.taskId)">{{ timerEntryLabel('review', plan.id) }}</button>
+                    <button class="text-danger-button" type="button" @click="deleteReviewPlan(reviewPlanDate(plan), plan.id)">删除</button>
+                  </div>
+                </div>
+                <header v-else-if="isItemizedReviewPlan(plan)" class="review-itemized-head">
                   <div class="review-card-titleline">
                     <strong>{{ reviewPlanTaskName(plan) }}</strong>
                     <span class="review-status" :class="plan.completed >= plan.target ? 'status-ok' : plan.overdue ? 'status-overdue' : 'status-warn'">{{ plan.completed >= plan.target ? '已完成' : plan.overdue ? '已逾期' : '待完成' }}</span>
@@ -4951,24 +5324,28 @@ const settingsCallbacks = {
                     </div>
                   </div>
                 </div>
-                <div v-else class="review-card-body">
-                  <label class="review-target-input">计划
-                    <input type="number" min="0" :value="plan.target" @input="setReviewTarget(reviewPlanDate(plan), plan, ($event.target as HTMLInputElement).value)">
-                  </label>
-                  <span class="today-progress-cell review-progress-cell">
-                    <span class="progress-meta"><strong>{{ plan.completed }} / {{ plan.target }} 题</strong><b>{{ pct(plan.completed, plan.target) }}%</b></span>
-                    <span class="progress-track"><i :style="{ width: `${pct(plan.completed, plan.target)}%`, background: '#7a3ed2' }" /></span>
-                  </span>
-                  <div class="row-actions review-actions">
-                    <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, -reviewAmount(plan.id))">
-                      <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
-                    </button>
-                    <input aria-label="调整步长" type="number" min="0" :value="reviewAmount(plan.id)" @input="setReviewAmount(plan.id, ($event.target as HTMLInputElement).value)">
-                    <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, reviewAmount(plan.id))">
-                      <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
-                    </button>
+                <div v-else-if="!isCustomReviewPlan(plan)" class="review-card-body">
+                  <div class="review-card-progress-row">
+                    <label class="review-target-input">计划
+                      <input type="number" min="0" :value="plan.target" @input="setReviewTarget(reviewPlanDate(plan), plan, ($event.target as HTMLInputElement).value)">
+                    </label>
+                    <span class="today-progress-cell review-progress-cell">
+                      <span class="progress-meta"><strong>{{ plan.completed }} / {{ plan.target }} 题</strong><b>{{ pct(plan.completed, plan.target) }}%</b></span>
+                      <span class="progress-track"><i :style="{ width: `${pct(plan.completed, plan.target)}%`, background: '#7a3ed2' }" /></span>
+                    </span>
                   </div>
-                  <button class="text-danger-button" type="button" @click="deleteReviewPlan(reviewPlanDate(plan), plan.id)">删除</button>
+                  <div class="review-card-controls-row">
+                    <div class="row-actions review-actions">
+                      <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, -reviewAmount(plan.id))">
+                        <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
+                      </button>
+                      <input aria-label="调整步长" type="number" min="0" :value="reviewAmount(plan.id)" @input="setReviewAmount(plan.id, ($event.target as HTMLInputElement).value)">
+                      <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, reviewAmount(plan.id))">
+                        <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <button class="text-danger-button" type="button" @click="deleteReviewPlan(reviewPlanDate(plan), plan.id)">删除</button>
+                  </div>
                 </div>
               </article>
             </div>
@@ -4986,7 +5363,8 @@ const settingsCallbacks = {
                   <div v-if="isItemizedReviewPlan(plan)" class="tomorrow-review-items">
                     <span v-for="item in reviewPlanSubItems(plan)" :key="item.id">{{ item.title }}</span>
                   </div>
-                  <label v-if="!isItemizedReviewPlan(plan)" class="review-target-input">计划
+                  <span v-if="isCustomReviewPlan(plan)" class="review-itemized-count">自定义</span>
+                  <label v-else-if="!isItemizedReviewPlan(plan)" class="review-target-input">计划
                     <input type="number" min="0" :value="plan.target" @input="setReviewTarget(addDays(todayIso(), 1), plan, ($event.target as HTMLInputElement).value)">
                   </label>
                   <span v-else class="review-itemized-count">{{ plan.target }} 篇</span>
@@ -5006,7 +5384,7 @@ const settingsCallbacks = {
                   <div v-if="isItemizedReviewPlan(plan)" class="tomorrow-review-items">
                     <span v-for="item in reviewPlanSubItems(plan)" :key="item.id">{{ item.title }}</span>
                   </div>
-                  <span class="review-itemized-count">{{ plan.target }} {{ isItemizedReviewPlan(plan) ? '篇' : '题' }}</span>
+                  <span class="review-itemized-count">{{ isCustomReviewPlan(plan) ? '自定义' : `${plan.target} ${isItemizedReviewPlan(plan) ? '篇' : '题'}` }}</span>
                   <button class="icon-button" type="button" @click="deleteReviewPlan(plan.dueDate, plan.id)">删除</button>
                 </article>
               </div>
@@ -5274,9 +5652,13 @@ const settingsCallbacks = {
         <div class="pomodoro-hero" :class="{ 'is-break': runningPomodoro.stage === 'break' }">
           <span class="pomodoro-type">
             <span aria-hidden="true">{{ runningPomodoro.stage === 'break' ? '☕' : '🍅' }}</span>
-            {{ runningPomodoro.stage === 'break' ? '休息时间' : ((runningPomodoro.roundCount ?? 1) > 1 ? `番茄钟 · 第 ${runningPomodoro.roundCount} 轮` : '题型番茄钟') }}
+            {{ runningPomodoro.stage === 'break'
+              ? '休息时间'
+              : ((runningPomodoro.roundCount ?? 1) > 1
+                ? `${isReviewPomodoro ? '复习番茄钟' : '番茄钟'} · 第 ${runningPomodoro.roundCount} 轮`
+                : (isReviewPomodoro ? '复习番茄钟' : '题型番茄钟')) }}
           </span>
-          <h3>{{ runningPomodoro.name }}</h3>
+          <h3>{{ pomodoroModalHeading }}</h3>
           <strong class="pomodoro-display" :class="{ 'is-complete': isPomodoroComplete() }">{{ formatPomodoroClock(pomodoroRemainingSeconds) }}</strong>
           <p>{{ pomodoroStatusMessage() }}</p>
           <button
@@ -5294,30 +5676,59 @@ const settingsCallbacks = {
         </div>
 
         <div class="pomodoro-body">
-          <section class="pomodoro-setting-block pomodoro-task-chips-block">
-            <div class="pomodoro-setting-heading">
-              <span class="pomodoro-setting-title">今天专注的任务</span>
-              <span class="pomodoro-task-chips-hint">{{ runningPomodoro.firstStartedAt ? '计时已开始，重置后可切换' : '未完成优先 · 点选自动载入专属时长' }}</span>
-            </div>
-            <div class="pomodoro-task-chips" role="group" aria-label="选择今天专注的任务">
+          <section v-if="isReviewPomodoro" class="pomodoro-setting-block pomodoro-review-switcher">
+            <div class="pomodoro-review-switcher-row">
+              <div class="pomodoro-review-current">
+                <span class="pomodoro-review-label">当前复习</span>
+                <span class="pomodoro-chip-dot" :style="{ background: taskAccentByName(runningPomodoro.name) }" aria-hidden="true" />
+                <strong>{{ runningPomodoro.name }}</strong>
+                <span v-if="pomodoroReviewPlan" class="pomodoro-review-progress">{{ pomodoroReviewPlan.completed }}/{{ pomodoroReviewPlan.target }}</span>
+              </div>
               <button
-                v-for="task in pomodoroChipTasks"
-                :key="task.id"
+                v-if="pomodoroReviewPlans.length > 0"
                 type="button"
-                class="pomodoro-task-chip"
-                :class="{
-                  active: runningPomodoro.taskId === task.id,
-                  'is-done': task.doneToday,
-                }"
-                :disabled="Boolean(runningPomodoro.firstStartedAt) && runningPomodoro.taskId !== task.id"
-                :title="`${task.platform} · ${taskDisplayName(task)}（${taskProgressCompleted(task)}/${taskTotalTarget(task)}）`"
-                @click="changePomodoroTask(task.id)"
+                class="pomodoro-review-toggle"
+                :disabled="Boolean(runningPomodoro.firstStartedAt)"
+                :aria-expanded="reviewPomodoroSwitcherOpen"
+                @click="reviewPomodoroSwitcherOpen = !reviewPomodoroSwitcherOpen"
               >
-                <span class="pomodoro-chip-dot" :style="{ background: task.accent }" aria-hidden="true" />
-                <strong class="pomodoro-chip-code">{{ pomodoroExamTypeKey(task.name) }}</strong>
-                <span v-if="(pomodoroExamTypeCounts[pomodoroExamTypeKey(task.name)] || 0) > 1" class="pomodoro-chip-plat">{{ task.platform }}</span>
-                <span class="pomodoro-chip-mins">{{ pomodoroDefaultMinutesForTask(task) }}分</span>
-                <Check v-if="task.doneToday" class="pomodoro-chip-done" :size="12" :stroke-width="2.6" aria-hidden="true" />
+                <span>{{ reviewPomodoroSwitcherOpen ? '收起' : '切换复习' }}</span>
+                <ChevronDown class="pomodoro-review-chevron" :class="{ 'is-open': reviewPomodoroSwitcherOpen }" :size="13" :stroke-width="2.4" aria-hidden="true" />
+              </button>
+            </div>
+            <div v-if="reviewPomodoroSwitcherOpen && !runningPomodoro.firstStartedAt" class="pomodoro-review-grid" role="group" aria-label="选择今日待复习任务">
+              <button
+                v-for="plan in pomodoroReviewPlans"
+                :key="plan.id"
+                type="button"
+                class="pomodoro-review-grid-item"
+                :class="{
+                  active: runningPomodoro.reviewPlanId === plan.id,
+                  'is-done': plan.completed >= plan.target,
+                }"
+                :title="`${reviewPlanTaskName(plan)} · ${isCustomReviewPlan(plan) ? (plan.completed >= plan.target ? '已完成' : '待复习') : `${plan.completed}/${plan.target}`}`"
+                @click="changeReviewPomodoroPlan(plan.id)"
+              >
+                <span class="pomodoro-review-grid-name">
+                  <span class="pomodoro-chip-dot" :style="{ background: plan.examType ? taskTypeColor(plan.examType) : taskAccentByName(reviewPlanTaskName(plan)) }" aria-hidden="true" />
+                  <span>{{ reviewPlanTaskName(plan) }}</span>
+                </span>
+                <span class="pomodoro-review-grid-meta">
+                  {{ isCustomReviewPlan(plan) ? (plan.completed >= plan.target ? '✓' : '自定义') : `${plan.completed}/${plan.target}` }}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="pomodoro-review-grid-item"
+                :class="{ active: !runningPomodoro.reviewPlanId }"
+                :title="FREE_REVIEW_POMODORO_NAME"
+                @click="changeReviewPomodoroPlan('__free__')"
+              >
+                <span class="pomodoro-review-grid-name">
+                  <span class="pomodoro-chip-dot" style="background: #654ec8" aria-hidden="true" />
+                  <span>{{ FREE_REVIEW_POMODORO_NAME }}</span>
+                </span>
+                <span class="pomodoro-review-grid-meta">随时开</span>
               </button>
             </div>
           </section>
@@ -5378,7 +5789,11 @@ const settingsCallbacks = {
             <small>本机偏好</small>
           </label>
 
-          <section v-if="pomodoroTask?.trackingMode === 'count_only'" class="pomodoro-setting-block pomodoro-progress-field">
+          <section v-if="isReviewPomodoro" class="pomodoro-setting-block pomodoro-itemized-note">
+            <strong>复习番茄钟</strong>
+            <p>本次专注将记入今日复习时长；复习完成量请在下方复习卡片中登记。</p>
+          </section>
+          <section v-else-if="pomodoroTask?.trackingMode === 'count_only'" class="pomodoro-setting-block pomodoro-progress-field">
             <span class="pomodoro-setting-title">本次进度（可不填）</span>
             <div class="pomodoro-progress-layout">
               <div class="pomodoro-progress-main">
@@ -5452,7 +5867,7 @@ const settingsCallbacks = {
             <Save :size="22" stroke-width="2.4" aria-hidden="true" />
             <span>
               <strong>{{ runningPomodoro.focusSaved ? '关闭弹窗' : '保存番茄钟' }}</strong>
-              <small>{{ runningPomodoro.focusSaved ? '专注已保存，休息继续计时' : pomodoroTask?.trackingMode === 'count_only' ? '保存时长和可选进度' : '保存本次专注时长' }}</small>
+              <small>{{ runningPomodoro.focusSaved ? '专注已保存，休息继续计时' : (!isReviewPomodoro && pomodoroTask?.trackingMode === 'count_only') ? '保存时长和可选进度' : '保存本次专注时长' }}</small>
             </span>
           </button>
         </div>

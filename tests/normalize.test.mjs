@@ -356,3 +356,60 @@ test('daily pomodoro time estimates normalize, calculate rounds and per-item tot
     attempts: 0,
   }), null);
 });
+
+test('custom review plans normalize cleanly and support unlinked or typed review timer sync', () => {
+  const data = normalizeData({
+    reviewPlans: {
+      [date]: [
+        { id: 'cr-1', taskId: '', customContent: ' 复习听力生词 ', examType: 'fib-l', target: 5, completed: 0, sourceDate: date },
+        { id: 'cr-2', taskId: '', customContent: '过一遍错题本', completed: 2, sourceDate: date },
+      ],
+    },
+  });
+  const [first, second] = data.reviewPlans[date];
+  assert.equal(first.customContent, '复习听力生词');
+  assert.equal(first.examType, 'FIB-L');
+  assert.equal(first.taskName, 'FIB-L · 复习听力生词');
+  assert.equal(first.target, 1);
+  assert.equal(first.completed, 0);
+  assert.equal(second.customContent, '过一遍错题本');
+  assert.equal(second.examType, undefined);
+  assert.equal(second.target, 1);
+  assert.equal(second.completed, 1);
+  assert.deepEqual(normalizeData(data), data);
+
+  // Free review Pomodoro (no taskId / no reviewPlanId) and custom review Pomodoro both project safely
+  const freeEntry = {
+    id: 'rev-free-1',
+    date,
+    taskId: '',
+    reviewPlanId: '',
+    taskName: '自由复习（生词/错题）',
+    examType: '复习',
+    durationSeconds: 900,
+    timeType: 'review',
+    source: 'timer',
+    note: '复习番茄钟 · 15 分钟',
+    startAt: `${date}T09:00:00.000Z`,
+    endAt: `${date}T09:15:00.000Z`,
+    createdAt: `${date}T09:15:00.000Z`,
+  };
+  const customEntry = {
+    ...freeEntry,
+    id: 'rev-custom-1',
+    reviewPlanId: 'cr-1',
+    taskName: 'FIB-L · 复习听力生词',
+    examType: 'FIB-L',
+  };
+  const opFree = captureEdit(data, normalizeData({ ...data, studyTimeEntries: [freeEntry] }));
+  assert.equal(opFree.kind, 'timer');
+  assert.ok(opFree.scope);
+  const afterFree = project(data, { id: freeEntry.id, date, created: Date.now(), revision: 1, label: '复习', op: opFree, attempts: 0 });
+  assert.equal(afterFree?.studyTimeEntries.length, 1);
+
+  const opCustom = captureEdit(afterFree, normalizeData({ ...afterFree, studyTimeEntries: [freeEntry, customEntry] }));
+  assert.equal(opCustom.kind, 'timer');
+  assert.ok(opCustom.scope);
+  const afterCustom = project(afterFree, { id: customEntry.id, date, created: Date.now(), revision: 2, label: '复习', op: opCustom, attempts: 0 });
+  assert.equal(afterCustom?.studyTimeEntries.length, 2);
+});

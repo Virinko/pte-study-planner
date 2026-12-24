@@ -492,7 +492,26 @@ function normalizeReviewPlans(source: Partial<StudyData['reviewPlans']>, tasks: 
 }
 
 function normalizeReviewPlan(plan: Partial<ReviewPlan>, tasks: Task[]): ReviewPlan {
+  const customContent = typeof plan.customContent === 'string' && plan.customContent.trim() ? plan.customContent.trim() : undefined;
   const task = tasks.find((item) => item.id === plan.taskId);
+  const examType = typeof plan.examType === 'string' && plan.examType.trim()
+    ? pomodoroExamTypeKey(plan.examType)
+    : (customContent && task ? pomodoroExamTypeKey(task.name) : undefined);
+  if (customContent) {
+    const label = examType ? `${examType} · ${customContent}` : customContent;
+    return {
+      id: plan.id || crypto.randomUUID(),
+      taskId: plan.taskId || task?.id || '',
+      taskName: plan.taskName?.trim() || label,
+      sourceDate: plan.sourceDate || todayIso(),
+      target: 1,
+      completed: Number(plan.completed ?? 0) > 0 ? 1 : 0,
+      subItemIds: [],
+      completedSubItemIds: [],
+      customContent,
+      ...(examType ? { examType } : {}),
+    };
+  }
   const validSubItemIds = new Set(task?.subItems.map((item) => item.id) || []);
   const subItemIds = [...new Set(plan.subItemIds || [])].filter((id) => validSubItemIds.has(id));
   const completedSubItemIds = [...new Set(plan.completedSubItemIds || [])].filter((id) => subItemIds.includes(id));

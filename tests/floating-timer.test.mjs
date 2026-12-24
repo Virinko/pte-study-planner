@@ -184,10 +184,25 @@ test('pomodoro mode opens with pomodoro dimensions, updates states, and supports
   await nextTick();
   assert.equal(state.statusLabel.value, '休息结束');
 
+  // Early-save / finished saved state in Pomodoro mode
+  Object.assign(props, { active: false, savedResult: true, canRestart: true });
+  await nextTick();
+  assert.equal(state.statusLabel.value, '✓ 已保存');
+  assert.deepEqual({ ...state.shellClass.value }, { 'is-pomodoro': true, 'is-saved': true });
+  calls.events.length = 0;
+  state.restartLast();
+  assert.deepEqual(calls.events, ['restartLast']);
+
   // Switching an open popup back to stopwatch updates title and focuses without reopening
   props.mode = 'stopwatch';
+  props.active = true;
   await nextTick();
   assert.equal(popup.document.title, 'PTE 悬浮计时');
   await api.open('stopwatch');
   assert.equal(calls.focused, 1);
+
+  // Explicit closePopup closes the PiP cleanly
+  state.closePopup();
+  assert.equal(calls.closed, 1);
+  assert.equal(api.isOpen.value, false);
 });
