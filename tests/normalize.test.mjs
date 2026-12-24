@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeData } from '../src/normalize.ts';
+import {
+  estimateRemainingFocusMinutes,
+  estimateTaskFocusMinutes,
+  formatEstimateMinutes,
+  normalizeData,
+  pomodoroBreakSecondsForDuration,
+  pomodoroMinutesForExamType,
+} from '../src/normalize.ts';
+import { captureEdit, project } from '../src/syncQueue.ts';
 import { defaultData } from '../src/planner.ts';
 
 const date = '2026-12-14';
@@ -198,4 +206,153 @@ test('answer entries preserve shadowing fields and multi-type image versions', (
   assert.deepEqual(rts.metaTags, ['求助 / 借物']);
   assert.equal(rts.speakerTarget, 'Colleague（同事）');
   assert.deepEqual(normalizeData(data), data);
+});
+
+test('per-exam-type pomodoro durations normalize, resolve defaults, and project cleanly through syncQueue', () => {
+  const data = normalizeData({
+    settings: {
+      startDate: date,
+      deadline: later,
+      pomodoroDurations: {
+        we: 30,
+        RS: 15,
+        WFD: 120,
+        DI: 4,
+        RL: 121,
+        SST: 25.5,
+        '': 20,
+      },
+    },
+  });
+  assert.deepEqual(data.settings.pomodoroDurations, { WE: 30, RS: 15, WFD: 120 });
+  assert.equal(pomodoroMinutesForExamType(data.settings, 'WE'), 30);
+  assert.equal(pomodoroMinutesForExamType(data.settings, 'WE 月预测'), 30);
+  assert.equal(pomodoroMinutesForExamType(data.settings, 'RS'), 15);
+  assert.equal(pomodoroMinutesForExamType(data.settings, 'DI'), 25);
+  assert.equal(pomodoroBreakSecondsForDuration(15 * 60), 5 * 60);
+  assert.equal(pomodoroBreakSecondsForDuration(25 * 60), 5 * 60);
+  assert.equal(pomodoroBreakSecondsForDuration(30 * 60), 10 * 60);
+  assert.equal(pomodoroBreakSecondsForDuration(45 * 60), 10 * 60);
+  assert.equal(pomodoroBreakSecondsForDuration(5), 5);
+  assert.deepEqual(normalizeData(data), data);
+
+  // Sync queue captures only settings.pomodoroDurations and projects safely onto cloud baseline
+  const updated = normalizeData({
+    ...data,
+    settings: { ...data.settings, pomodoroDurations: { ...data.settings.pomodoroDurations, DI: 20 } },
+  });
+  const op = captureEdit(data, updated);
+  assert.equal(op.kind, 'edit');
+  const projected = project(data, {
+    id: 'pomo-setting-1',
+    date,
+    created: Date.now(),
+    revision: 1,
+    label: '计划设置',
+    op,
+    attempts: 0,
+  });
+  assert.deepEqual(projected?.settings.pomodoroDurations, { WE: 30, RS: 15, WFD: 120, DI: 20 });
+
+  // Cloud conflict on settings.pomodoroDurations must reject unsafe overwrite
+  const conflictedCloud = normalizeData({
+    ...data,
+    settings: { ...data.settings, pomodoroDurations: { WE: 40 } },
+  });
+  assert.equal(project(conflictedCloud, {
+    id: 'pomo-setting-1',
+    date,
+    created: Date.now(),
+    revision: 1,
+    label: '计划设置',
+    op,
+    attempts: 0,
+  }), null);
+});
+
+test('daily pomodoro time estimates normalize, calculate rounds and per-item totals, handle remaining time, and sync safely', () => {
+  const data = normalizeData({
+    settings: {
+      startDate: date,
+      deadline: later,
+      pomodoroDurations: { 'FIB-RW': 40, WE: 30 },
+      pomodoroEstimates: {
+        'fib-rw': { mode: 'rounds', value: 1 },
+        we: { mode: 'per_items', value: 1 },
+        RS: { mode: 'bad', value: 2 },
+        DI: { mode: 'rounds', value: 0 },
+        WFD: { mode: 'per_items', value: 201 },
+        '': { mode: 'rounds', value: 2 },
+      },
+    },
+  });
+  assert.deepEqual(data.settings.pomodoroEstimates, {
+    'FIB-RW': { mode: 'rounds', value: 1 },
+    WE: { mode: 'per_items', value: 1 },
+  });
+
+  const fib = estimateTaskFocusMinutes(data.settings, 'FIB-RW', 20, '题');
+  const we = estimateTaskFocusMinutes(data.settings, 'WE', 2, '篇');
+  const weWeekend = estimateTaskFocusMinutes(data.settings, 'WE', 3, '篇');
+  const unconfigured = estimateTaskFocusMinutes(data.settings, 'RS', 30, '题');
+  assert.equal(fib.minutes, 40);
+  assert.equal(fib.formula, '40分 × 1次');
+  assert.equal(fib.isDefault, false);
+  assert.equal(we.minutes, 60);
+  assert.equal(we.formula, '30分 × 2篇');
+  assert.equal(weWeekend.minutes, 90);
+  assert.equal(formatEstimateMinutes(fib.minutes + we.minutes), '1小时40分');
+  assert.equal(formatEstimateMinutes(60), '1小时');
+  assert.equal(unconfigured.minutes, 25);
+  assert.equal(unconfigured.isDefault, true);
+
+  // Fractional per-item estimate scales smoothly across weekday, weekend, and final wrap-up day
+  const scaledSettings = {
+    pomodoroDurations: { 'FIB-RW': 40 },
+    pomodoroEstimates: { 'FIB-RW': { mode: 'per_items', value: 20 } },
+  };
+  assert.equal(estimateTaskFocusMinutes(scaledSettings, 'FIB-RW', 20, '题').minutes, 40);
+  assert.equal(estimateTaskFocusMinutes(scaledSettings, 'FIB-RW', 40, '题').minutes, 80);
+  assert.equal(estimateTaskFocusMinutes(scaledSettings, 'FIB-RW', 10, '题').minutes, 20);
+
+  // Remaining focus minutes scale with progress and drop to 0 once target is achieved
+  assert.equal(estimateRemainingFocusMinutes(60, 2, 0), 60);
+  assert.equal(estimateRemainingFocusMinutes(60, 2, 1), 30);
+  assert.equal(estimateRemainingFocusMinutes(60, 2, 2), 0);
+  assert.equal(estimateRemainingFocusMinutes(60, 2, 3), 0);
+  assert.equal(estimateRemainingFocusMinutes(40, 20, 10), 20);
+
+  // Sync queue projects pomodoroEstimates edits cleanly and rejects cloud conflicts
+  const updated = normalizeData({
+    ...data,
+    settings: {
+      ...data.settings,
+      pomodoroEstimates: { ...data.settings.pomodoroEstimates, 'FIB-RW': { mode: 'per_items', value: 20 } },
+    },
+  });
+  const op = captureEdit(data, updated);
+  assert.equal(op.kind, 'edit');
+  const projected = project(data, {
+    id: 'pomo-est-1',
+    date,
+    created: Date.now(),
+    revision: 1,
+    label: '计划设置',
+    op,
+    attempts: 0,
+  });
+  assert.deepEqual(projected?.settings.pomodoroEstimates?.['FIB-RW'], { mode: 'per_items', value: 20 });
+  const conflicted = normalizeData({
+    ...data,
+    settings: { ...data.settings, pomodoroEstimates: { 'FIB-RW': { mode: 'rounds', value: 2 } } },
+  });
+  assert.equal(project(conflicted, {
+    id: 'pomo-est-1',
+    date,
+    created: Date.now(),
+    revision: 1,
+    label: '计划设置',
+    op,
+    attempts: 0,
+  }), null);
 });

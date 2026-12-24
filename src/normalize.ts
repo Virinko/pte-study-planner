@@ -1,5 +1,5 @@
 import { passProgress, repairRestartedRoundCycles, daysBetweenInclusive, defaultData, taskRoundPlanEndDate, taskRoundStageEndDate, todayIso } from './planner.ts';
-import type { AnswerEntry, DailyNoteEntry, DayScheduleType, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PracticePlatform, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogEntry, TimeLogType, TrackingMode } from './types';
+import type { AnswerEntry, DailyNoteEntry, DayScheduleType, Familiarity, FrequencyType, MockExam, Phase, PhaseSchedule, PomodoroEstimateRule, PracticePlatform, ReviewLogEntry, ReviewPlan, StudyData, StudyTimeEntry, StudyTimeSource, StudyTimeType, SubItem, SubItemStatus, Task, TaskPlanStatus, TaskRoundHistoryEntry, TaskRoundStage, TaskScheduleScope, TimeLogEntry, TimeLogType, TrackingMode } from './types';
 
 export const practicePlatforms: PracticePlatform[] = ['多墨', '猩际', '萤火虫', '影子三千'];
 export const frequencyTypes: FrequencyType[] = ['全题库', '月预测', 'C哥预测', '超高频', '非超高频', '句乐部', '错题复习'];
@@ -40,6 +40,97 @@ export const examTypeOptions = taskPriorityOptions.map((item) => item.name);
 export const noteExamTypeOptions = ['综合', ...examTypeOptions];
 export const familiarityOptions: Familiarity[] = ['生', '半熟', '熟', '可默写'];
 export const timerTypeLabels: Record<TimeLogType, string> = { task: '任务计时', review: '复习计时', mock: '模考计时' };
+export const DEFAULT_POMODORO_MINUTES = 25;
+export const MIN_POMODORO_MINUTES = 5;
+export const MAX_POMODORO_MINUTES = 120;
+export const MAX_POMODORO_ESTIMATE_VALUE = 200;
+export const POMODORO_PRESET_MINUTES = [15, 20, 25, 30, 45] as const;
+
+export function pomodoroExamTypeKey(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return '';
+  const initials = taskInitials(trimmed).trim().toUpperCase();
+  return initials || trimmed.toUpperCase();
+}
+
+export function pomodoroMinutesForExamType(
+  settings: Pick<StudyData['settings'], 'pomodoroDurations'> | undefined,
+  examTypeOrTaskName: string,
+): number {
+  const key = pomodoroExamTypeKey(examTypeOrTaskName);
+  const stored = key ? settings?.pomodoroDurations?.[key] : undefined;
+  if (typeof stored === 'number' && Number.isInteger(stored) && stored >= MIN_POMODORO_MINUTES && stored <= MAX_POMODORO_MINUTES) {
+    return stored;
+  }
+  return DEFAULT_POMODORO_MINUTES;
+}
+
+export function pomodoroBreakSecondsForDuration(focusSeconds: number): number {
+  if (focusSeconds === 5) return 5;
+  return focusSeconds < 30 * 60 ? 5 * 60 : 10 * 60;
+}
+
+export function pomodoroEstimateRuleForExamType(
+  settings: Pick<StudyData['settings'], 'pomodoroDurations' | 'pomodoroEstimates'> | undefined,
+  examTypeOrTaskName: string,
+): { rule: PomodoroEstimateRule; hasCustomDuration: boolean; hasCustomRule: boolean } {
+  const key = pomodoroExamTypeKey(examTypeOrTaskName);
+  const stored = key ? settings?.pomodoroEstimates?.[key] : undefined;
+  const hasCustomDuration = Boolean(key && settings?.pomodoroDurations && Object.prototype.hasOwnProperty.call(settings.pomodoroDurations, key));
+  if (
+    stored
+    && (stored.mode === 'rounds' || stored.mode === 'per_items')
+    && Number.isInteger(stored.value)
+    && stored.value >= 1
+    && stored.value <= MAX_POMODORO_ESTIMATE_VALUE
+  ) {
+    return { rule: { mode: stored.mode, value: stored.value }, hasCustomDuration, hasCustomRule: true };
+  }
+  return { rule: { mode: 'rounds', value: 1 }, hasCustomDuration, hasCustomRule: false };
+}
+
+export function estimateTaskFocusMinutes(
+  settings: Pick<StudyData['settings'], 'pomodoroDurations' | 'pomodoroEstimates'> | undefined,
+  examTypeOrTaskName: string,
+  targetAmount: number,
+  unit: string,
+): { minutes: number; rounds: number; breakMinutes: number; formula: string; isDefault: boolean } {
+  const { rule, hasCustomDuration, hasCustomRule } = pomodoroEstimateRuleForExamType(settings, examTypeOrTaskName);
+  const isDefault = !hasCustomDuration && !hasCustomRule;
+  if (targetAmount <= 0) {
+    return { minutes: 0, rounds: 0, breakMinutes: 0, formula: '今日休息', isDefault };
+  }
+  const single = pomodoroMinutesForExamType(settings, examTypeOrTaskName);
+  const singleBreak = Math.round(pomodoroBreakSecondsForDuration(single * 60) / 60);
+  if (rule.mode === 'per_items') {
+    const ratio = targetAmount / Math.max(1, rule.value);
+    const minutes = Math.max(1, Math.round(ratio * single));
+    const rounds = Math.max(1, Math.ceil(ratio));
+    const formula = rule.value === 1
+      ? `${single}分 × ${targetAmount}${unit}`
+      : `${single}分/${rule.value}${unit} × ${targetAmount}${unit}`;
+    return { minutes, rounds, breakMinutes: rounds * singleBreak, formula, isDefault };
+  }
+  const rounds = Math.max(1, rule.value);
+  const minutes = single * rounds;
+  const formula = `${single}分 × ${rounds}次`;
+  return { minutes, rounds, breakMinutes: rounds * singleBreak, formula, isDefault };
+}
+
+export function estimateRemainingFocusMinutes(plannedMinutes: number, targetAmount: number, completedAmount: number): number {
+  if (plannedMinutes <= 0 || targetAmount <= 0 || completedAmount >= targetAmount) return 0;
+  const remaining = Math.max(0, targetAmount - Math.max(0, completedAmount));
+  return Math.round((plannedMinutes * remaining) / targetAmount);
+}
+
+export function formatEstimateMinutes(minutes: number): string {
+  const total = Math.max(0, Math.round(minutes));
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  if (hours > 0 && mins > 0) return `${hours}小时${mins}分`;
+  if (hours > 0) return `${hours}小时`;
+  return `${mins}分`;
+}
 
 export function normalizeData(source?: Partial<StudyData>): StudyData {
   const base = defaultData();
@@ -125,10 +216,14 @@ function normalizeMockExams(source: unknown): MockExam[] {
 function normalizeSettings(settings: StudyData['settings']): StudyData['settings'] {
   const fallback = defaultData().settings;
   const overrides = normalizeDayTypeOverrides(settings.dayTypeOverrides);
+  const pomodoroDurations = normalizePomodoroDurations(settings.pomodoroDurations);
+  const pomodoroEstimates = normalizePomodoroEstimates(settings.pomodoroEstimates);
   return {
     startDate: settings.startDate || fallback.startDate,
     deadline: settings.deadline || fallback.deadline,
     ...(overrides ? { dayTypeOverrides: overrides } : {}),
+    ...(pomodoroDurations ? { pomodoroDurations } : {}),
+    ...(pomodoroEstimates ? { pomodoroEstimates } : {}),
   };
 }
 
@@ -137,6 +232,33 @@ function normalizeDayTypeOverrides(source: unknown): Record<string, DayScheduleT
   const entries = Object.entries(source as Record<string, unknown>)
     .filter(([date, value]) => /^\d{4}-\d{2}-\d{2}$/.test(date) && (value === 'weekday' || value === 'weekend')) as [string, DayScheduleType][];
   return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function normalizePomodoroDurations(source: unknown): Record<string, number> | undefined {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  const result: Record<string, number> = {};
+  for (const [rawKey, rawValue] of Object.entries(source as Record<string, unknown>)) {
+    const key = pomodoroExamTypeKey(rawKey);
+    const minutes = typeof rawValue === 'number' ? rawValue : Number(rawValue);
+    if (!key || !Number.isInteger(minutes) || minutes < MIN_POMODORO_MINUTES || minutes > MAX_POMODORO_MINUTES) continue;
+    result[key] = minutes;
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+
+function normalizePomodoroEstimates(source: unknown): Record<string, PomodoroEstimateRule> | undefined {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return undefined;
+  const result: Record<string, PomodoroEstimateRule> = {};
+  for (const [rawKey, rawRule] of Object.entries(source as Record<string, unknown>)) {
+    const key = pomodoroExamTypeKey(rawKey);
+    if (!key || !rawRule || typeof rawRule !== 'object' || Array.isArray(rawRule)) continue;
+    const rule = rawRule as { mode?: unknown; value?: unknown };
+    if (rule.mode !== 'rounds' && rule.mode !== 'per_items') continue;
+    const value = typeof rule.value === 'number' ? rule.value : Number(rule.value);
+    if (!Number.isInteger(value) || value < 1 || value > MAX_POMODORO_ESTIMATE_VALUE) continue;
+    result[key] = { mode: rule.mode, value };
+  }
+  return Object.keys(result).length ? result : undefined;
 }
 
 function normalizeDailyNotes(source: unknown): StudyData['dailyNotes'] {

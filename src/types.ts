@@ -8,10 +8,18 @@ export type TaskRoundStage = 1 | 2 | 3 | 4;
 export type DayScheduleType = 'weekday' | 'weekend';
 export type TaskScheduleScope = 'all' | 'weekday' | 'weekend' | 'split';
 
+export type PomodoroEstimateMode = 'rounds' | 'per_items';
+export interface PomodoroEstimateRule {
+  mode: PomodoroEstimateMode;
+  value: number;
+}
+
 export interface Settings {
   startDate: string;
   deadline: string;
   dayTypeOverrides?: Record<string, DayScheduleType>;
+  pomodoroDurations?: Record<string, number>;
+  pomodoroEstimates?: Record<string, PomodoroEstimateRule>;
 }
 
 export interface Phase {

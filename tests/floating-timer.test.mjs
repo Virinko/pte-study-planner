@@ -144,3 +144,50 @@ test('confirmed cancel closes the popup even if browser focus is rejected', asyn
   assert.equal(calls.closed, 1);
   assert.equal(api.isOpen.value, false);
 });
+
+test('pomodoro mode opens with pomodoro dimensions, updates states, and supports continueNext/openMain/finishBreak', async () => {
+  const { api, state, calls, popup, props } = fixture();
+  Object.assign(props, {
+    mode: 'pomodoro',
+    name: 'WE 写作',
+    stage: 'focus',
+    complete: false,
+    focusSaved: false,
+    paused: false,
+    roundCount: 2,
+    progressPercent: 68,
+  });
+  await nextTick();
+  await api.open('pomodoro');
+  assert.equal(calls.options.width, 274);
+  assert.equal(calls.options.height, 146);
+  assert.equal(popup.document.title, '🍅 PTE 番茄悬浮窗');
+  assert.equal(state.displayName.value, 'WE 写作 · 第 2 轮');
+  assert.equal(state.statusLabel.value, '专注中');
+  assert.equal(state.isPomodoroFinishedPhase.value, false);
+
+  // Switch to break stage
+  Object.assign(props, { stage: 'break', complete: false, focusSaved: false, paused: false });
+  await nextTick();
+  assert.equal(state.statusLabel.value, '休息中');
+  assert.equal(state.isPomodoroFinishedPhase.value, true);
+
+  calls.events.length = 0;
+  state.continueNext();
+  state.openMain();
+  state.finishBreak();
+  assert.deepEqual(calls.events, ['continueNext', 'openMain', 'finishBreak']);
+  assert.equal(calls.openerFocused, 1);
+
+  // Break complete state
+  Object.assign(props, { stage: 'break', complete: true, focusSaved: true });
+  await nextTick();
+  assert.equal(state.statusLabel.value, '休息结束');
+
+  // Switching an open popup back to stopwatch updates title and focuses without reopening
+  props.mode = 'stopwatch';
+  await nextTick();
+  assert.equal(popup.document.title, 'PTE 悬浮计时');
+  await api.open('stopwatch');
+  assert.equal(calls.focused, 1);
+});

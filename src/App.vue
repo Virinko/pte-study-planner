@@ -10,9 +10,12 @@ import SettingsPage from './SettingsPage.vue';
 import NotesPage from './NotesPage.vue';
 import AnswersPage from './AnswersPage.vue';
 import {
-  entriesToTimeLogs, examTypeFromName, frequencyTypes,
-  inferStartAt, isFamiliarity, normalizeData, normalizeStudyTimeEntries,
-  normalizeSubItem, normalizeTask, parseDailyAmount, practicePlatforms, speakingExamTypes, taskInitials,
+  DEFAULT_POMODORO_MINUTES, entriesToTimeLogs, estimateRemainingFocusMinutes, estimateTaskFocusMinutes,
+  examTypeFromName, formatEstimateMinutes, frequencyTypes,
+  inferStartAt, isFamiliarity, MAX_POMODORO_MINUTES, MIN_POMODORO_MINUTES, normalizeData, normalizeStudyTimeEntries,
+  normalizeSubItem, normalizeTask, parseDailyAmount, POMODORO_PRESET_MINUTES,
+  pomodoroBreakSecondsForDuration, pomodoroExamTypeKey, pomodoroMinutesForExamType,
+  practicePlatforms, speakingExamTypes, taskInitials,
   taskPriorityOptions, timerTypeLabels,
 } from './normalize';
 import { createOutbox } from './outbox';
@@ -25,6 +28,7 @@ const KEY = 'pte_progress_backup';
 const LEGACY_KEY = 'pte-study-planner-data';
 const TIMER_KEY = 'pte-study-planner-running-timer';
 const POMODORO_KEY = 'pte-study-planner-running-pomodoro';
+const POMODORO_AUTO_PIP_KEY = 'pte-study-planner-pomodoro-auto-pip';
 const APP_PASSWORD_KEY = 'pte_app_password';
 const UNSAVED_DRAFT_KEY = 'pte-unsaved-progress-draft';
 const UNSAVED_DRAFT_REVISION_KEY = 'pte-unsaved-progress-base-revision';
@@ -55,7 +59,6 @@ const sidebarItems: { key: (typeof tabs)[number][0]; label: string; icon: typeof
   { key: 'recall', label: '默写检查', icon: PenLine },
   { key: 'shadowing', label: '跟读练习', icon: Headphones },
 ];
-type PomodoroDurationSeconds = 5 | 1500 | 1800 | 2700;
 type PomodoroStage = 'focus' | 'break';
 
 interface RunningTimer {
@@ -79,7 +82,8 @@ interface RunningPomodoro {
   name: string;
   date: string;
   stage: PomodoroStage;
-  durationSeconds: PomodoroDurationSeconds;
+  durationSeconds: number;
+  roundCount?: number;
   focusCompletedAt?: number;
   focusSaved: boolean;
   firstStartedAt?: number;
@@ -92,23 +96,26 @@ type ReviewPlanRow = ReviewPlan & { dueDate: string; overdue: boolean };
 const studyTimeTypeLabels: Record<StudyTimeType, string> = { main: '主任务', review: '复习', mock: '模考' };
 const pomodoroDurationOptions = [
   { seconds: 5, value: 5, unit: '秒测试' },
-  { seconds: 1500, value: 25, unit: '分钟' },
-  { seconds: 1800, value: 30, unit: '分钟' },
-  { seconds: 2700, value: 45, unit: '分钟' },
-] as const satisfies readonly { seconds: PomodoroDurationSeconds; value: number; unit: string }[];
+  ...POMODORO_PRESET_MINUTES.map((minutes) => ({ seconds: minutes * 60, value: minutes, unit: '分钟' })),
+] as const;
 const showPomodoroTestDuration = false;
 const visiblePomodoroDurationOptions = pomodoroDurationOptions.filter((option) => showPomodoroTestDuration || option.seconds !== 5);
-const POMODORO_SHORT_BREAK_SECONDS = 5 * 60;
-const POMODORO_LONG_BREAK_SECONDS = 10 * 60;
 
-function pomodoroBreakSeconds(durationSeconds: PomodoroDurationSeconds) {
-  if (durationSeconds === 5) return 5;
-  return durationSeconds === 1500 ? POMODORO_SHORT_BREAK_SECONDS : POMODORO_LONG_BREAK_SECONDS;
+function isValidPomodoroDurationSeconds(seconds: number) {
+  if (seconds === 5) return true;
+  return Number.isInteger(seconds)
+    && seconds % 60 === 0
+    && seconds >= MIN_POMODORO_MINUTES * 60
+    && seconds <= MAX_POMODORO_MINUTES * 60;
 }
 
-function pomodoroBreakDurationLabel(durationSeconds: PomodoroDurationSeconds) {
+function pomodoroBreakSeconds(durationSeconds: number) {
+  return pomodoroBreakSecondsForDuration(durationSeconds);
+}
+
+function pomodoroBreakDurationLabel(durationSeconds: number) {
   if (durationSeconds === 5) return '5 秒';
-  return `${pomodoroBreakSeconds(durationSeconds) / 60} 分钟`;
+  return `${Math.round(pomodoroBreakSeconds(durationSeconds) / 60)} 分钟`;
 }
 
 function taskSummaryTarget(task: Task) {
@@ -203,16 +210,17 @@ function loadRunningPomodoro(): RunningPomodoro | null {
     const source = JSON.parse(raw) as Partial<RunningPomodoro> & { durationMinutes?: number; mode?: string; plannedSeconds?: number };
     if (!stored && source.mode !== 'pomodoro') return null;
     if (!source.taskId) return null;
-    const requestedSeconds = Number(source.durationSeconds || source.plannedSeconds || Number(source.durationMinutes || 25) * 60);
-    const durationSeconds = pomodoroDurationOptions.some((option) => option.seconds === requestedSeconds)
-      ? requestedSeconds as PomodoroDurationSeconds
-      : 1500;
+    const requestedSeconds = Number(source.durationSeconds || source.plannedSeconds || Number(source.durationMinutes || DEFAULT_POMODORO_MINUTES) * 60);
+    const durationSeconds = isValidPomodoroDurationSeconds(requestedSeconds)
+      ? requestedSeconds
+      : DEFAULT_POMODORO_MINUTES * 60;
     const stage: PomodoroStage = source.stage === 'break' ? 'break' : 'focus';
     const plannedSeconds = stage === 'break' ? pomodoroBreakSeconds(durationSeconds) : durationSeconds;
     const startedAt = Number(source.startedAt || Date.now());
     const accumulatedSeconds = Math.min(plannedSeconds, Math.max(0, Math.floor(Number(source.accumulatedSeconds || 0))));
     const paused = Boolean(source.paused);
     const firstStartedAt = Number(source.firstStartedAt || ((accumulatedSeconds > 0 || !paused) ? startedAt : 0));
+    const roundCount = Number.isInteger(source.roundCount) && (source.roundCount as number) >= 1 ? (source.roundCount as number) : 1;
     const pomodoro: RunningPomodoro = {
       entryId: source.entryId,
       taskId: source.taskId,
@@ -220,6 +228,7 @@ function loadRunningPomodoro(): RunningPomodoro | null {
       date: source.date || todayIso(),
       stage,
       durationSeconds,
+      roundCount,
       focusCompletedAt: Number(source.focusCompletedAt || 0) || undefined,
       focusSaved: Boolean(source.focusSaved),
       firstStartedAt: firstStartedAt || undefined,
@@ -350,11 +359,33 @@ let connectionVersion = 0;
 let manualSaveTimer: number | undefined;
 let activeCloudSave: Promise<boolean> | undefined;
 const showTimerModal = ref(false);
+const settingsPageRef = ref<InstanceType<typeof SettingsPage> | null>(null);
+const todayEstimateExpanded = ref(false);
 const floatingTimer = ref<InstanceType<typeof FloatingTimer> | null>(null);
+const floatingMode = ref<'stopwatch' | 'pomodoro'>('stopwatch');
 const timerSaveMessage = ref('');
 const lastTimerName = ref('');
 const lastTimerSeconds = ref(0);
+const lastPomodoroName = ref('');
+const lastPomodoroSeconds = ref(0);
 const showPomodoroModal = ref(false);
+const pomodoroSaveMessage = ref('');
+const pomodoroCustomMinutesInput = ref(String(runningPomodoro.value ? Math.round(runningPomodoro.value.durationSeconds / 60) : DEFAULT_POMODORO_MINUTES));
+const pomodoroAutoPip = ref((() => {
+  try {
+    const stored = localStorage.getItem(POMODORO_AUTO_PIP_KEY);
+    return stored === null ? true : stored === '1';
+  } catch {
+    return true;
+  }
+})());
+watch(pomodoroAutoPip, (enabled) => {
+  try {
+    localStorage.setItem(POMODORO_AUTO_PIP_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota issues for local-only UI preference.
+  }
+});
 const timerEditHours = ref('');
 const timerEditMinutes = ref('');
 const timerEditSeconds = ref('');
@@ -407,6 +438,13 @@ const detachedMockTimer = computed(() => {
   return timer?.type === 'mock' && timer.mockExamId && (timer.firstStartedAt || timer.pendingEntry)
     && !todayMockExams.value.some((exam) => exam.id === timer.mockExamId) ? timer : null;
 });
+const detachedPomodoro = computed(() => {
+  const pomodoro = runningPomodoro.value;
+  return pomodoro?.firstStartedAt
+    && !scheduledVisibleTodayCards.value.some((task) => task.id === pomodoro.taskId)
+    ? pomodoro
+    : null;
+});
 const todayTasks = computed(() => {
   const active = phase.value;
   if (!active) return [];
@@ -426,6 +464,37 @@ const runningTimerSeconds = computed(() => currentTimerSeconds());
 const pomodoroElapsedSeconds = computed(() => currentPomodoroSeconds());
 const pomodoroRemainingSeconds = computed(() => Math.max(0, pomodoroPlannedSeconds() - pomodoroElapsedSeconds.value));
 const pomodoroTask = computed(() => data.value.tasks.find((task) => task.id === runningPomodoro.value?.taskId));
+const pomodoroSelectedExamType = computed(() => pomodoroTask.value ? pomodoroExamTypeKey(pomodoroTask.value.name) : '');
+const pomodoroSelectedDefaultMinutes = computed(() => pomodoroDefaultMinutesForTask(pomodoroTask.value));
+const pomodoroCurrentMinutes = computed(() => {
+  const seconds = runningPomodoro.value?.durationSeconds ?? DEFAULT_POMODORO_MINUTES * 60;
+  return seconds === 5 ? 0 : Math.round(seconds / 60);
+});
+const pomodoroMatchesExamDefault = computed(() => pomodoroCurrentMinutes.value === pomodoroSelectedDefaultMinutes.value);
+const pomodoroFloatingProgressPercent = computed(() => {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro) return 100;
+  const planned = pomodoroPlannedSeconds();
+  if (planned <= 0) return 100;
+  if (pomodoro.stage === 'break') return pct(pomodoroElapsedSeconds.value, planned);
+  return pct(pomodoroRemainingSeconds.value, planned);
+});
+const pomodoroFloatingSubtitle = computed(() => {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro) return '';
+  const focusLabel = pomodoroDurationLabel(pomodoro.durationSeconds);
+  const breakLabel = pomodoroBreakDurationLabel(pomodoro.durationSeconds);
+  if (pomodoro.stage === 'break') {
+    if (isPomodoroComplete()) {
+      return pomodoro.focusSaved ? `已保存 ${focusLabel} · 休息已结束` : `专注已满 ${focusLabel} · 休息已结束`;
+    }
+    return pomodoro.focusSaved ? `已保存 ${focusLabel} · 休息倒计时` : `专注已满 ${focusLabel} · 休息倒计时`;
+  }
+  if (pomodoro.paused && pomodoro.firstStartedAt) {
+    return `已专注 ${Math.floor(pomodoroElapsedSeconds.value / 60)} 分钟 · 已暂停`;
+  }
+  return `专注 ${focusLabel} · 结束后休 ${breakLabel}`;
+});
 const pomodoroProgressPercent = computed(() => {
   const task = pomodoroTask.value;
   return task ? pct(taskQuestionProgress(task), taskSummaryTarget(task)) : 0;
@@ -618,10 +687,76 @@ const todayTaskGroups = computed(() => [
   completedTasks: group.rows.filter((task) => task.doneToday).length,
 })));
 const todayPomodoroTasks = computed(() => activeTodayTaskRows.value.filter((task) => task.target > 0));
+const pomodoroChipTasks = computed(() => {
+  const list = [...todayPomodoroTasks.value].sort((a, b) => Number(a.doneToday) - Number(b.doneToday));
+  const selectedId = runningPomodoro.value?.taskId;
+  if (selectedId && !list.some((task) => task.id === selectedId)) {
+    const resting = todayTaskRows.value.find((task) => task.id === selectedId);
+    if (resting) list.unshift(resting);
+  }
+  return list;
+});
+const pomodoroExamTypeCounts = computed(() => pomodoroChipTasks.value.reduce<Record<string, number>>((acc, task) => {
+  const key = pomodoroExamTypeKey(task.name);
+  acc[key] = (acc[key] || 0) + 1;
+  return acc;
+}, {}));
 const activeTodayLogTotal = computed(() => scheduledTodayTaskRows.value.reduce((sum, task) => sum + Math.max(0, task.todayCompleted), 0));
 const todayTarget = computed(() => scheduledTodayTaskRows.value.reduce((sum, task) => sum + task.dailyTarget, 0));
 const todayPercent = computed(() => pct(activeTodayLogTotal.value, todayTarget.value));
 const todayTaskRemaining = computed(() => Math.max(0, todayTarget.value - activeTodayLogTotal.value));
+const todayEstimateSummary = computed(() => {
+  const rows = scheduledVisibleTodayCards.value
+    .filter((task) => task.dailyTarget > 0)
+    .map((task) => {
+      const unit = task.trackingMode === 'itemized' ? '篇' : '题';
+      const estimate = estimateTaskFocusMinutes(data.value.settings, task.name, task.dailyTarget, unit);
+      const remainingMinutes = estimateRemainingFocusMinutes(estimate.minutes, task.dailyTarget, task.todayCompleted);
+      const actualSeconds = savedTimeSeconds('task', task.id);
+      const actualMinutes = Math.round(actualSeconds / 60);
+      const expectedSoFarMinutes = Math.max(0, estimate.minutes - remainingMinutes);
+      const paceDiffMinutes = actualMinutes > 0 && expectedSoFarMinutes > 0
+        ? actualMinutes - expectedSoFarMinutes
+        : null;
+      return {
+        task,
+        unit,
+        estimate,
+        remainingMinutes,
+        actualSeconds,
+        actualMinutes,
+        expectedSoFarMinutes,
+        paceDiffMinutes,
+      };
+    });
+  const totalMinutes = rows.reduce((sum, row) => sum + row.estimate.minutes, 0);
+  const totalBreakMinutes = rows.reduce((sum, row) => sum + row.estimate.breakMinutes, 0);
+  const totalRemainingMinutes = rows.reduce((sum, row) => sum + row.remainingMinutes, 0);
+  const totalActualSeconds = rows.reduce((sum, row) => sum + row.actualSeconds, 0);
+  const totalActualMinutes = Math.round(totalActualSeconds / 60);
+  const completedPortionMinutes = Math.max(0, totalMinutes - totalRemainingMinutes);
+  const paceDiffMinutes = totalActualMinutes > 0 && completedPortionMinutes > 0
+    ? totalActualMinutes - completedPortionMinutes
+    : null;
+  const donePercent = totalMinutes > 0 ? pct(completedPortionMinutes, totalMinutes) : 0;
+  return {
+    rows,
+    totalMinutes,
+    totalBreakMinutes,
+    totalRemainingMinutes,
+    totalActualSeconds,
+    totalActualMinutes,
+    paceDiffMinutes,
+    donePercent,
+  };
+});
+
+function openEstimateSettingsForTask(task: Task) {
+  tab.value = 'settings';
+  void nextTick(() => {
+    settingsPageRef.value?.openPomodoroDurationDialog(task);
+  });
+}
 const completedTodayTaskRows = computed(() => todayTaskRows.value.filter((task) => task.doneToday));
 
 function taskCompletionDate(task: Task) {
@@ -1839,8 +1974,55 @@ function currentPomodoroSeconds() {
   return Math.min(pomodoroPlannedSeconds(), rawPomodoroElapsedSeconds(pomodoro));
 }
 
-function pomodoroDurationLabel(durationSeconds: PomodoroDurationSeconds) {
-  return durationSeconds < 60 ? `${durationSeconds} 秒` : `${durationSeconds / 60} 分钟`;
+function pomodoroDurationLabel(durationSeconds: number) {
+  return durationSeconds < 60 ? `${durationSeconds} 秒` : `${Math.round(durationSeconds / 60)} 分钟`;
+}
+
+function formatPomodoroClock(seconds: number) {
+  const parts = durationParts(seconds);
+  if (parts.hours > 0) {
+    return `${String(parts.hours).padStart(2, '0')}:${String(parts.minutes).padStart(2, '0')}:${String(parts.seconds).padStart(2, '0')}`;
+  }
+  return `${String(parts.minutes).padStart(2, '0')}:${String(parts.seconds).padStart(2, '0')}`;
+}
+
+function pomodoroDefaultMinutesForTask(task?: Pick<Task, 'name'>) {
+  return task ? pomodoroMinutesForExamType(data.value.settings, task.name) : DEFAULT_POMODORO_MINUTES;
+}
+
+function isPomodoroActiveForTask(taskId: string) {
+  return Boolean(runningPomodoro.value?.firstStartedAt && runningPomodoro.value.taskId === taskId);
+}
+
+function isPomodoroRunningForTask(taskId: string) {
+  return Boolean(isPomodoroActiveForTask(taskId) && !runningPomodoro.value?.paused && runningPomodoro.value?.stage === 'focus' && !isPomodoroComplete());
+}
+
+function isPomodoroBreakForTask(taskId: string) {
+  return Boolean(isPomodoroActiveForTask(taskId) && runningPomodoro.value?.stage === 'break');
+}
+
+function isPomodoroPausedForTask(taskId: string) {
+  return Boolean(isPomodoroActiveForTask(taskId) && runningPomodoro.value?.paused && !isPomodoroComplete());
+}
+
+function pomodoroCardBadgeLabel(taskId: string) {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro?.firstStartedAt || pomodoro.taskId !== taskId) return '';
+  const remaining = formatPomodoroClock(pomodoroRemainingSeconds.value);
+  if (pomodoro.stage === 'break') {
+    if (isPomodoroComplete()) return '休完';
+    return `休 ${remaining}`;
+  }
+  if (isPomodoroComplete()) return '完成';
+  return remaining;
+}
+
+function pomodoroCardTooltip(task: Pick<Task, 'id' | 'name'>) {
+  if (isPomodoroActiveForTask(task.id)) {
+    return `${pomodoroExamTypeKey(task.name)} 番茄钟进行中，点击查看`;
+  }
+  return `开启 ${pomodoroExamTypeKey(task.name)} 番茄钟（默认 ${pomodoroDefaultMinutesForTask(task)} 分钟）`;
 }
 
 function preparePomodoroCompletionAlert() {
@@ -2016,76 +2198,177 @@ function pomodoroActionLabel() {
   return currentPomodoroSeconds() > 0 ? '继续专注' : '开始专注';
 }
 
-function pomodoroLaunchLabel() {
-  const pomodoro = runningPomodoro.value;
-  if (!pomodoro?.firstStartedAt) return '开始番茄钟';
-  const remaining = formatTimerDisplay(pomodoroRemainingSeconds.value);
-  if (pomodoro.stage === 'break') {
-    if (isPomodoroComplete()) return '休息已结束';
-    return pomodoro.paused ? `休息暂停 · ${remaining}` : `休息中 · ${remaining}`;
-  }
-  if (isPomodoroComplete()) return '番茄钟已完成';
-  return pomodoro.paused ? `已暂停 · ${remaining}` : remaining;
-}
-
 function pomodoroStatusMessage() {
   const pomodoro = runningPomodoro.value;
   if (!pomodoro) return '';
   if (pomodoro.stage === 'break') {
-    if (isPomodoroComplete()) return '休息已结束，保存本轮后可手动开始下一轮。';
+    if (isPomodoroComplete()) return '休息已结束，可直接继续下一轮或填写进度后保存。';
     if (pomodoro.paused) return '休息已暂停，可以随时继续。';
     return `休息一下，${pomodoroBreakDurationLabel(pomodoro.durationSeconds)}后提醒你。`;
   }
   if (isPomodoroComplete()) return '本轮专注已完成，可以填写进度后保存。';
   if (pomodoro.firstStartedAt && pomodoro.paused) return '番茄钟已暂停，可以随时继续。';
-  return '专注当下，高效完成每一题';
+  const mins = Math.round(pomodoro.durationSeconds / 60);
+  const breakLabel = pomodoroBreakDurationLabel(pomodoro.durationSeconds);
+  const examCode = pomodoroSelectedExamType.value;
+  if (pomodoro.durationSeconds === 5) return '测试模式：5 秒专注后休息 5 秒。';
+  return pomodoroMatchesExamDefault.value && examCode
+    ? `已载入 ${examCode} 预设时长（${mins} 分钟）· 结束后休息 ${breakLabel}`
+    : `本次专注 ${mins} 分钟 · 结束后自动休息 ${breakLabel}`;
 }
 
-function openPomodoro() {
-  stopPomodoroTitleFlash();
-  if (runningPomodoro.value) {
-    nowMs.value = Date.now();
-    showPomodoroModal.value = true;
-    return;
-  }
-  const task = todayPomodoroTasks.value[0];
-  if (!task) {
-    alert('今天还没有可选择的任务，请先在计划设置中添加任务。');
-    return;
-  }
+function initIdlePomodoroForTask(task: Task) {
   const timestamp = Date.now();
+  const durationMinutes = pomodoroDefaultMinutesForTask(task);
   nowMs.value = timestamp;
+  pomodoroSaveMessage.value = '';
+  pomodoroCustomMinutesInput.value = String(durationMinutes);
   runningPomodoro.value = {
     entryId: crypto.randomUUID(),
     taskId: task.id,
     name: taskDisplayName(task),
     date: todayIso(),
     stage: 'focus',
-    durationSeconds: 1500,
+    durationSeconds: durationMinutes * 60,
+    roundCount: 1,
     focusSaved: false,
     startedAt: timestamp,
     accumulatedSeconds: 0,
     paused: true,
   };
-  showPomodoroModal.value = true;
   clearPomodoroProgressDraft();
   persistRunningPomodoro();
 }
 
-function setPomodoroDuration(durationSeconds: PomodoroDurationSeconds) {
+function openPomodoro(targetTask?: Task) {
+  stopPomodoroTitleFlash();
+  pomodoroSaveMessage.value = '';
+  const current = runningPomodoro.value;
+  if (targetTask) {
+    if (current?.firstStartedAt && current.taskId !== targetTask.id) {
+      nowMs.value = Date.now();
+      showPomodoroModal.value = true;
+      alert(`请先保存或取消当前「${current.name}」番茄钟，再切换其他题型。`);
+      return;
+    }
+    if (current && current.taskId === targetTask.id) {
+      nowMs.value = Date.now();
+      pomodoroCustomMinutesInput.value = String(current.durationSeconds === 5 ? DEFAULT_POMODORO_MINUTES : Math.round(current.durationSeconds / 60));
+      showPomodoroModal.value = true;
+      return;
+    }
+    initIdlePomodoroForTask(targetTask);
+    showPomodoroModal.value = true;
+    return;
+  }
+  if (current) {
+    nowMs.value = Date.now();
+    pomodoroCustomMinutesInput.value = String(current.durationSeconds === 5 ? DEFAULT_POMODORO_MINUTES : Math.round(current.durationSeconds / 60));
+    showPomodoroModal.value = true;
+    return;
+  }
+  const task = pomodoroChipTasks.value[0] || todayPomodoroTasks.value[0];
+  if (!task) {
+    alert('今天还没有可选择的任务，请先在计划设置中添加任务。');
+    return;
+  }
+  initIdlePomodoroForTask(task);
+  showPomodoroModal.value = true;
+}
+
+function setPomodoroDuration(durationSeconds: number) {
   const pomodoro = runningPomodoro.value;
-  if (!pomodoro || pomodoro.firstStartedAt) return;
+  if (!pomodoro || pomodoro.firstStartedAt || !isValidPomodoroDurationSeconds(durationSeconds)) return;
+  pomodoroSaveMessage.value = '';
   runningPomodoro.value = { ...pomodoro, durationSeconds };
+  if (durationSeconds >= 60) {
+    pomodoroCustomMinutesInput.value = String(Math.round(durationSeconds / 60));
+  }
   persistRunningPomodoro();
+}
+
+function handlePomodoroCustomMinutesInput(raw: string) {
+  pomodoroCustomMinutesInput.value = raw;
+  const minutes = Number(raw);
+  if (Number.isInteger(minutes) && minutes >= MIN_POMODORO_MINUTES && minutes <= MAX_POMODORO_MINUTES) {
+    setPomodoroDuration(minutes * 60);
+  }
+}
+
+function saveCurrentPomodoroAsExamDefault() {
+  const pomodoro = runningPomodoro.value;
+  const key = pomodoroSelectedExamType.value;
+  if (!pomodoro || !key || pomodoro.durationSeconds < MIN_POMODORO_MINUTES * 60) return;
+  const minutes = Math.round(pomodoro.durationSeconds / 60);
+  if (minutes < MIN_POMODORO_MINUTES || minutes > MAX_POMODORO_MINUTES) return;
+  const nextDurations = { ...(data.value.settings.pomodoroDurations || {}) };
+  if (minutes === DEFAULT_POMODORO_MINUTES) delete nextDurations[key];
+  else nextDurations[key] = minutes;
+  const nextSettings: StudyData['settings'] = {
+    startDate: data.value.settings.startDate,
+    deadline: data.value.settings.deadline,
+    ...(data.value.settings.dayTypeOverrides ? { dayTypeOverrides: data.value.settings.dayTypeOverrides } : {}),
+    ...(Object.keys(nextDurations).length ? { pomodoroDurations: nextDurations } : {}),
+    ...(data.value.settings.pomodoroEstimates ? { pomodoroEstimates: data.value.settings.pomodoroEstimates } : {}),
+  };
+  saveLocal({ ...data.value, settings: nextSettings });
 }
 
 function changePomodoroTask(taskId: string) {
   const pomodoro = runningPomodoro.value;
-  const task = todayPomodoroTasks.value.find((item) => item.id === taskId);
+  const task = pomodoroChipTasks.value.find((item) => item.id === taskId) || data.value.tasks.find((item) => item.id === taskId);
   if (!pomodoro || pomodoro.firstStartedAt || !task) return;
-  runningPomodoro.value = { ...pomodoro, taskId: task.id, name: taskDisplayName(task) };
+  const defaultMinutes = pomodoroDefaultMinutesForTask(task);
+  pomodoroSaveMessage.value = '';
+  pomodoroCustomMinutesInput.value = String(defaultMinutes);
+  runningPomodoro.value = {
+    ...pomodoro,
+    taskId: task.id,
+    name: taskDisplayName(task),
+    durationSeconds: defaultMinutes * 60,
+  };
   clearPomodoroProgressDraft();
   persistRunningPomodoro();
+}
+
+function openStopwatchFloating() {
+  floatingMode.value = 'stopwatch';
+  void floatingTimer.value?.open('stopwatch');
+}
+
+async function openPomodoroFloating() {
+  if (!runningPomodoro.value) return false;
+  floatingMode.value = 'pomodoro';
+  await floatingTimer.value?.open('pomodoro');
+  return Boolean(floatingTimer.value?.isOpen);
+}
+
+function handleFloatingTick() {
+  nowMs.value = Date.now();
+  finishPomodoroIfNeeded();
+}
+
+function handleFloatingToggle() {
+  if (floatingMode.value === 'pomodoro') togglePomodoro();
+  else toggleActiveTimer();
+}
+
+function handleFloatingSave() {
+  if (floatingMode.value === 'pomodoro') savePomodoro({ fromFloating: true });
+  else saveRunningTimer();
+}
+
+function handleFloatingCancel() {
+  if (floatingMode.value === 'pomodoro') cancelPomodoro(true);
+  else cancelRunningTimer();
+}
+
+function openPomodoroMainFromFloating() {
+  stopPomodoroTitleFlash();
+  if (runningPomodoro.value) {
+    nowMs.value = Date.now();
+    showPomodoroModal.value = true;
+  }
 }
 
 function togglePomodoro() {
@@ -2094,7 +2377,9 @@ function togglePomodoro() {
   const seconds = currentPomodoroSeconds();
   const timestamp = Date.now();
   const nextPaused = !pomodoro.paused;
+  const startingFocusFromModal = !nextPaused && pomodoro.stage === 'focus' && showPomodoroModal.value;
   if (!nextPaused) preparePomodoroCompletionAlert();
+  pomodoroSaveMessage.value = '';
   nowMs.value = timestamp;
   runningPomodoro.value = {
     ...pomodoro,
@@ -2104,18 +2389,25 @@ function togglePomodoro() {
     paused: nextPaused,
   };
   persistRunningPomodoro();
+  if (startingFocusFromModal && pomodoroAutoPip.value && floatingTimer.value?.supported) {
+    void openPomodoroFloating().then((opened) => {
+      if (opened) showPomodoroModal.value = false;
+    });
+  }
 }
 
 function resetPomodoro() {
   const pomodoro = runningPomodoro.value;
   if (!pomodoro) return;
   stopPomodoroTitleFlash();
+  pomodoroSaveMessage.value = '';
   const timestamp = Date.now();
   nowMs.value = timestamp;
   runningPomodoro.value = {
     ...pomodoro,
     entryId: crypto.randomUUID(),
     stage: 'focus',
+    roundCount: 1,
     focusCompletedAt: undefined,
     focusSaved: false,
     firstStartedAt: undefined,
@@ -2136,13 +2428,33 @@ function closePomodoroModal() {
   persistRunningPomodoro();
 }
 
-function cancelPomodoro() {
+function cancelPomodoro(skipConfirm = false) {
   if (!runningPomodoro.value) return;
   const confirmMessage = runningPomodoro.value.focusSaved
     ? '确定结束当前休息吗？已保存的专注记录不会受影响。'
     : '确定取消本次番茄钟吗？不会保存专注时长和进度。';
-  if (runningPomodoro.value.firstStartedAt && !window.confirm(confirmMessage)) return;
+  if (!skipConfirm && runningPomodoro.value.firstStartedAt && !window.confirm(confirmMessage)) return;
   stopPomodoroTitleFlash();
+  lastPomodoroName.value = runningPomodoro.value.name;
+  lastPomodoroSeconds.value = 0;
+  pomodoroSaveMessage.value = runningPomodoro.value.focusSaved ? '本次休息已结束。' : '本次番茄钟已取消，未保存记录。';
+  runningPomodoro.value = null;
+  showPomodoroModal.value = false;
+  clearPomodoroProgressDraft();
+  persistRunningPomodoro();
+}
+
+function finishPomodoroBreak() {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro) return;
+  if (!pomodoro.focusSaved) {
+    savePomodoro({ fromFloating: true, finishAfterSave: true });
+    return;
+  }
+  stopPomodoroTitleFlash();
+  lastPomodoroName.value = pomodoro.name;
+  lastPomodoroSeconds.value = 0;
+  pomodoroSaveMessage.value = '本轮番茄钟已结束。';
   runningPomodoro.value = null;
   showPomodoroModal.value = false;
   clearPomodoroProgressDraft();
@@ -2159,39 +2471,16 @@ function updatePomodoroProgressInput(value: string) {
   pomodoroProgressError.value = '';
 }
 
-function savePomodoro() {
-  const pomodoro = runningPomodoro.value;
-  if (!pomodoro) return;
+function commitPomodoroFocusRecord(pomodoro: RunningPomodoro, options: { progressDelta?: number; saveTimestamp: number }) {
   const task = data.value.tasks.find((item) => item.id === pomodoro.taskId);
-  let progressDelta = 0;
-  if (task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
-    const endpoint = Number(pomodoroProgressInput.value);
-    const currentQuestion = taskQuestionProgress(task);
-    if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskSummaryTarget(task)) {
-      pomodoroProgressError.value = `请输入 ${currentQuestion} 到 ${taskSummaryTarget(task)} 之间的整数；如需回退请使用“修正进度”。`;
-      return;
-    }
-    progressDelta = endpoint - currentQuestion;
-  }
-
-  const saveTimestamp = Date.now();
-  stopPomodoroTitleFlash();
-  nowMs.value = saveTimestamp;
-  const keepBreakRunning = pomodoro.stage === 'break' && !isPomodoroComplete();
+  const progressDelta = options.progressDelta ?? 0;
   const durationSeconds = pomodoro.stage === 'break' ? pomodoro.durationSeconds : currentPomodoroSeconds();
   const saveFocusTime = durationSeconds > 0 && !pomodoro.focusSaved;
-  const endAt = new Date(pomodoro.focusCompletedAt || saveTimestamp).toISOString();
+  if (!saveFocusTime && progressDelta <= 0) return true;
+  const endAt = new Date(pomodoro.focusCompletedAt || options.saveTimestamp).toISOString();
   const startAt = pomodoro.firstStartedAt
     ? new Date(pomodoro.firstStartedAt).toISOString()
     : inferStartAt(endAt, durationSeconds);
-  if (!saveFocusTime && progressDelta <= 0) {
-    runningPomodoro.value = keepBreakRunning ? { ...pomodoro, focusSaved: true } : null;
-    showPomodoroModal.value = false;
-    clearPomodoroProgressDraft();
-    persistRunningPomodoro();
-    return;
-  }
-
   const progressDate = todayIso();
   const nextTasks = progressDelta > 0 && task
     ? data.value.tasks.map((item) => item.id === task.id ? taskWithProgressDelta(item, progressDelta) : item)
@@ -2216,7 +2505,7 @@ function savePomodoro() {
       createdAt: endAt,
     }]
     : studyTimeEntriesFromData(data.value);
-  if (!saveLocal({
+  return saveLocal({
     ...data.value,
     tasks: nextTasks,
     dailyLogs: nextDailyLogs,
@@ -2229,9 +2518,84 @@ function savePomodoro() {
       step: progressDelta && task ? manualStep(task, progressDate, progressDelta) : undefined,
     } : undefined,
     step: !saveFocusTime && progressDelta && task ? manualStep(task, progressDate, progressDelta) : undefined,
-  })) return;
+  });
+}
+
+function savePomodoro(options: { fromFloating?: boolean; finishAfterSave?: boolean } = {}) {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro) return;
+  const task = data.value.tasks.find((item) => item.id === pomodoro.taskId);
+  let progressDelta = 0;
+  if (!options.fromFloating && task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
+    const endpoint = Number(pomodoroProgressInput.value);
+    const currentQuestion = taskQuestionProgress(task);
+    if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskSummaryTarget(task)) {
+      pomodoroProgressError.value = `请输入 ${currentQuestion} 到 ${taskSummaryTarget(task)} 之间的整数；如需回退请使用“修正进度”。`;
+      return;
+    }
+    progressDelta = endpoint - currentQuestion;
+  }
+
+  const saveTimestamp = Date.now();
+  stopPomodoroTitleFlash();
+  pomodoroSaveMessage.value = '';
+  nowMs.value = saveTimestamp;
+  const keepBreakRunning = !options.finishAfterSave && pomodoro.stage === 'break' && !isPomodoroComplete();
+  const saved = commitPomodoroFocusRecord(pomodoro, { progressDelta, saveTimestamp });
+  if (!saved) {
+    pomodoroSaveMessage.value = '暂未能提交保存，本次专注记录已保留，请核对同步状态。';
+    return;
+  }
+  lastPomodoroName.value = pomodoro.name;
+  lastPomodoroSeconds.value = 0;
   runningPomodoro.value = keepBreakRunning ? { ...pomodoro, focusSaved: true } : null;
-  showPomodoroModal.value = false;
+  if (!options.fromFloating) showPomodoroModal.value = false;
+  clearPomodoroProgressDraft();
+  persistRunningPomodoro();
+}
+
+function continueNextPomodoroRound() {
+  const pomodoro = runningPomodoro.value;
+  if (!pomodoro) return;
+  if (pomodoro.stage !== 'break' && !isPomodoroComplete()) return;
+  const task = data.value.tasks.find((item) => item.id === pomodoro.taskId);
+  let progressDelta = 0;
+  if (showPomodoroModal.value && task?.trackingMode === 'count_only' && pomodoroProgressInput.value.trim()) {
+    const endpoint = Number(pomodoroProgressInput.value);
+    const currentQuestion = taskQuestionProgress(task);
+    if (!Number.isInteger(endpoint) || endpoint < currentQuestion || endpoint > taskSummaryTarget(task)) {
+      pomodoroProgressError.value = `请输入 ${currentQuestion} 到 ${taskSummaryTarget(task)} 之间的整数；如需回退请使用“修正进度”。`;
+      return;
+    }
+    progressDelta = endpoint - currentQuestion;
+  }
+  const timestamp = Date.now();
+  stopPomodoroTitleFlash();
+  pomodoroSaveMessage.value = '';
+  nowMs.value = timestamp;
+  if (!pomodoro.focusSaved || progressDelta > 0) {
+    const saved = commitPomodoroFocusRecord(pomodoro, { progressDelta, saveTimestamp: timestamp });
+    if (!saved) {
+      pomodoroSaveMessage.value = '上一轮暂未能保存，记录已保留，请先核对云端同步状态。';
+      return;
+    }
+  }
+  preparePomodoroCompletionAlert();
+  runningPomodoro.value = {
+    entryId: crypto.randomUUID(),
+    taskId: pomodoro.taskId,
+    name: pomodoro.name,
+    date: todayIso(),
+    stage: 'focus',
+    durationSeconds: pomodoro.durationSeconds,
+    roundCount: (pomodoro.roundCount || 1) + 1,
+    focusCompletedAt: undefined,
+    focusSaved: false,
+    firstStartedAt: timestamp,
+    startedAt: timestamp,
+    accumulatedSeconds: 0,
+    paused: false,
+  };
   clearPomodoroProgressDraft();
   persistRunningPomodoro();
 }
@@ -3634,18 +3998,34 @@ const settingsCallbacks = {
   <main>
     <FloatingTimer
       ref="floatingTimer"
-      :accent="runningTimer?.type === 'mock' ? '#C23B5B' : taskAccentByName(runningTimer?.name || lastTimerName)"
-      :name="runningTimer?.name || lastTimerName"
-      :seconds="formatTimerDisplay(runningTimer?.pendingEntry?.durationSeconds ?? (runningTimer ? currentTimerSeconds() : lastTimerSeconds))"
-      :paused="runningTimer?.paused ?? true"
-      :active="Boolean(runningTimer)"
-      :pending="Boolean(runningTimer?.pendingEntry)"
+      :mode="floatingMode"
+      :accent="floatingMode === 'pomodoro'
+        ? taskAccentByName(runningPomodoro?.name || lastPomodoroName)
+        : (runningTimer?.type === 'mock' ? '#C23B5B' : taskAccentByName(runningTimer?.name || lastTimerName))"
+      :name="floatingMode === 'pomodoro'
+        ? (runningPomodoro?.name || lastPomodoroName)
+        : (runningTimer?.name || lastTimerName)"
+      :seconds="floatingMode === 'pomodoro'
+        ? formatPomodoroClock(runningPomodoro ? pomodoroRemainingSeconds : lastPomodoroSeconds)
+        : formatTimerDisplay(runningTimer?.pendingEntry?.durationSeconds ?? (runningTimer ? currentTimerSeconds() : lastTimerSeconds))"
+      :paused="floatingMode === 'pomodoro' ? (runningPomodoro?.paused ?? true) : (runningTimer?.paused ?? true)"
+      :active="floatingMode === 'pomodoro' ? Boolean(runningPomodoro) : Boolean(runningTimer)"
+      :pending="floatingMode === 'pomodoro' ? false : Boolean(runningTimer?.pendingEntry)"
       :saving="false"
-      :message="timerSaveMessage"
-      @tick="nowMs = Date.now()"
-      @toggle="toggleActiveTimer"
-      @save="saveRunningTimer"
-      @cancel="cancelRunningTimer"
+      :message="floatingMode === 'pomodoro' ? pomodoroSaveMessage : timerSaveMessage"
+      :stage="runningPomodoro?.stage"
+      :complete="floatingMode === 'pomodoro' ? isPomodoroComplete() : false"
+      :focus-saved="runningPomodoro?.focusSaved ?? false"
+      :progress-percent="pomodoroFloatingProgressPercent"
+      :subtitle="pomodoroFloatingSubtitle"
+      :round-count="runningPomodoro?.roundCount ?? 1"
+      @tick="handleFloatingTick"
+      @toggle="handleFloatingToggle"
+      @save="handleFloatingSave"
+      @cancel="handleFloatingCancel"
+      @continue-next="continueNextPomodoroRound"
+      @open-main="openPomodoroMainFromFloating"
+      @finish-break="finishPomodoroBreak"
     />
     <header class="topbar">
       <div class="brand">
@@ -3745,18 +4125,6 @@ const settingsCallbacks = {
             </p>
           </div>
           <div class="dashboard-title-actions">
-            <button
-              class="pomodoro-launch"
-              :class="{
-                'is-running': Boolean(runningPomodoro?.firstStartedAt && !runningPomodoro.paused && !isPomodoroComplete()),
-                'is-paused': Boolean(runningPomodoro?.firstStartedAt && runningPomodoro.paused && !isPomodoroComplete())
-              }"
-              type="button"
-              @click="openPomodoro"
-            >
-              <Clock :size="17" stroke-width="2" aria-hidden="true" />
-              {{ pomodoroLaunchLabel() }}
-            </button>
             <button class="soft-button" type="button" @click="tab = 'settings'">修改计划</button>
             <button class="primary-action" type="button" @click="tab = 'settings'">更新完成进度</button>
           </div>
@@ -3812,6 +4180,109 @@ const settingsCallbacks = {
           <div><span>未保存的模考计时</span><h3>{{ detachedMockTimer.name }}</h3></div>
           <div class="mock-day-actions">
             <button class="timer-entry-button" type="button" @click="showTimerModal = true">查看计时</button>
+          </div>
+        </section>
+        <section v-if="detachedPomodoro" class="mock-day-panel">
+          <div><span>进行中的番茄钟</span><h3>🍅 {{ detachedPomodoro.name }} · {{ formatPomodoroClock(pomodoroRemainingSeconds) }}</h3></div>
+          <div class="mock-day-actions">
+            <button class="timer-entry-button" type="button" @click="openPomodoro()">查看番茄钟</button>
+          </div>
+        </section>
+
+        <section v-if="todayEstimateSummary.rows.length" class="today-estimate-card" aria-label="今日预计专注时长">
+          <div class="today-estimate-bar">
+            <div class="today-estimate-metrics">
+              <div class="today-estimate-primary">
+                <span class="today-estimate-icon" aria-hidden="true">🍅</span>
+                <div>
+                  <span class="today-estimate-label">今日预计专注</span>
+                  <strong class="today-estimate-value">约 {{ formatEstimateMinutes(todayEstimateSummary.totalMinutes) }}</strong>
+                </div>
+              </div>
+              <span class="today-estimate-sep" aria-hidden="true" />
+              <div class="today-estimate-stat">
+                <span class="today-estimate-label">今日已计时</span>
+                <div class="today-estimate-stat-row">
+                  <strong class="today-estimate-actual">{{ formatEstimateMinutes(todayEstimateSummary.totalActualMinutes) }}</strong>
+                  <span
+                    v-if="todayEstimateSummary.paceDiffMinutes !== null"
+                    class="today-estimate-pace"
+                    :class="todayEstimateSummary.paceDiffMinutes < 0 ? 'is-early' : todayEstimateSummary.paceDiffMinutes > 0 ? 'is-overtime' : 'is-ontrack'"
+                  >
+                    {{ todayEstimateSummary.paceDiffMinutes < 0
+                      ? `提前 ${formatEstimateMinutes(-todayEstimateSummary.paceDiffMinutes)}`
+                      : todayEstimateSummary.paceDiffMinutes > 0
+                        ? `超时 +${formatEstimateMinutes(todayEstimateSummary.paceDiffMinutes)}`
+                        : '刚好按预估' }}
+                  </span>
+                </div>
+              </div>
+              <span class="today-estimate-sep" aria-hidden="true" />
+              <div class="today-estimate-stat">
+                <span class="today-estimate-label">预计还剩</span>
+                <strong class="today-estimate-remain" :class="{ 'is-done': todayEstimateSummary.totalRemainingMinutes === 0 }">
+                  {{ todayEstimateSummary.totalRemainingMinutes === 0 ? '已全部达成' : `约 ${formatEstimateMinutes(todayEstimateSummary.totalRemainingMinutes)}` }}
+                </strong>
+              </div>
+            </div>
+
+            <div class="today-estimate-right">
+              <div class="today-estimate-progress">
+                <div class="today-estimate-progress-top">
+                  <span>覆盖 {{ todayEstimateSummary.rows.length }} 项任务</span>
+                  <strong>{{ todayEstimateSummary.donePercent }}%</strong>
+                </div>
+                <div class="today-estimate-track" aria-hidden="true">
+                  <i :class="{ 'is-done': todayEstimateSummary.donePercent >= 100 }" :style="{ width: `${todayEstimateSummary.donePercent}%` }" />
+                </div>
+              </div>
+              <button
+                type="button"
+                class="today-estimate-toggle"
+                :aria-expanded="todayEstimateExpanded"
+                @click="todayEstimateExpanded = !todayEstimateExpanded"
+              >
+                <span>{{ todayEstimateExpanded ? '收起明细' : '查看明细' }}</span>
+                <ChevronDown class="today-estimate-chevron" :class="{ 'is-open': todayEstimateExpanded }" :size="14" :stroke-width="2.2" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div v-if="todayEstimateExpanded" class="today-estimate-details">
+            <div class="today-estimate-rows">
+              <div
+                v-for="row in todayEstimateSummary.rows"
+                :key="row.task.id"
+                class="today-estimate-row"
+                :class="{ 'is-done': row.task.doneToday }"
+              >
+                <div class="today-estimate-row-left">
+                  <b class="today-estimate-code" :style="{ background: row.task.accent }">{{ row.task.initials }}</b>
+                  <span class="today-estimate-formula">{{ row.estimate.formula }}</span>
+                  <span v-if="row.estimate.isDefault" class="today-estimate-default-chip">默认估算</span>
+                  <strong class="today-estimate-eq">= {{ formatEstimateMinutes(row.estimate.minutes) }}</strong>
+                </div>
+                <div class="today-estimate-row-right">
+                  <span class="today-estimate-row-progress">进度 {{ row.task.todayCompleted }}/{{ row.task.dailyTarget }}{{ row.unit }}</span>
+                  <span class="today-estimate-row-actual">实记 {{ formatEstimateMinutes(row.actualMinutes) }}</span>
+                  <span
+                    v-if="row.paceDiffMinutes !== null && row.paceDiffMinutes !== 0"
+                    class="today-estimate-mini-pace"
+                    :class="row.paceDiffMinutes < 0 ? 'is-early' : 'is-overtime'"
+                  >
+                    {{ row.paceDiffMinutes < 0 ? `省 ${formatEstimateMinutes(-row.paceDiffMinutes)}` : `+${formatEstimateMinutes(row.paceDiffMinutes)}` }}
+                  </span>
+                  <span class="today-estimate-row-remain" :class="{ 'is-done': row.task.doneToday }">
+                    {{ row.task.doneToday ? '✓ 已达标' : `剩约 ${formatEstimateMinutes(row.remainingMinutes)}` }}
+                  </span>
+                  <button type="button" class="today-estimate-edit-link" @click="openEstimateSettingsForTask(row.task)">修改</button>
+                </div>
+              </div>
+            </div>
+            <div class="today-estimate-foot">
+              <span>纯专注预估合计约 {{ formatEstimateMinutes(todayEstimateSummary.totalMinutes) }}（不含番茄间休息；含休息约 {{ formatEstimateMinutes(todayEstimateSummary.totalMinutes + todayEstimateSummary.totalBreakMinutes) }}）</span>
+              <button type="button" class="today-estimate-settings-link" @click="tab = 'settings'">去计划设置调整预估 →</button>
+            </div>
           </div>
         </section>
 
@@ -3873,10 +4344,28 @@ const settingsCallbacks = {
                   </span>
                   <span v-else class="task-status-badge is-todo"><i aria-hidden="true" />待完成</span>
                 </div>
-                <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
-                  :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
-                  <i v-if="isTimerRunning('task', task.id)" /><Play v-else :size="11" fill="currentColor" />{{ taskTimerLabel(task.id) }}
-                </button>
+                <div class="task-timer-group">
+                  <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
+                    :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
+                    <i v-if="isTimerRunning('task', task.id)" /><Play v-else :size="11" fill="currentColor" />{{ taskTimerLabel(task.id) }}
+                  </button>
+                  <button
+                    class="task-pomodoro-btn"
+                    type="button"
+                    :class="{
+                      'is-active': isPomodoroActiveForTask(task.id),
+                      'is-running': isPomodoroRunningForTask(task.id),
+                      'is-break': isPomodoroBreakForTask(task.id),
+                      'is-paused': isPomodoroPausedForTask(task.id),
+                    }"
+                    :title="pomodoroCardTooltip(task)"
+                    :aria-label="pomodoroCardTooltip(task)"
+                    @click="openPomodoro(task)"
+                  >
+                    <span class="task-pomodoro-icon" aria-hidden="true">🍅</span>
+                    <span v-if="isPomodoroActiveForTask(task.id)" class="task-pomodoro-time">{{ pomodoroCardBadgeLabel(task.id) }}</span>
+                  </button>
+                </div>
                 <div class="task-daily">
                   <div class="task-ring">
                     <svg viewBox="0 0 40 40" width="40" height="40" fill="none" stroke-width="3.6" aria-hidden="true">
@@ -4081,10 +4570,28 @@ const settingsCallbacks = {
                   </span>
                   <span v-else class="task-status-badge is-rest">今日休息</span>
                 </div>
-                <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
-                  :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
-                  <i v-if="isTimerRunning('task', task.id)" /><Play v-else :size="11" fill="currentColor" />{{ taskTimerLabel(task.id) }}
-                </button>
+                <div class="task-timer-group">
+                  <button class="task-clock" type="button" :class="{ running: isTimerRunning('task', task.id), recorded: savedTimeSeconds('task', task.id) > 0, paused: isTimerPaused('task', task.id) }"
+                    :title="timerEntryLabel('task', task.id) + ' · 今日已保存 ' + formatDurationText(savedTimeSeconds('task', task.id))" @click="openTimer('task', task.id, taskDisplayName(task))">
+                    <i v-if="isTimerRunning('task', task.id)" /><Play v-else :size="11" fill="currentColor" />{{ taskTimerLabel(task.id) }}
+                  </button>
+                  <button
+                    class="task-pomodoro-btn"
+                    type="button"
+                    :class="{
+                      'is-active': isPomodoroActiveForTask(task.id),
+                      'is-running': isPomodoroRunningForTask(task.id),
+                      'is-break': isPomodoroBreakForTask(task.id),
+                      'is-paused': isPomodoroPausedForTask(task.id),
+                    }"
+                    :title="pomodoroCardTooltip(task)"
+                    :aria-label="pomodoroCardTooltip(task)"
+                    @click="openPomodoro(task)"
+                  >
+                    <span class="task-pomodoro-icon" aria-hidden="true">🍅</span>
+                    <span v-if="isPomodoroActiveForTask(task.id)" class="task-pomodoro-time">{{ pomodoroCardBadgeLabel(task.id) }}</span>
+                  </button>
+                </div>
                 <div class="task-daily">
                   <div class="task-ring">
                     <svg viewBox="0 0 40 40" width="40" height="40" fill="none" stroke-width="3.6" aria-hidden="true">
@@ -4528,6 +5035,7 @@ const settingsCallbacks = {
     />
 
     <SettingsPage
+      ref="settingsPageRef"
       :task-type-color="taskTypeColor"
       :task-type-soft-color="taskTypeSoftColor"
       :badge-ink="badgeInk"
@@ -4615,8 +5123,8 @@ const settingsCallbacks = {
           <p v-else-if="runningTimer.paused">已暂停，可以继续计时或修改保存时长。</p>
           <p v-else-if="runningTimer.type === 'mock'">计时中，保存后会写入 {{ runningTimer.date }} 的练习日报。</p>
           <p v-else>计时中，保存后会写入今天的学习时长。</p>
-          <button v-if="floatingTimer?.supported" class="timer-floating-button" type="button" :disabled="!runningTimer.firstStartedAt || floatingTimer.opening" @click="floatingTimer?.open()">
-            <Copy :size="14" aria-hidden="true" />{{ floatingTimer.isOpen ? '查看悬浮窗' : '悬浮计时' }}
+          <button v-if="floatingTimer?.supported" class="timer-floating-button" type="button" :disabled="!runningTimer.firstStartedAt || floatingTimer.opening" @click="openStopwatchFloating">
+            <Copy :size="14" aria-hidden="true" />{{ floatingTimer.isOpen && floatingMode === 'stopwatch' ? '查看悬浮窗' : '悬浮计时' }}
           </button>
           <p v-else class="timer-floating-note">当前浏览器不支持悬浮计时，请使用电脑端新版 Chrome。</p>
           <p v-if="floatingTimer?.openError" role="status">{{ floatingTimer.openError }}</p>
@@ -4716,18 +5224,61 @@ const settingsCallbacks = {
         <button class="modal-close-button" type="button" title="关闭番茄钟弹窗" @click="closePomodoroModal">
           <X :size="28" stroke-width="3" aria-hidden="true" />
         </button>
-        <div class="pomodoro-hero">
-          <span class="pomodoro-type"><Clock :size="18" stroke-width="2.6" aria-hidden="true" />{{ runningPomodoro.stage === 'break' ? '休息时间' : '独立番茄钟' }}</span>
+        <div class="pomodoro-hero" :class="{ 'is-break': runningPomodoro.stage === 'break' }">
+          <span class="pomodoro-type">
+            <span aria-hidden="true">{{ runningPomodoro.stage === 'break' ? '☕' : '🍅' }}</span>
+            {{ runningPomodoro.stage === 'break' ? '休息时间' : ((runningPomodoro.roundCount ?? 1) > 1 ? `番茄钟 · 第 ${runningPomodoro.roundCount} 轮` : '题型番茄钟') }}
+          </span>
           <h3>{{ runningPomodoro.name }}</h3>
-          <strong class="pomodoro-display" :class="{ 'is-complete': isPomodoroComplete() }">{{ formatTimerDisplay(pomodoroRemainingSeconds) }}</strong>
+          <strong class="pomodoro-display" :class="{ 'is-complete': isPomodoroComplete() }">{{ formatPomodoroClock(pomodoroRemainingSeconds) }}</strong>
           <p>{{ pomodoroStatusMessage() }}</p>
+          <button
+            v-if="floatingTimer?.supported"
+            class="pomodoro-floating-button"
+            type="button"
+            :disabled="floatingTimer.opening"
+            @click="openPomodoroFloating"
+          >
+            <Copy :size="14" aria-hidden="true" />{{ floatingTimer.isOpen && floatingMode === 'pomodoro' ? '查看悬浮窗' : '弹出悬浮窗' }}
+          </button>
+          <p v-else class="pomodoro-floating-note">当前浏览器不支持悬浮计时，请使用电脑端新版 Chrome。</p>
+          <p v-if="floatingTimer?.openError" class="pomodoro-floating-status" role="status">{{ floatingTimer.openError }}</p>
+          <p v-if="pomodoroSaveMessage" class="pomodoro-floating-status" role="status">{{ pomodoroSaveMessage }}</p>
         </div>
 
         <div class="pomodoro-body">
+          <section class="pomodoro-setting-block pomodoro-task-chips-block">
+            <div class="pomodoro-setting-heading">
+              <span class="pomodoro-setting-title">今天专注的任务</span>
+              <span class="pomodoro-task-chips-hint">{{ runningPomodoro.firstStartedAt ? '计时已开始，重置后可切换' : '未完成优先 · 点选自动载入专属时长' }}</span>
+            </div>
+            <div class="pomodoro-task-chips" role="group" aria-label="选择今天专注的任务">
+              <button
+                v-for="task in pomodoroChipTasks"
+                :key="task.id"
+                type="button"
+                class="pomodoro-task-chip"
+                :class="{
+                  active: runningPomodoro.taskId === task.id,
+                  'is-done': task.doneToday,
+                }"
+                :disabled="Boolean(runningPomodoro.firstStartedAt) && runningPomodoro.taskId !== task.id"
+                :title="`${task.platform} · ${taskDisplayName(task)}（${taskProgressCompleted(task)}/${taskTotalTarget(task)}）`"
+                @click="changePomodoroTask(task.id)"
+              >
+                <span class="pomodoro-chip-dot" :style="{ background: task.accent }" aria-hidden="true" />
+                <strong class="pomodoro-chip-code">{{ pomodoroExamTypeKey(task.name) }}</strong>
+                <span v-if="(pomodoroExamTypeCounts[pomodoroExamTypeKey(task.name)] || 0) > 1" class="pomodoro-chip-plat">{{ task.platform }}</span>
+                <span class="pomodoro-chip-mins">{{ pomodoroDefaultMinutesForTask(task) }}分</span>
+                <Check v-if="task.doneToday" class="pomodoro-chip-done" :size="12" :stroke-width="2.6" aria-hidden="true" />
+              </button>
+            </div>
+          </section>
+
           <section class="pomodoro-setting-block">
             <div class="pomodoro-setting-heading">
               <span class="pomodoro-setting-title">专注时长</span>
-              <span class="pomodoro-duration-design-label" aria-hidden="true"><Clock :size="15" stroke-width="2.5" />自定义时长</span>
+              <span v-if="pomodoroSelectedExamType" class="pomodoro-default-badge">{{ pomodoroSelectedExamType }} 预设：{{ pomodoroSelectedDefaultMinutes }} 分钟</span>
             </div>
             <div class="pomodoro-duration-options">
               <button
@@ -4743,19 +5294,41 @@ const settingsCallbacks = {
                 <span v-if="runningPomodoro.durationSeconds === option.seconds" class="pomodoro-duration-check"><Check :size="12" stroke-width="3.2" aria-hidden="true" /></span>
               </button>
             </div>
+            <div class="pomodoro-duration-custom-bar">
+              <label class="pomodoro-custom-inline">
+                <span>自定义</span>
+                <input
+                  type="number"
+                  inputmode="numeric"
+                  :min="MIN_POMODORO_MINUTES"
+                  :max="MAX_POMODORO_MINUTES"
+                  step="1"
+                  :value="pomodoroCustomMinutesInput"
+                  :disabled="Boolean(runningPomodoro.firstStartedAt)"
+                  aria-label="自定义专注分钟数"
+                  @input="handlePomodoroCustomMinutesInput(($event.target as HTMLInputElement).value)"
+                >
+                <span>分钟</span>
+                <small>（休 {{ pomodoroBreakDurationLabel(runningPomodoro.durationSeconds) }}）</small>
+              </label>
+              <button
+                v-if="pomodoroSelectedExamType && runningPomodoro.durationSeconds >= MIN_POMODORO_MINUTES * 60"
+                type="button"
+                class="pomodoro-save-default-btn"
+                :class="{ 'is-saved': pomodoroMatchesExamDefault }"
+                :disabled="pomodoroMatchesExamDefault"
+                @click="saveCurrentPomodoroAsExamDefault"
+              >
+                <Check v-if="pomodoroMatchesExamDefault" :size="13" :stroke-width="2.5" aria-hidden="true" />
+                {{ pomodoroMatchesExamDefault ? `已是 ${pomodoroSelectedExamType} 预设` : `设为 ${pomodoroSelectedExamType} 预设（${pomodoroCurrentMinutes}分）` }}
+              </button>
+            </div>
           </section>
 
-          <label class="pomodoro-setting-block pomodoro-task-picker">
-            <span class="pomodoro-setting-title">今天专注的任务</span>
-            <span class="select-control">
-              <Save class="pomodoro-task-icon" :size="17" stroke-width="2.4" aria-hidden="true" />
-              <select :value="runningPomodoro.taskId" :disabled="Boolean(runningPomodoro.firstStartedAt)" @change="changePomodoroTask(($event.target as HTMLSelectElement).value)">
-                <option v-for="task in todayPomodoroTasks" :key="task.id" :value="task.id">
-                  {{ task.platform }} · {{ taskDisplayName(task) }}（{{ taskProgressCompleted(task) }}/{{ taskTotalTarget(task) }}）
-                </option>
-              </select>
-              <ChevronDown class="select-control-icon" :size="16" stroke-width="2.5" aria-hidden="true" />
-            </span>
+          <label v-if="floatingTimer?.supported" class="pomodoro-auto-pip-bar">
+            <input v-model="pomodoroAutoPip" type="checkbox">
+            <span>开始专注时自动弹出悬浮窗</span>
+            <small>本机偏好</small>
           </label>
 
           <section v-if="pomodoroTask?.trackingMode === 'count_only'" class="pomodoro-setting-block pomodoro-progress-field">
@@ -4798,7 +5371,18 @@ const settingsCallbacks = {
           </section>
 
           <div class="pomodoro-control-row">
-            <button class="pomodoro-start-button" type="button" :disabled="isPomodoroComplete()" @click="togglePomodoro">
+            <button
+              v-if="runningPomodoro.stage === 'break'"
+              class="pomodoro-start-button is-continue-next"
+              type="button"
+              @click="continueNextPomodoroRound"
+            >
+              <span class="pomodoro-start-icon">
+                <Play :size="20" fill="currentColor" stroke-width="0" aria-hidden="true" />
+              </span>
+              {{ runningPomodoro.focusSaved ? '继续下一轮' : '存并继续下一轮' }}
+            </button>
+            <button v-else class="pomodoro-start-button" type="button" :disabled="isPomodoroComplete()" @click="togglePomodoro">
               <span class="pomodoro-start-icon">
                 <Pause v-if="!runningPomodoro.paused" :size="23" fill="currentColor" stroke-width="0" aria-hidden="true" />
                 <Play v-else :size="23" fill="currentColor" stroke-width="0" aria-hidden="true" />
@@ -4813,11 +5397,11 @@ const settingsCallbacks = {
         </div>
 
         <div class="pomodoro-footer-actions">
-          <button class="pomodoro-cancel-button" type="button" @click="cancelPomodoro">
+          <button class="pomodoro-cancel-button" type="button" @click="cancelPomodoro()">
             <Trash2 :size="21" stroke-width="2.4" aria-hidden="true" />
-            <span><strong>取消番茄钟</strong><small>不保存本次记录</small></span>
+            <span><strong>{{ runningPomodoro.focusSaved ? '结束休息' : '取消番茄钟' }}</strong><small>{{ runningPomodoro.focusSaved ? '专注已保存，结束当前休息' : '不保存本次记录' }}</small></span>
           </button>
-          <button class="pomodoro-save-button" type="button" @click="savePomodoro">
+          <button class="pomodoro-save-button" type="button" @click="savePomodoro()">
             <Save :size="22" stroke-width="2.4" aria-hidden="true" />
             <span>
               <strong>{{ runningPomodoro.focusSaved ? '关闭弹窗' : '保存番茄钟' }}</strong>

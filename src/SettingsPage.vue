@@ -1,9 +1,29 @@
 <script setup lang="ts">
 import { CalendarDays, Check, ChevronDown, ClipboardList, Ellipsis, Flag, Pause, RotateCcw, Trash2 } from '@lucide/vue';
-import { computed, ref, watch } from 'vue';
-import { examTypeOptions, frequencyTypes, normalizeSubItem, normalizeTask, practicePlatforms, speakingExamTypes, taskInitials, taskPriorityOptions } from './normalize';
+import { computed, nextTick, ref, watch } from 'vue';
+import {
+  DEFAULT_POMODORO_MINUTES,
+  estimateTaskFocusMinutes,
+  examTypeOptions,
+  formatEstimateMinutes,
+  frequencyTypes,
+  MAX_POMODORO_ESTIMATE_VALUE,
+  MAX_POMODORO_MINUTES,
+  MIN_POMODORO_MINUTES,
+  normalizeSubItem,
+  normalizeTask,
+  POMODORO_PRESET_MINUTES,
+  pomodoroBreakSecondsForDuration,
+  pomodoroEstimateRuleForExamType,
+  pomodoroExamTypeKey,
+  pomodoroMinutesForExamType,
+  practicePlatforms,
+  speakingExamTypes,
+  taskInitials,
+  taskPriorityOptions,
+} from './normalize';
 import { addDays, passProgress, resizePasses, buildSchedule, daysBetweenInclusive, isTaskManualDailyAmount, pct, taskCurrentRound, taskPlannedAmounts, taskProgressCompleted, taskRoundCompleted, taskRoundDeadlines, taskRoundPlanEndDate, taskScheduleForecast, taskScheduleScope, taskTotalTarget } from './planner';
-import type { FrequencyType, Phase, PhaseSchedule, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
+import type { FrequencyType, Phase, PhaseSchedule, PomodoroEstimateMode, PracticePlatform, StudyData, SubItem, Task, TaskRoundHistoryEntry, TrackingMode } from './types';
 
 type TodayTargetDiffRow = { task: Task; current: number; latest: number };
 
@@ -86,13 +106,153 @@ const mockSchedules = computed(() => props.phaseProgress.map(phase => {
 }));
 
 const taskMenu = ref<{ id: string; trigger: HTMLButtonElement; above: boolean } | null>(null);
+const pomodoroDurationDialog = ref<HTMLDialogElement | null>(null);
+const pomodoroDialogTaskId = ref('');
+const pomodoroDialogExamType = ref('');
+const pomodoroDialogTaskLabel = ref('');
+const pomodoroDialogTaskUnit = ref<'篇' | '题'>('题');
+const pomodoroDialogMinutes = ref(String(DEFAULT_POMODORO_MINUTES));
+const pomodoroDialogEstimateMode = ref<PomodoroEstimateMode>('rounds');
+const pomodoroDialogEstimateValue = ref('1');
+const pomodoroDialogError = ref('');
+
+const pomodoroDialogTask = computed(() => props.data.tasks.find((task) => task.id === pomodoroDialogTaskId.value));
+
+const pomodoroDialogParsedMinutes = computed(() => {
+  const value = Number(pomodoroDialogMinutes.value);
+  return Number.isInteger(value) && value >= MIN_POMODORO_MINUTES && value <= MAX_POMODORO_MINUTES ? value : null;
+});
+
+const pomodoroDialogParsedEstimateValue = computed(() => {
+  const value = Number(pomodoroDialogEstimateValue.value);
+  return Number.isInteger(value) && value >= 1 && value <= MAX_POMODORO_ESTIMATE_VALUE ? value : null;
+});
+
+const pomodoroDialogFormValid = computed(() => pomodoroDialogParsedMinutes.value !== null && pomodoroDialogParsedEstimateValue.value !== null);
+
+const pomodoroDialogBreakMinutes = computed(() => {
+  const minutes = pomodoroDialogParsedMinutes.value ?? DEFAULT_POMODORO_MINUTES;
+  return Math.round(pomodoroBreakSecondsForDuration(minutes * 60) / 60);
+});
+
+const pomodoroDialogPreview = computed(() => {
+  const task = pomodoroDialogTask.value;
+  const key = pomodoroDialogExamType.value;
+  const minutes = pomodoroDialogParsedMinutes.value;
+  const value = pomodoroDialogParsedEstimateValue.value;
+  if (!task || !key || minutes === null || value === null) return null;
+  const targetPhase = props.phaseProgress.find((phase) => phase.id === task.phaseId) || props.phaseProgress[0];
+  if (!targetPhase) return null;
+  const amounts = taskPlannedAmounts(task, targetPhase, props.currentDate, props.data.settings.dayTypeOverrides);
+  const draftSettings = {
+    pomodoroDurations: { [key]: minutes },
+    pomodoroEstimates: { [key]: { mode: pomodoroDialogEstimateMode.value, value } },
+  };
+  const unit = pomodoroDialogTaskUnit.value;
+  return {
+    weekdayAmount: amounts.weekday,
+    weekendAmount: amounts.weekend,
+    weekdayEstimate: estimateTaskFocusMinutes(draftSettings, key, amounts.weekday, unit),
+    weekendEstimate: estimateTaskFocusMinutes(draftSettings, key, amounts.weekend, unit),
+  };
+});
+
+function taskPomodoroMinutes(task: Task) {
+  return pomodoroMinutesForExamType(props.data.settings, task.name);
+}
+
+function isCustomTaskPomodoro(task: Task) {
+  const { hasCustomDuration, hasCustomRule } = pomodoroEstimateRuleForExamType(props.data.settings, task.name);
+  return hasCustomDuration || hasCustomRule;
+}
+
+function openPomodoroDurationDialog(task: Task) {
+  const key = pomodoroExamTypeKey(task.name);
+  if (!key) return;
+  const { rule } = pomodoroEstimateRuleForExamType(props.data.settings, task.name);
+  pomodoroDialogTaskId.value = task.id;
+  pomodoroDialogExamType.value = key;
+  pomodoroDialogTaskLabel.value = `${task.platform} · ${props.taskDisplayName(task)}`;
+  pomodoroDialogTaskUnit.value = task.trackingMode === 'itemized' ? '篇' : '题';
+  pomodoroDialogMinutes.value = String(taskPomodoroMinutes(task));
+  pomodoroDialogEstimateMode.value = rule.mode;
+  pomodoroDialogEstimateValue.value = String(rule.value);
+  pomodoroDialogError.value = '';
+  void nextTick(() => {
+    if (pomodoroDurationDialog.value && !pomodoroDurationDialog.value.open) {
+      pomodoroDurationDialog.value.showModal();
+    }
+  });
+}
+
+function selectPomodoroEstimateMode(mode: PomodoroEstimateMode) {
+  if (pomodoroDialogEstimateMode.value === mode) return;
+  pomodoroDialogEstimateMode.value = mode;
+  pomodoroDialogError.value = '';
+  if (mode === 'rounds') {
+    pomodoroDialogEstimateValue.value = '1';
+    return;
+  }
+  const task = pomodoroDialogTask.value;
+  if (task && task.trackingMode !== 'itemized') {
+    const targetPhase = props.phaseProgress.find((phase) => phase.id === task.phaseId) || props.phaseProgress[0];
+    const amounts = targetPhase
+      ? taskPlannedAmounts(task, targetPhase, props.currentDate, props.data.settings.dayTypeOverrides)
+      : { weekday: 0, weekend: 0 };
+    const suggested = amounts.weekday || amounts.weekend || 10;
+    pomodoroDialogEstimateValue.value = String(Math.min(MAX_POMODORO_ESTIMATE_VALUE, Math.max(1, suggested)));
+  } else {
+    pomodoroDialogEstimateValue.value = '1';
+  }
+}
+
+function closePomodoroDurationDialog() {
+  pomodoroDurationDialog.value?.close();
+  pomodoroDialogTaskId.value = '';
+  pomodoroDialogExamType.value = '';
+  pomodoroDialogError.value = '';
+}
+
+function savePomodoroDurationDialog() {
+  const key = pomodoroDialogExamType.value;
+  if (!key) return;
+  const minutes = pomodoroDialogParsedMinutes.value;
+  const estimateValue = pomodoroDialogParsedEstimateValue.value;
+  if (minutes === null) {
+    pomodoroDialogError.value = `单次时长请输入 ${MIN_POMODORO_MINUTES} 到 ${MAX_POMODORO_MINUTES} 之间的整数分钟。`;
+    return;
+  }
+  if (estimateValue === null) {
+    pomodoroDialogError.value = `预估数量请输入 1 到 ${MAX_POMODORO_ESTIMATE_VALUE} 之间的整数。`;
+    return;
+  }
+  const nextDurations = { ...(props.data.settings.pomodoroDurations || {}) };
+  if (minutes === DEFAULT_POMODORO_MINUTES) delete nextDurations[key];
+  else nextDurations[key] = minutes;
+
+  const nextEstimates = { ...(props.data.settings.pomodoroEstimates || {}) };
+  if (pomodoroDialogEstimateMode.value === 'rounds' && estimateValue === 1) delete nextEstimates[key];
+  else nextEstimates[key] = { mode: pomodoroDialogEstimateMode.value, value: estimateValue };
+
+  const settings: StudyData['settings'] = {
+    startDate: props.data.settings.startDate,
+    deadline: props.data.settings.deadline,
+    ...(props.data.settings.dayTypeOverrides ? { dayTypeOverrides: props.data.settings.dayTypeOverrides } : {}),
+    ...(Object.keys(nextDurations).length ? { pomodoroDurations: nextDurations } : {}),
+    ...(Object.keys(nextEstimates).length ? { pomodoroEstimates: nextEstimates } : {}),
+  };
+  if (!props.saveLocal({ ...props.data, settings })) return;
+  closePomodoroDurationDialog();
+}
+
+defineExpose({ openPomodoroDurationDialog });
 
 function toggleTaskMenu(id: string, event: MouseEvent) {
   const trigger = event.currentTarget as HTMLButtonElement;
   const bounds = trigger.getBoundingClientRect();
   const spaceBelow = window.innerHeight - bounds.bottom;
   taskMenu.value = taskMenu.value?.id === id ? null : {
-    id, trigger, above: spaceBelow < 150 && bounds.top > spaceBelow,
+    id, trigger, above: spaceBelow < 196 && bounds.top > spaceBelow,
   };
 }
 
@@ -180,19 +340,22 @@ const savedDailyAmountForecasts = computed(() => Object.fromEntries(taskGroups.v
   }))));
 
 function computePhaseWorkload(group: { phase: PhaseSchedule; tasks: Task[] }) {
-  const weekday = { tasks: 0, nonSpeaking: 0, speaking: 0 };
-  const weekend = { tasks: 0, nonSpeaking: 0, speaking: 0 };
+  const weekday = { tasks: 0, nonSpeaking: 0, speaking: 0, estimatedMinutes: 0 };
+  const weekend = { tasks: 0, nonSpeaking: 0, speaking: 0, estimatedMinutes: 0 };
   for (const task of group.tasks) {
     if (props.isTaskCompletedOverall(task)) continue;
     const amounts = taskPlannedAmounts(task, group.phase, props.currentDate, props.data.settings.dayTypeOverrides);
     const isSpeaking = speakingExamTypes.has(taskInitials(task.name));
+    const unit = task.trackingMode === 'itemized' ? '篇' : '题';
     if (amounts.weekday > 0) {
       weekday.tasks += 1;
+      weekday.estimatedMinutes += estimateTaskFocusMinutes(props.data.settings, task.name, amounts.weekday, unit).minutes;
       if (isSpeaking) weekday.speaking += amounts.weekday;
       else weekday.nonSpeaking += amounts.weekday;
     }
     if (amounts.weekend > 0) {
       weekend.tasks += 1;
+      weekend.estimatedMinutes += estimateTaskFocusMinutes(props.data.settings, task.name, amounts.weekend, unit).minutes;
       if (isSpeaking) weekend.speaking += amounts.weekend;
       else weekend.nonSpeaking += amounts.weekend;
     }
@@ -213,6 +376,7 @@ function computePhaseWorkload(group: { phase: PhaseSchedule; tasks: Task[] }) {
       speakingPercent: weekendTotal ? 100 - pct(weekend.nonSpeaking, weekendTotal) : 0,
     },
     weeklyTotal: weekdayTotal * 5 + weekendTotal * 2,
+    weeklyEstimatedMinutes: weekday.estimatedMinutes * 5 + weekend.estimatedMinutes * 2,
   };
 }
 
@@ -772,7 +936,10 @@ function taskLastStudyDate(task: Task) {
               <strong>工作日 vs 周末 · 每日负荷概览</strong>
               <span>实时汇总进行中题型，方便核对工作日是否过满、周末口语配比是否足够</span>
             </div>
-            <span class="schedule-load-weekly">每周合计 {{ workloadSummaryByPhase[group.phase.id].weeklyTotal }} 题/篇</span>
+            <div class="schedule-load-weekly-group">
+              <span class="schedule-load-weekly">每周合计 {{ workloadSummaryByPhase[group.phase.id].weeklyTotal }} 题/篇</span>
+              <span v-if="workloadSummaryByPhase[group.phase.id].weeklyEstimatedMinutes > 0" class="schedule-load-weekly-time">每周预计约 {{ formatEstimateMinutes(workloadSummaryByPhase[group.phase.id].weeklyEstimatedMinutes) }}</span>
+            </div>
           </div>
           <div class="schedule-load-grid">
             <article class="schedule-load-card">
@@ -780,6 +947,10 @@ function taskLastStudyDate(task: Task) {
                 <span class="schedule-scope-chip is-weekday">工作日（周一～周五）</span>
                 <small>{{ workloadSummaryByPhase[group.phase.id].weekday.tasks }} 项任务</small>
                 <strong>每日 {{ workloadSummaryByPhase[group.phase.id].weekday.total }} <small>题/篇</small></strong>
+              </div>
+              <div v-if="workloadSummaryByPhase[group.phase.id].weekday.estimatedMinutes > 0" class="schedule-load-estimate">
+                <span><span aria-hidden="true">🍅</span> 每日预计专注时长</span>
+                <strong>约 {{ formatEstimateMinutes(workloadSummaryByPhase[group.phase.id].weekday.estimatedMinutes) }}</strong>
               </div>
               <div class="schedule-load-bar" aria-hidden="true">
                 <i class="is-other" :style="{ width: `${workloadSummaryByPhase[group.phase.id].weekday.nonSpeakingPercent}%` }" />
@@ -795,6 +966,10 @@ function taskLastStudyDate(task: Task) {
                 <span class="schedule-scope-chip is-weekend">周末（周六～周日）</span>
                 <small>{{ workloadSummaryByPhase[group.phase.id].weekend.tasks }} 项任务</small>
                 <strong>每日 {{ workloadSummaryByPhase[group.phase.id].weekend.total }} <small>题/篇</small></strong>
+              </div>
+              <div v-if="workloadSummaryByPhase[group.phase.id].weekend.estimatedMinutes > 0" class="schedule-load-estimate">
+                <span><span aria-hidden="true">🍅</span> 每日预计专注时长</span>
+                <strong>约 {{ formatEstimateMinutes(workloadSummaryByPhase[group.phase.id].weekend.estimatedMinutes) }}</strong>
               </div>
               <div class="schedule-load-bar" aria-hidden="true">
                 <i class="is-other" :style="{ width: `${workloadSummaryByPhase[group.phase.id].weekend.nonSpeakingPercent}%` }" />
@@ -944,6 +1119,10 @@ function taskLastStudyDate(task: Task) {
                 <Ellipsis :size="20" aria-hidden="true" />
               </button>
               <div v-if="taskMenu?.id === task.id" class="task-action-menu" :class="{ above: taskMenu.above }" @click.capture="closeTaskMenu">
+                <button type="button" class="task-action-pomodoro" @click="openPomodoroDurationDialog(task)">
+                  <span class="task-action-pomodoro-label"><span aria-hidden="true">🍅</span>番茄钟时长</span>
+                  <span class="task-action-pomodoro-pill" :class="{ 'is-custom': isCustomTaskPomodoro(task) }">{{ taskPomodoroMinutes(task) }}分</span>
+                </button>
                 <button type="button" @click="restartSingleTask(task)"><RotateCcw :size="15" aria-hidden="true" />重新开始</button>
                 <button v-if="!isTaskCompletedOverall(task)" type="button" @click="shelveTask(task)"><Pause :size="15" aria-hidden="true" />暂不安排</button>
                 <button class="task-delete" type="button" @click="deleteTask(task.id)"><Trash2 :size="15" aria-hidden="true" />删除任务</button>
@@ -1099,5 +1278,118 @@ function taskLastStudyDate(task: Task) {
       </div>
       <button class="danger-restart-button" type="button" :disabled="!data.tasks.length" @click="restartStudyPlan">进度归零并重新开始</button>
     </section>
+
+    <dialog ref="pomodoroDurationDialog" class="modal-box settings-dialog pomodoro-duration-dialog" aria-labelledby="pomodoro-duration-dialog-title" @close="pomodoroDialogExamType = ''; pomodoroDialogTaskId = ''">
+      <form v-if="pomodoroDialogExamType" @submit.prevent="savePomodoroDurationDialog">
+        <header>
+          <button class="modal-close-button" type="button" aria-label="关闭弹窗" @click="closePomodoroDurationDialog">×</button>
+          <span class="settings-eyebrow">计划设置 · 番茄钟与时长预估</span>
+          <h3 id="pomodoro-duration-dialog-title">设置 {{ pomodoroDialogExamType }} 番茄钟与预估</h3>
+          <p>{{ pomodoroDialogTaskLabel }} · 按题型云端同步</p>
+        </header>
+        <div class="settings-dialog-body">
+          <div class="pomodoro-preset-picker">
+            <div class="pomodoro-preset-picker-head">
+              <span>1. 单次番茄时长</span>
+              <small>完成后自动休息 {{ pomodoroDialogBreakMinutes }} 分钟</small>
+            </div>
+            <div class="pomodoro-preset-grid" role="group" aria-label="快捷时长">
+              <button
+                v-for="minutes in POMODORO_PRESET_MINUTES"
+                :key="minutes"
+                type="button"
+                :aria-pressed="pomodoroDialogParsedMinutes === minutes"
+                @click="pomodoroDialogMinutes = String(minutes); pomodoroDialogError = ''"
+              >
+                {{ minutes }}分
+              </button>
+            </div>
+          </div>
+
+          <div class="pomodoro-custom-row">
+            <label class="pomodoro-custom-field">
+              <span>自定义分钟</span>
+              <input
+                v-model="pomodoroDialogMinutes"
+                type="number"
+                inputmode="numeric"
+                :min="MIN_POMODORO_MINUTES"
+                :max="MAX_POMODORO_MINUTES"
+                step="1"
+                required
+                @input="pomodoroDialogError = ''"
+              >
+              <span>分钟</span>
+            </label>
+            <button
+              type="button"
+              class="pomodoro-default-reset-link"
+              @click="pomodoroDialogMinutes = String(DEFAULT_POMODORO_MINUTES); pomodoroDialogError = ''"
+            >
+              恢复默认 {{ DEFAULT_POMODORO_MINUTES }} 分
+            </button>
+          </div>
+
+          <div class="pomodoro-estimate-section">
+            <div class="pomodoro-preset-picker-head">
+              <span>2. 每日总时长预估方式</span>
+              <small>用于汇总今日与负荷预估</small>
+            </div>
+            <div class="pomodoro-estimate-mode-grid" role="group" aria-label="预估方式">
+              <button
+                type="button"
+                :aria-pressed="pomodoroDialogEstimateMode === 'rounds'"
+                @click="selectPomodoroEstimateMode('rounds')"
+              >
+                <strong>按固定次数</strong>
+                <small>如 FIB-RW 每天 1 次</small>
+              </button>
+              <button
+                type="button"
+                :aria-pressed="pomodoroDialogEstimateMode === 'per_items'"
+                @click="selectPomodoroEstimateMode('per_items')"
+              >
+                <strong>按题量/篇数折算</strong>
+                <small>如 WE 每 1 篇 = 1 次</small>
+              </button>
+            </div>
+
+            <div class="pomodoro-custom-row">
+              <label class="pomodoro-custom-field">
+                <span>{{ pomodoroDialogEstimateMode === 'rounds' ? '每天预计执行' : '每' }}</span>
+                <input
+                  v-model="pomodoroDialogEstimateValue"
+                  type="number"
+                  inputmode="numeric"
+                  min="1"
+                  :max="MAX_POMODORO_ESTIMATE_VALUE"
+                  step="1"
+                  required
+                  @input="pomodoroDialogError = ''"
+                >
+                <span>{{ pomodoroDialogEstimateMode === 'rounds' ? '次番茄' : `${pomodoroDialogTaskUnit} ≈ 1 个番茄` }}</span>
+              </label>
+            </div>
+
+            <div v-if="pomodoroDialogPreview" class="pomodoro-estimate-preview" aria-live="polite">
+              <div>
+                <span>工作日预计（{{ pomodoroDialogPreview.weekdayAmount > 0 ? `${pomodoroDialogPreview.weekdayAmount} ${pomodoroDialogTaskUnit}` : '休息' }}）</span>
+                <strong>{{ pomodoroDialogPreview.weekdayAmount > 0 ? formatEstimateMinutes(pomodoroDialogPreview.weekdayEstimate.minutes) : '不计入' }}</strong>
+              </div>
+              <div>
+                <span>周末预计（{{ pomodoroDialogPreview.weekendAmount > 0 ? `${pomodoroDialogPreview.weekendAmount} ${pomodoroDialogTaskUnit}` : '休息' }}）</span>
+                <strong>{{ pomodoroDialogPreview.weekendAmount > 0 ? formatEstimateMinutes(pomodoroDialogPreview.weekendEstimate.minutes) : '不计入' }}</strong>
+              </div>
+            </div>
+          </div>
+
+          <p v-if="pomodoroDialogError" class="correction-error" role="alert">{{ pomodoroDialogError }}</p>
+        </div>
+        <div class="settings-actions">
+          <button class="ghost" type="button" @click="closePomodoroDurationDialog">取消</button>
+          <button class="primary" type="submit" :disabled="!pomodoroDialogFormValid">保存预设</button>
+        </div>
+      </form>
+    </dialog>
   </section>
 </template>
