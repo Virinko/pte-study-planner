@@ -3723,6 +3723,20 @@ function reviewPlanTaskName(plan: ReviewPlan) {
   return task ? taskDisplayName(task) : plan.taskName;
 }
 
+function reviewPlanExamType(plan: ReviewPlan) {
+  if (plan.examType) return plan.examType;
+  const task = data.value.tasks.find((item) => item.id === plan.taskId);
+  return taskInitials(task?.name || plan.taskName);
+}
+
+function reviewPlanSubtitle(plan: ReviewPlan) {
+  const fullName = reviewPlanTaskName(plan);
+  const examType = reviewPlanExamType(plan);
+  const prefix = `${examType} `;
+  if (fullName.startsWith(prefix)) return fullName.slice(prefix.length);
+  return fullName === examType ? '' : fullName;
+}
+
 function isItemizedReviewPlan(plan: ReviewPlan) {
   return (plan.subItemIds?.length || 0) > 0;
 }
@@ -5276,7 +5290,7 @@ const settingsCallbacks = {
               <h3>今日待复习</h3>
             </div>
             <div v-if="todayReviewPlans.length" class="review-list">
-              <article v-for="plan in todayReviewPlans" :key="plan.id" class="review-task-card" :class="{ 'itemized-review-card': isItemizedReviewPlan(plan), 'custom-review-card': isCustomReviewPlan(plan), 'is-done': isCustomReviewPlan(plan) && plan.completed >= plan.target }">
+              <article v-for="plan in todayReviewPlans" :key="plan.id" class="review-task-card" :class="{ 'itemized-review-card': isItemizedReviewPlan(plan), 'custom-review-card': isCustomReviewPlan(plan), 'count-review-card': !isItemizedReviewPlan(plan) && !isCustomReviewPlan(plan), 'is-done': !isItemizedReviewPlan(plan) && plan.target > 0 && plan.completed >= plan.target }">
                 <div v-if="isCustomReviewPlan(plan)" class="custom-review-row">
                   <label class="custom-review-check">
                     <input
@@ -5321,22 +5335,32 @@ const settingsCallbacks = {
                   </div>
                   <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
                 </header>
-                <div v-else class="review-card-head">
-                  <div class="review-card-info">
-                    <div class="review-card-titleline">
-                      <strong>{{ reviewPlanTaskName(plan) }}</strong>
-                      <button class="timer-entry-button compact" :class="{ 'is-running': isTimerRunning('review', plan.id), 'is-paused': isTimerPaused('review', plan.id) }" type="button" @click="openTimer('review', plan.id, reviewPlanTaskName(plan), plan.taskId)">{{ timerEntryLabel('review', plan.id) }}</button>
-                      <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
-                    </div>
-                  </div>
-                  <div class="review-card-meta">
-                    <div class="review-card-dates">
-                      <small>{{ plan.sourceDate }} 登记</small>
-                      <small>{{ plan.dueDate }} 应完成</small>
-                    </div>
+                <header v-else class="review-count-head">
+                  <div class="review-card-titleline">
+                    <span class="review-exam-badge" :style="{ background: taskTypeColor(reviewPlanExamType(plan)) }">{{ reviewPlanExamType(plan) }}</span>
+                    <strong v-if="reviewPlanSubtitle(plan)">{{ reviewPlanSubtitle(plan) }}</strong>
                     <span class="review-status" :class="plan.completed >= plan.target ? 'status-ok' : plan.overdue ? 'status-overdue' : 'status-warn'">{{ plan.completed >= plan.target ? '已完成' : plan.overdue ? '已逾期' : '待完成' }}</span>
                   </div>
-                </div>
+                  <div class="review-itemized-dates">
+                    <time :datetime="plan.sourceDate">{{ formatForecastDate(plan.sourceDate) }}登记</time>
+                    ·
+                    <time :datetime="plan.dueDate">{{ formatForecastDate(plan.dueDate, plan.sourceDate.slice(0, 4) !== plan.dueDate.slice(0, 4)) }}应完成</time>
+                    <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">· {{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
+                  </div>
+                  <div class="review-itemized-tools">
+                    <button class="timer-entry-button compact" :class="{ 'is-running': isTimerRunning('review', plan.id), 'is-paused': isTimerPaused('review', plan.id) }" type="button" @click="openTimer('review', plan.id, reviewPlanTaskName(plan), plan.taskId)">{{ timerEntryLabel('review', plan.id) }}</button>
+                    <div class="review-more" @keydown.esc="closeReviewMenu">
+                      <button type="button" class="review-more-trigger" :aria-label="`${reviewPlanTaskName(plan)}的更多操作`"
+                        :aria-expanded="reviewMenu?.id === plan.id" @click="toggleReviewMenu(plan.id, $event)">
+                        <Ellipsis :size="19" aria-hidden="true" />
+                      </button>
+                      <button v-if="reviewMenu?.id === plan.id" type="button" class="review-delete-plan"
+                        @click="closeReviewMenu(); deleteReviewPlan(reviewPlanDate(plan), plan.id)">
+                        <Trash2 :size="15" aria-hidden="true" />删除计划及关联复习记录
+                      </button>
+                    </div>
+                  </div>
+                </header>
                 <div v-if="isItemizedReviewPlan(plan)" class="review-card-body itemized-review-card-body">
                   <div class="review-itemized-progress">
                     <strong>{{ plan.completed }} / {{ plan.target }} 篇</strong>
@@ -5356,27 +5380,38 @@ const settingsCallbacks = {
                     </div>
                   </div>
                 </div>
-                <div v-else-if="!isCustomReviewPlan(plan)" class="review-card-body">
-                  <div class="review-card-progress-row">
-                    <label class="review-target-input">计划
-                      <input type="number" min="0" :value="plan.target" @input="setReviewTarget(reviewPlanDate(plan), plan, ($event.target as HTMLInputElement).value)">
-                    </label>
-                    <span class="today-progress-cell review-progress-cell">
-                      <span class="progress-meta"><strong>{{ plan.completed }} / {{ plan.target }} 题</strong><b>{{ pct(plan.completed, plan.target) }}%</b></span>
-                      <span class="progress-track"><i :style="{ width: `${pct(plan.completed, plan.target)}%`, background: '#7a3ed2' }" /></span>
-                    </span>
+                <div v-else-if="!isCustomReviewPlan(plan)" class="review-card-body count-review-card-body">
+                  <div class="review-itemized-progress">
+                    <strong>{{ plan.completed }} / {{ plan.target }} 题</strong>
+                    <span class="progress-track"><i :style="{ width: `${pct(plan.completed, plan.target)}%`, background: plan.target > 0 && plan.completed >= plan.target ? '#10994b' : '#7a3ed2' }" /></span>
+                    <b>{{ pct(plan.completed, plan.target) }}%</b>
                   </div>
                   <div class="review-card-controls-row">
-                    <div class="row-actions review-actions">
-                      <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, -reviewAmount(plan.id))">
-                        <Minus :size="16" stroke-width="2.6" aria-hidden="true" />
-                      </button>
-                      <input aria-label="调整步长" type="number" min="0" :value="reviewAmount(plan.id)" @input="setReviewAmount(plan.id, ($event.target as HTMLInputElement).value)">
-                      <button type="button" @click="addReviewProgress(reviewPlanDate(plan), plan, reviewAmount(plan.id))">
-                        <Plus :size="16" stroke-width="2.6" aria-hidden="true" />
+                    <label class="review-target-input">
+                      <span>计划</span>
+                      <input type="number" min="0" :value="plan.target" @input="setReviewTarget(reviewPlanDate(plan), plan, ($event.target as HTMLInputElement).value)">
+                      <span>题</span>
+                    </label>
+                    <div class="review-count-actions">
+                      <div class="review-stepper">
+                        <button type="button" aria-label="减少复习进度" @click="addReviewProgress(reviewPlanDate(plan), plan, -reviewAmount(plan.id))">
+                          <Minus :size="15" stroke-width="2.5" aria-hidden="true" />
+                        </button>
+                        <input aria-label="调整步长" type="number" min="0" :value="reviewAmount(plan.id)" @input="setReviewAmount(plan.id, ($event.target as HTMLInputElement).value)">
+                        <button type="button" aria-label="增加复习进度" @click="addReviewProgress(reviewPlanDate(plan), plan, reviewAmount(plan.id))">
+                          <Plus :size="15" stroke-width="2.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                      <button
+                        class="review-quick-complete"
+                        type="button"
+                        :disabled="plan.target <= 0 || plan.completed >= plan.target"
+                        @click="addReviewProgress(reviewPlanDate(plan), plan, Math.max(0, plan.target - plan.completed))"
+                      >
+                        <Check :size="14" stroke-width="2.6" aria-hidden="true" />
+                        <span>{{ plan.target > 0 && plan.completed >= plan.target ? '已完成' : '一键完成' }}</span>
                       </button>
                     </div>
-                    <button class="text-danger-button" type="button" @click="deleteReviewPlan(reviewPlanDate(plan), plan.id)">删除</button>
                   </div>
                 </div>
               </article>
