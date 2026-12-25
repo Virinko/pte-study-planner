@@ -5306,7 +5306,16 @@ const settingsCallbacks = {
                   <div class="custom-review-actions">
                     <small v-if="savedTimeSeconds('review', plan.id) > 0" class="review-saved-time">{{ formatDurationText(savedTimeSeconds('review', plan.id)) }}</small>
                     <button class="timer-entry-button compact" :class="{ 'is-running': isTimerRunning('review', plan.id), 'is-paused': isTimerPaused('review', plan.id) }" type="button" @click="openTimer('review', plan.id, reviewPlanTaskName(plan), plan.taskId)">{{ timerEntryLabel('review', plan.id) }}</button>
-                    <button class="text-danger-button" type="button" @click="deleteReviewPlan(reviewPlanDate(plan), plan.id)">删除</button>
+                    <div class="review-more" @keydown.esc="closeReviewMenu">
+                      <button type="button" class="review-more-trigger" :aria-label="`${reviewPlanTaskName(plan)}的更多操作`"
+                        :aria-expanded="reviewMenu?.id === plan.id" @click="toggleReviewMenu(plan.id, $event)">
+                        <Ellipsis :size="19" aria-hidden="true" />
+                      </button>
+                      <button v-if="reviewMenu?.id === plan.id" type="button" class="review-delete-plan"
+                        @click="closeReviewMenu(); deleteReviewPlan(reviewPlanDate(plan), plan.id)">
+                        <Trash2 :size="15" aria-hidden="true" />删除计划及关联复习记录
+                      </button>
+                    </div>
                   </div>
                 </div>
                 <header v-else-if="isItemizedReviewPlan(plan)" class="review-itemized-head">
